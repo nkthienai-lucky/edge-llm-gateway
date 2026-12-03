@@ -8,7 +8,8 @@ export type ProviderId =
   | "workers-ai"
   | "cf-byo-lora"
   | "modal-vllm"
-  | "cerebras-opt";
+  | "cerebras-opt"
+  | "custom-openai";
 
 export type RouteMode =
   | "auto:fastest"
@@ -63,6 +64,9 @@ export interface Env {
   CEREBRAS_API_KEY?: string;
   MODAL_VLLM_BASE_URL?: string;
   MODAL_VLLM_AUTH_TOKEN?: string;
+  CUSTOM_OPENAI_BASE_URL?: string;
+  CUSTOM_OPENAI_API_KEY?: string;
+  CUSTOM_OPENAI_MODEL?: string;
 }
 
 export interface AuthContext {

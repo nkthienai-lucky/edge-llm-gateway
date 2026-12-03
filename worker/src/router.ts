@@ -52,6 +52,7 @@ export const SOFT_DAILY_CAPS: Record<ProviderId, number> = {
   "modal-vllm": 200,
   openrouter: 45,
   sambanova: 18,
+  "custom-openai": 800,
 };
 
 // Keep fallback / low-RPD / shared-Neuron-pool providers in Tier 1 so fast EWMA
@@ -69,6 +70,7 @@ const FASTEST_CHAIN: readonly ProviderId[] = [
   "cf-byo-lora",
   "mistral",
   "gemini",
+  "custom-openai",
   "nvidia-nim",
   "workers-ai",
   "openrouter",
@@ -78,6 +80,7 @@ const SMART_SHORT_CHAIN: readonly ProviderId[] = [
   "groq",
   "gemini",
   "mistral",
+  "custom-openai",
   "openrouter",
   "sambanova",
   "nvidia-nim",
@@ -88,6 +91,7 @@ const SMART_LONG_CHAIN: readonly ProviderId[] = [
   "gemini",
   "mistral",
   "sambanova",
+  "custom-openai",
   "nvidia-nim",
   "groq",
   "openrouter",
@@ -98,6 +102,7 @@ const QUOTA_TIE_ORDER: readonly ProviderId[] = [
   "groq",
   "gemini",
   "mistral",
+  "custom-openai",
   "nvidia-nim",
   "cerebras-opt",
   "workers-ai",
@@ -116,6 +121,7 @@ const DISTILLED_FALLBACK_CHAIN: readonly ProviderId[] = [
   "groq",
   "gemini",
   "mistral",
+  "custom-openai",
   "workers-ai",
   "openrouter",
 ];
@@ -292,6 +298,12 @@ export function isProviderConfigured(
       return Boolean(env.AI) && nonEmpty(env.CF_BYO_LORA_ID) !== null;
     case "modal-vllm":
       return nonEmpty(env.MODAL_VLLM_BASE_URL) !== null;
+    case "custom-openai":
+      return (
+        nonEmpty(env.CUSTOM_OPENAI_BASE_URL) !== null &&
+        nonEmpty(env.CUSTOM_OPENAI_API_KEY) !== null &&
+        (hasExplicitModel || nonEmpty(env.CUSTOM_OPENAI_MODEL) !== null)
+      );
   }
 }
 
@@ -326,6 +338,8 @@ export function defaultModelForProvider(
       return nonEmpty(env.CF_WORKERS_AI_CHAT_MODEL) ?? "";
     case "modal-vllm":
       return "default";
+    case "custom-openai":
+      return nonEmpty(env.CUSTOM_OPENAI_MODEL) ?? "default";
   }
 }
 

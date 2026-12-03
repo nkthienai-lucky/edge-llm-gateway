@@ -7,7 +7,7 @@ static RE_BEARER: LazyLock<Regex> =
 
 static RE_API_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\b(?:gw_live_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{35}|nvapi-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{16,})\b",
+        r"\b(?:gw_live_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{35}|nvapi-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{16,}|AQ\.[A-Za-z0-9._-]{19,}[A-Za-z0-9_-])\b",
     )
     .expect("valid regex")
 });

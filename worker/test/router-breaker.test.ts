@@ -73,6 +73,7 @@ function makeHealthMap(
     "cf-byo-lora",
     "modal-vllm",
     "cerebras-opt",
+    "custom-openai",
   ];
   const map = new Map<ProviderId, ProviderHealthRow>();
   for (const provider of providers) {
@@ -977,6 +978,40 @@ describe("Task 4: Smart Router, Precedence Matrix, Filters & Circuit Breaker", (
       } catch (err) {
         expect(err).toMatchObject({ status: 400, code: "invalid_request" });
       }
+    });
+
+    it("skips custom-openai when unset and routes when CUSTOM_OPENAI_* env vars are configured", () => {
+      const nowSec = 1796300000;
+      const customEnv = makeEnv({
+        GROQ_API_KEY: "",
+        GEMINI_API_KEY: "",
+        MISTRAL_API_KEY: "",
+        SAMBANOVA_API_KEY: "",
+        NVIDIA_NIM_API_KEY: "",
+        OPENROUTER_API_KEY: "",
+        AI: undefined,
+        CUSTOM_OPENAI_BASE_URL: "https://api.vilao.ai/v1",
+        CUSTOM_OPENAI_API_KEY: "sk-test-custom",
+        CUSTOM_OPENAI_MODEL: "jpt/gpt-5.6-luna",
+      });
+
+      const autoCtx = resolveRoutingContext(
+        new Request("https://gw.test/v1/chat/completions", { method: "POST" }),
+        makeBody({ model: "auto:fastest" }),
+        makeAuth(),
+        customEnv,
+      );
+      const selected = selectCandidates(
+        autoCtx,
+        makeHealthMap({}, nowSec),
+        customEnv,
+        nowSec,
+      );
+      expect(selected).toHaveLength(1);
+      expect(selected[0]).toMatchObject({
+        provider: "custom-openai",
+        model: "jpt/gpt-5.6-luna",
+      });
     });
   });
 });

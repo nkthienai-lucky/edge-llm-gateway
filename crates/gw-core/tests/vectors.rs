@@ -134,6 +134,7 @@ fn scrub_pii_redacts_sensitive_patterns_without_corrupting_vietnamese_text() {
         "Keys: gw_live_0123456789abcdef0123456789abcdef, ",
         "sk-proj_AbCdEf1234567890, gsk_liveKey1234567890, ",
         "AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz0123456, ",
+        "AQ.FakeTestKey0123456789_abcdef-ghij, ",
         "nvapi-AbCdEf1234567890abcd, hf_AbCdEf1234567890abcd, ",
         "Header: Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig."
     );
@@ -154,6 +155,7 @@ fn scrub_pii_redacts_sensitive_patterns_without_corrupting_vietnamese_text() {
     assert!(!scrubbed.contains("sk-proj_AbCdEf1234567890"));
     assert!(!scrubbed.contains("gsk_liveKey1234567890"));
     assert!(!scrubbed.contains("AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz0123456"));
+    assert!(!scrubbed.contains("AQ.FakeTestKey0123456789_abcdef-ghij"));
     assert!(!scrubbed.contains("nvapi-AbCdEf1234567890abcd"));
     assert!(!scrubbed.contains("hf_AbCdEf1234567890abcd"));
     assert!(!scrubbed.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"));

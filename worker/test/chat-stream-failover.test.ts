@@ -183,6 +183,33 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
       expect(sent.prompt_ref).toBeUndefined();
       expect(sent.x_gw_session).toBeUndefined();
     });
+
+    it("buildUpstreamRequest resolves custom-openai endpoint, Bearer key, and model", () => {
+      const candidate: ProviderCandidate = {
+        provider: "custom-openai",
+        model: "jpt/gpt-5.6-luna",
+        score: 0.3,
+      };
+      const reqBody: ChatCompletionRequest = {
+        model: "auto:fastest",
+        messages: [{ role: "user", content: "hi" }],
+      };
+
+      const { url, init } = buildUpstreamRequest(candidate, reqBody, {
+        ...env,
+        ...TEST_ENV_OVERRIDES,
+        CUSTOM_OPENAI_BASE_URL: "https://api.vilao.ai/v1/",
+        CUSTOM_OPENAI_API_KEY: "sk-custom-test-secret",
+        CUSTOM_OPENAI_MODEL: "jpt/gpt-5.6-luna",
+      });
+
+      expect(url).toBe("https://api.vilao.ai/v1/chat/completions");
+      expect(init.redirect).toBe("error");
+      const headers = new Headers(init.headers);
+      expect(headers.get("authorization")).toBe("Bearer sk-custom-test-secret");
+      const sent = JSON.parse(String(init.body)) as Record<string, unknown>;
+      expect(sent.model).toBe("jpt/gpt-5.6-luna");
+    });
   });
 
   describe("2. Non-streaming /v1/chat/completions, diagnostics, scopes & telemetry", () => {

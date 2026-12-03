@@ -272,13 +272,16 @@ function sanitizeUpstreamBody(
   return payload;
 }
 
-function resolveModalEndpoint(rawBase: string | undefined): string {
+function resolveOpenAiCompatibleEndpoint(
+  rawBase: string | undefined,
+  label: string,
+): string {
   const base = (rawBase ?? "").trim().replace(/\/+$/, "");
   if (!base) {
     throw new GatewayError(
       502,
       "provider_unconfigured",
-      "Modal vLLM upstream is not configured.",
+      `${label} upstream is not configured.`,
     );
   }
   if (base.endsWith("/chat/completions")) {
@@ -308,6 +311,8 @@ function resolveApiKey(provider: ProviderId, env: Env): string | null {
       return env.CEREBRAS_API_KEY?.trim() || null;
     case "modal-vllm":
       return env.MODAL_VLLM_AUTH_TOKEN?.trim() || null;
+    case "custom-openai":
+      return env.CUSTOM_OPENAI_API_KEY?.trim() || null;
     case "workers-ai":
     case "cf-byo-lora":
       return null;
@@ -333,8 +338,13 @@ export function buildUpstreamRequest(
 
   const rawUrl =
     candidate.provider === "modal-vllm"
-      ? resolveModalEndpoint(env.MODAL_VLLM_BASE_URL)
-      : PROVIDER_ENDPOINTS[candidate.provider];
+      ? resolveOpenAiCompatibleEndpoint(env.MODAL_VLLM_BASE_URL, "Modal vLLM")
+      : candidate.provider === "custom-openai"
+        ? resolveOpenAiCompatibleEndpoint(
+            env.CUSTOM_OPENAI_BASE_URL,
+            "Custom OpenAI",
+          )
+        : PROVIDER_ENDPOINTS[candidate.provider];
 
   if (!rawUrl) {
     throw new GatewayError(

@@ -1,0 +1,285 @@
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use reqwest::{Client, StatusCode};
+use serde::Serialize;
+use tokio::task::JoinSet;
+
+/// HTTP method supported by the concurrent burst test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BurstMethod {
+    Get,
+    Post,
+}
+
+impl BurstMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+        }
+    }
+}
+
+/// Configuration for `run_burst_test`.
+#[derive(Debug, Clone)]
+pub struct BurstConfig {
+    pub url: String,
+    pub api_key: String,
+    pub count: usize,
+    pub expect_allowed: usize,
+    pub route: String,
+    pub path: String,
+    pub method: BurstMethod,
+}
+
+/// Aggregated results from a concurrent burst test.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BurstSummary {
+    pub total: usize,
+    pub ok: usize,
+    pub rate_limited: usize,
+    pub other_errors: usize,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ChatMessage<'a> {
+    role: &'a str,
+    content: &'a str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct BurstChatPayload<'a> {
+    model: &'a str,
+    messages: [ChatMessage<'a>; 1],
+    max_tokens: u32,
+    stream: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RequestOutcome {
+    Ok,
+    RateLimited,
+    OtherError,
+}
+
+/// Joins a base URL and relative path with a single `/` separator.
+pub fn join_url(base: &str, path: &str) -> String {
+    let clean_base = base.trim_end_matches('/');
+    let clean_path = path.trim_start_matches('/');
+    if clean_path.is_empty() {
+        clean_base.to_string()
+    } else {
+        format!("{clean_base}/{clean_path}")
+    }
+}
+
+/// Redacts an API key so secrets are never leaked in CLI summaries.
+pub fn redact_secret(secret: &str) -> String {
+    let char_count = secret.chars().count();
+    if char_count <= 12 {
+        return "[REDACTED]".to_string();
+    }
+    let prefix: String = secret.chars().take(8).collect();
+    let suffix: String = secret
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("{prefix}...{suffix}")
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let rank = (sorted.len() as f64 * p).ceil() as usize;
+    let idx = rank.saturating_sub(1).min(sorted.len() - 1);
+    sorted[idx]
+}
+
+async fn send_single_request(
+    client: Client,
+    target_url: String,
+    api_key: String,
+    route: String,
+    method: BurstMethod,
+) -> (RequestOutcome, f64) {
+    let start = Instant::now();
+    let req = match method {
+        BurstMethod::Get => client.get(&target_url).bearer_auth(&api_key),
+        BurstMethod::Post => {
+            let payload = BurstChatPayload {
+                model: &route,
+                messages: [ChatMessage {
+                    role: "user",
+                    content: "ping",
+                }],
+                max_tokens: 1,
+                stream: false,
+            };
+            client
+                .post(&target_url)
+                .bearer_auth(&api_key)
+                .json(&payload)
+        }
+    };
+
+    let outcome = match req.send().await {
+        Ok(resp) if resp.status().is_success() => RequestOutcome::Ok,
+        Ok(resp) if resp.status() == StatusCode::TOO_MANY_REQUESTS => RequestOutcome::RateLimited,
+        Ok(_) | Err(_) => RequestOutcome::OtherError,
+    };
+
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    (outcome, elapsed_ms)
+}
+
+/// Fires `config.count` concurrent requests and validates `ok == config.expect_allowed && other_errors == 0`.
+pub async fn run_burst_test(config: &BurstConfig) -> Result<BurstSummary> {
+    let client = Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .context("failed to build HTTP client")?;
+
+    let target_url = join_url(&config.url, &config.path);
+    let mut set = JoinSet::new();
+
+    for _ in 0..config.count {
+        let client = client.clone();
+        let target_url = target_url.clone();
+        let api_key = config.api_key.clone();
+        let route = config.route.clone();
+        let method = config.method;
+
+        set.spawn(async move {
+            send_single_request(client, target_url, api_key, route, method).await
+        });
+    }
+
+    let mut ok = 0usize;
+    let mut rate_limited = 0usize;
+    let mut other_errors = 0usize;
+    let mut latencies = Vec::with_capacity(config.count);
+
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok((RequestOutcome::Ok, ms)) => {
+                ok += 1;
+                latencies.push(ms);
+            }
+            Ok((RequestOutcome::RateLimited, ms)) => {
+                rate_limited += 1;
+                latencies.push(ms);
+            }
+            Ok((RequestOutcome::OtherError, ms)) => {
+                other_errors += 1;
+                latencies.push(ms);
+            }
+            Err(_) => {
+                other_errors += 1;
+            }
+        }
+    }
+
+    latencies.sort_by(f64::total_cmp);
+    let p50_ms = percentile(&latencies, 0.50);
+    let p95_ms = percentile(&latencies, 0.95);
+    let passed = ok == config.expect_allowed && other_errors == 0;
+
+    Ok(BurstSummary {
+        total: config.count,
+        ok,
+        rate_limited,
+        other_errors,
+        p50_ms,
+        p95_ms,
+        passed,
+    })
+}
+
+/// Formats a concise human-readable summary with the API key redacted.
+pub fn format_summary(summary: &BurstSummary, config: &BurstConfig) -> String {
+    let status = if summary.passed { "PASS" } else { "FAIL" };
+    let target = join_url(&config.url, &config.path);
+    let redacted_key = redact_secret(&config.api_key);
+    format!(
+        "[{status}] {} {target} (route={}, key={redacted_key})\n  total={} ok={} (expected={}) rate_limited(429)={} other_errors={} p50={:.2}ms p95={:.2}ms",
+        config.method.as_str(),
+        config.route,
+        summary.total,
+        summary.ok,
+        config.expect_allowed,
+        summary.rate_limited,
+        summary.other_errors,
+        summary.p50_ms,
+        summary.p95_ms
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_url_handles_slashes() {
+        assert_eq!(
+            join_url("https://gw.example.com/", "/v1/chat/completions"),
+            "https://gw.example.com/v1/chat/completions"
+        );
+        assert_eq!(
+            join_url("https://gw.example.com", "health"),
+            "https://gw.example.com/health"
+        );
+    }
+
+    #[test]
+    fn redact_secret_hides_full_key() {
+        let full = "gw_live_abcdef1234567890xyz";
+        let redacted = redact_secret(full);
+        assert!(!redacted.contains("abcdef1234567890"));
+        assert_eq!(redacted, "gw_live_...0xyz");
+        assert_eq!(redact_secret("short-key"), "[REDACTED]");
+    }
+
+    #[test]
+    fn percentile_handles_edge_cases() {
+        assert_eq!(percentile(&[], 0.50), 0.0);
+        assert_eq!(percentile(&[12.5], 0.95), 12.5);
+        let vals = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
+        assert_eq!(percentile(&vals, 0.50), 5.0);
+        assert_eq!(percentile(&vals, 0.95), 10.0);
+    }
+
+    #[test]
+    fn format_summary_redacts_api_key() {
+        let config = BurstConfig {
+            url: "http://127.0.0.1:8787".to_string(),
+            api_key: "gw_live_super_secret_token_9999".to_string(),
+            count: 15,
+            expect_allowed: 5,
+            route: "auto:fastest".to_string(),
+            path: "/v1/chat/completions".to_string(),
+            method: BurstMethod::Post,
+        };
+        let summary = BurstSummary {
+            total: 15,
+            ok: 5,
+            rate_limited: 10,
+            other_errors: 0,
+            p50_ms: 1.25,
+            p95_ms: 3.50,
+            passed: true,
+        };
+        let output = format_summary(&summary, &config);
+        assert!(output.contains("[PASS]"));
+        assert!(!output.contains("super_secret_token"));
+        assert!(output.contains("gw_live_...9999"));
+    }
+}

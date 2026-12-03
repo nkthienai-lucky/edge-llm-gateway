@@ -1,0 +1,256 @@
+import { env } from "cloudflare:test";
+import { describe, expect, it } from "vitest";
+import { GatewayError } from "../src/errors";
+import {
+  checkAndIncrementRateLimit,
+  estimateInputTokens,
+  recordActualTokens,
+} from "../src/ratelimit";
+import type { AuthContext } from "../src/types";
+
+function makeAuth(overrides: Partial<AuthContext> = {}): AuthContext {
+  return {
+    tenantId: "ten_rl_default",
+    tenantPlan: "free",
+    privacyMode: "standard",
+    dailyBudgetUsd: 0,
+    apiKeyId: "key_rl_default",
+    scopes: ["chat", "embed", "mcp"],
+    allowedRoutes: ["auto:fastest", "auto:smart", "auto:quota", "auto:distilled"],
+    rpmLimit: 20,
+    rpdLimit: 500,
+    tpmLimit: 40000,
+    isInternal: false,
+    ...overrides,
+  };
+}
+
+describe("Task 3: Atomic D1 Rate Limiting (rpm, rpd, tpm, daily_budget_usd)", () => {
+  it("1. concurrent burst of 12 calls with rpmLimit=5 allows exactly 5 and rejects 7 with 429", async () => {
+    const auth = makeAuth({
+      apiKeyId: "key_burst_1",
+      tenantId: "ten_burst_1",
+      rpmLimit: 5,
+      rpdLimit: 100,
+      tpmLimit: 0,
+      dailyBudgetUsd: 0,
+    });
+    const nowSec = 1796307338; // % 60 === 38 -> retryAfterSec = 22
+
+    const outcomes = await Promise.allSettled(
+      Array.from({ length: 12 }, () =>
+        checkAndIncrementRateLimit(env.DB, auth, 100, nowSec),
+      ),
+    );
+
+    const fulfilled = outcomes.filter((o) => o.status === "fulfilled");
+    const rejected = outcomes.filter(
+      (o): o is PromiseRejectedResult => o.status === "rejected",
+    );
+
+    expect(fulfilled).toHaveLength(5);
+    expect(rejected).toHaveLength(7);
+
+    for (const item of rejected) {
+      expect(item.reason).toBeInstanceOf(GatewayError);
+      const err = item.reason as GatewayError;
+      expect(err.status).toBe(429);
+      expect(err.code).toBe("rate_limit_exceeded");
+      expect(err.retryAfterSec).toBeGreaterThanOrEqual(1);
+      expect(err.retryAfterSec).toBeLessThanOrEqual(60);
+      expect(err.retryAfterSec).toBe(22);
+    }
+
+    // Verify minute boundary Retry-After is bounded to 1..60 (60 at :00, 1 at :59)
+    const boundaryAuth = makeAuth({
+      apiKeyId: "key_burst_boundary",
+      rpmLimit: 0,
+      rpdLimit: 100,
+      tpmLimit: 0,
+      dailyBudgetUsd: 0,
+    });
+    await expect(
+      checkAndIncrementRateLimit(env.DB, boundaryAuth, 10, 1796307300),
+    ).rejects.toMatchObject({ status: 429, retryAfterSec: 60 });
+    await expect(
+      checkAndIncrementRateLimit(env.DB, boundaryAuth, 10, 1796307359),
+    ).rejects.toMatchObject({ status: 429, retryAfterSec: 1 });
+  });
+
+  it("2. enforces rpdLimit and resets cleanly across UTC midnight boundary", async () => {
+    const auth = makeAuth({
+      apiKeyId: "key_rpd_boundary",
+      tenantId: "ten_rpd_boundary",
+      rpmLimit: 100,
+      rpdLimit: 3,
+      tpmLimit: 0,
+      dailyBudgetUsd: 0,
+    });
+
+    // 2026-12-03T23:59:50Z (10 seconds before 2026-12-04T00:00:00Z)
+    const beforeMidnight = Math.floor(Date.parse("2026-12-03T23:59:50Z") / 1000);
+    await checkAndIncrementRateLimit(env.DB, auth, 10, beforeMidnight);
+    await checkAndIncrementRateLimit(env.DB, auth, 10, beforeMidnight);
+    await checkAndIncrementRateLimit(env.DB, auth, 10, beforeMidnight);
+
+    try {
+      await checkAndIncrementRateLimit(env.DB, auth, 10, beforeMidnight);
+      expect.unreachable("Expected 4th request to reject with 429");
+    } catch (err) {
+      expect(err).toBeInstanceOf(GatewayError);
+      const gwErr = err as GatewayError;
+      expect(gwErr.status).toBe(429);
+      expect(gwErr.code).toBe("rate_limit_exceeded");
+      expect(gwErr.retryAfterSec).toBe(10);
+    }
+
+    const oldDayRow = await env.DB.prepare(
+      "SELECT count FROM rate_limit_windows WHERE scope_key = ?1 AND window_type = 'rpd'",
+    )
+      .bind("rpd:key_rpd_boundary:20261203")
+      .first<{ count: number }>();
+    expect(oldDayRow?.count).toBe(4);
+
+    // Cross UTC midnight to 2026-12-04T00:00:00Z -> fresh RPD window
+    const atMidnight = beforeMidnight + 10;
+    await expect(
+      checkAndIncrementRateLimit(env.DB, auth, 10, atMidnight),
+    ).resolves.toBeUndefined();
+
+    const newDayRow = await env.DB.prepare(
+      "SELECT count FROM rate_limit_windows WHERE scope_key = ?1 AND window_type = 'rpd'",
+    )
+      .bind("rpd:key_rpd_boundary:20261204")
+      .first<{ count: number }>();
+    expect(newDayRow?.count).toBe(1);
+  });
+
+  it("3. pre-checks tpmLimit with estTokens and atomically accumulates recordActualTokens", async () => {
+    const auth = makeAuth({
+      apiKeyId: "key_tpm_1",
+      tenantId: "ten_tpm_1",
+      rpmLimit: 100,
+      rpdLimit: 1000,
+      tpmLimit: 1000,
+      dailyBudgetUsd: 0,
+    });
+    const nowSec = 1796307420; // exact minute start -> retryAfterSec = 60
+
+    // Initial check with estTokens=400 passes (0 + 400 <= 1000)
+    await expect(
+      checkAndIncrementRateLimit(env.DB, auth, 400, nowSec),
+    ).resolves.toBeUndefined();
+
+    // Record actual tokens in two steps to verify atomic accumulation (700 + 150 = 850)
+    await recordActualTokens(env.DB, auth, 700, 0.001, nowSec);
+    await recordActualTokens(env.DB, auth, 150, 0.0005, nowSec);
+
+    const tpmRow = await env.DB.prepare(
+      "SELECT count FROM rate_limit_windows WHERE scope_key = ?1 AND window_type = 'tpm'",
+    )
+      .bind(`tpm:key_tpm_1:${Math.floor(nowSec / 60)}`)
+      .first<{ count: number }>();
+    expect(tpmRow?.count).toBe(850);
+
+    // Pre-check 850 + 200 > 1000 -> rejects 429
+    try {
+      await checkAndIncrementRateLimit(env.DB, auth, 200, nowSec);
+      expect.unreachable("Expected TPM pre-check to reject with 429");
+    } catch (err) {
+      expect(err).toBeInstanceOf(GatewayError);
+      const gwErr = err as GatewayError;
+      expect(gwErr.status).toBe(429);
+      expect(gwErr.code).toBe("rate_limit_exceeded");
+      expect(gwErr.retryAfterSec).toBe(60);
+    }
+
+    // Pre-check 850 + 150 <= 1000 -> passes
+    await expect(
+      checkAndIncrementRateLimit(env.DB, auth, 150, nowSec),
+    ).resolves.toBeUndefined();
+  });
+
+  it("4. enforces dailyBudgetUsd=0 as unlimited and rejects with 402 budget_exceeded when >= dailyBudgetUsd", async () => {
+    const nowSec = Math.floor(Date.parse("2026-12-03T12:00:00Z") / 1000);
+    const yesterdaySec = nowSec - 86400;
+
+    async function insertLog(
+      id: string,
+      tenantId: string,
+      costUsd: number,
+      createdAt: number,
+    ): Promise<void> {
+      await env.DB.prepare(
+        `INSERT INTO request_logs (
+           id, tenant_id, api_key_id, route_mode, provider, model_used,
+           cache_status, status_code, total_ms, estimated_cost_usd, created_at
+         ) VALUES (?1, ?2, 'key_budget', 'auto:fastest', 'groq', 'llama', 'MISS', 200, 50, ?3, ?4)`,
+      )
+        .bind(id, tenantId, costUsd, createdAt)
+        .run();
+    }
+
+    // Unlimited tenant (dailyBudgetUsd = 0) never rejects even with high spend
+    await insertLog("req_unlim_1", "ten_budget_unlimited", 999.99, nowSec);
+    const unlimitedAuth = makeAuth({
+      apiKeyId: "key_budget_unlimited",
+      tenantId: "ten_budget_unlimited",
+      rpmLimit: 100,
+      rpdLimit: 1000,
+      tpmLimit: 0,
+      dailyBudgetUsd: 0,
+    });
+    await expect(
+      checkAndIncrementRateLimit(env.DB, unlimitedAuth, 50, nowSec),
+    ).resolves.toBeUndefined();
+
+    // Capped tenant (dailyBudgetUsd = 1.5) ignores yesterday's spend and sums today's UTC logs
+    const cappedAuth = makeAuth({
+      apiKeyId: "key_budget_capped",
+      tenantId: "ten_budget_capped",
+      rpmLimit: 100,
+      rpdLimit: 1000,
+      tpmLimit: 0,
+      dailyBudgetUsd: 1.5,
+    });
+
+    await insertLog("req_yday", "ten_budget_capped", 50.0, yesterdaySec);
+    await insertLog("req_today_1", "ten_budget_capped", 0.9, nowSec - 100);
+    await insertLog("req_today_2", "ten_budget_capped", 0.5, nowSec - 50);
+
+    // 1.40 < 1.50 -> allowed
+    await expect(
+      checkAndIncrementRateLimit(env.DB, cappedAuth, 50, nowSec),
+    ).resolves.toBeUndefined();
+
+    // Add 0.10 -> 1.50 >= 1.50 -> 402 budget_exceeded
+    await insertLog("req_today_3", "ten_budget_capped", 0.1, nowSec);
+
+    try {
+      await checkAndIncrementRateLimit(env.DB, cappedAuth, 50, nowSec);
+      expect.unreachable("Expected 402 budget_exceeded");
+    } catch (err) {
+      expect(err).toBeInstanceOf(GatewayError);
+      const gwErr = err as GatewayError;
+      expect(gwErr.status).toBe(402);
+      expect(gwErr.code).toBe("budget_exceeded");
+      expect(gwErr.retryAfterSec).toBeUndefined();
+    }
+  });
+
+  it("5. estimateInputTokens uses ceil(len/3.2) and safely handles edge inputs", () => {
+    const payload = {
+      model: "auto:fastest",
+      messages: [{ role: "user", content: "Hello world!" }],
+    };
+    const expected = Math.ceil(JSON.stringify(payload).length / 3.2);
+    expect(estimateInputTokens(payload)).toBe(expected);
+    expect(estimateInputTokens({})).toBe(1);
+    expect(estimateInputTokens(null)).toBe(0);
+    expect(estimateInputTokens(undefined)).toBe(0);
+
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    expect(estimateInputTokens(circular)).toBe(0);
+  });
+});

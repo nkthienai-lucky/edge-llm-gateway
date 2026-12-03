@@ -227,6 +227,67 @@ describe("Task 4: Smart Router, Precedence Matrix, Filters & Circuit Breaker", (
         expect(gwErr.code).toBe("route_forbidden");
       }
     });
+
+    it("rejects invalid X-GW-Route, unknown auto: modes, unsupported explicit providers, and malformed explicit models", () => {
+      const env = makeEnv();
+      const auth = makeAuth();
+
+      const invalidHeaderReq = new Request("https://gw.test/v1/chat/completions", {
+        method: "POST",
+        headers: { "X-GW-Route": "auto:nonexistent" },
+      });
+      expect(() =>
+        resolveRoutingContext(invalidHeaderReq, makeBody(), auth, env),
+      ).toThrowError(GatewayError);
+      try {
+        resolveRoutingContext(invalidHeaderReq, makeBody(), auth, env);
+      } catch (err) {
+        expect(err).toMatchObject({ status: 400, code: "invalid_request" });
+      }
+
+      const explicitMissingColonReq = new Request(
+        "https://gw.test/v1/chat/completions",
+        {
+          method: "POST",
+          headers: { "X-GW-Route": "explicit" },
+        },
+      );
+      try {
+        resolveRoutingContext(
+          explicitMissingColonReq,
+          makeBody({ model: "groq-only-no-colon" }),
+          auth,
+          env,
+        );
+        expect.unreachable("Expected 400 invalid_request");
+      } catch (err) {
+        expect(err).toMatchObject({ status: 400, code: "invalid_request" });
+      }
+
+      const plainReq = new Request("https://gw.test/v1/chat/completions", {
+        method: "POST",
+      });
+
+      for (const badModel of [
+        "auto:unknown",
+        "auto:explicit",
+        "unknown-provider:some-model",
+        "groq:",
+      ]) {
+        try {
+          resolveRoutingContext(
+            plainReq,
+            makeBody({ model: badModel }),
+            auth,
+            env,
+          );
+          expect.unreachable(`Expected 400 invalid_request for ${badModel}`);
+        } catch (err) {
+          expect(err).toBeInstanceOf(GatewayError);
+          expect(err).toMatchObject({ status: 400, code: "invalid_request" });
+        }
+      }
+    });
   });
 
   describe("2. Hard Eligibility Filters", () => {
@@ -389,8 +450,53 @@ describe("Task 4: Smart Router, Precedence Matrix, Filters & Circuit Breaker", (
         },
         nowSec,
       );
-      expect(selectCandidates(ctx, openHealth, makeEnv(), nowSec)).toHaveLength(
-        0,
+      expect(
+        selectCandidates(ctx, openHealth, makeEnv(), nowSec),
+      ).toHaveLength(0);
+    });
+
+    it("allows explicit workers-ai:<model> when AI binding exists without CF_WORKERS_AI_CHAT_MODEL, while keeping auto modes gated on default model", () => {
+      const envNoDefault = makeEnv({
+        CF_WORKERS_AI_CHAT_MODEL: "",
+        AI: {} as Ai,
+      });
+
+      const explicitReq = new Request("https://gw.test/v1/chat/completions", {
+        method: "POST",
+        headers: { "X-GW-No-Fallback": "true" },
+      });
+      const explicitCtx = resolveRoutingContext(
+        explicitReq,
+        makeBody({ model: "workers-ai:@cf/meta/llama-3.1-8b-instruct" }),
+        makeAuth(),
+        envNoDefault,
+      );
+      const explicitCandidates = selectCandidates(
+        explicitCtx,
+        makeHealthMap({}, nowSec),
+        envNoDefault,
+        nowSec,
+      );
+      expect(explicitCandidates).toHaveLength(1);
+      expect(explicitCandidates[0]).toMatchObject({
+        provider: "workers-ai",
+        model: "@cf/meta/llama-3.1-8b-instruct",
+      });
+
+      const autoCtx = resolveRoutingContext(
+        new Request("https://gw.test/v1/chat/completions", { method: "POST" }),
+        makeBody({ model: "auto:fastest" }),
+        makeAuth(),
+        envNoDefault,
+      );
+      const autoCandidates = selectCandidates(
+        autoCtx,
+        makeHealthMap({}, nowSec),
+        envNoDefault,
+        nowSec,
+      );
+      expect(autoCandidates.some((c) => c.provider === "workers-ai")).toBe(
+        false,
       );
     });
   });
@@ -746,6 +852,66 @@ describe("Task 4: Smart Router, Precedence Matrix, Filters & Circuit Breaker", (
       expect(prepareSpy).toHaveBeenCalledTimes(2);
 
       prepareSpy.mockRestore();
+    });
+
+    it("preserves active 300s OPEN cooldown_until and cooldown_until - updated_at on repeat failures while OPEN", async () => {
+      const t0 = 1796300000;
+      const quotaDay = new Date(t0 * 1000).toISOString().slice(0, 10);
+
+      // Seed provider in OPEN state with 300s backoff (cooldown_until - updated_at = 300)
+      await env.DB.prepare(
+        `INSERT INTO provider_health (
+           provider, circuit_state, ewma_ttft_ms, consecutive_failures,
+           cooldown_until, daily_requests, daily_tokens, quota_day, last_error_code, updated_at
+         ) VALUES ('gemini', 'OPEN', 400, 5, ?1, 10, 100, ?2, 'http_502', ?3)`,
+      )
+        .bind(t0 + 300, quotaDay, t0)
+        .run();
+
+      // Concurrent/in-flight failure arrives 10s into the 300s OPEN cooldown with no Retry-After (default 60s)
+      await recordProviderOutcome(
+        env.DB,
+        "gemini",
+        false,
+        null,
+        "http_503",
+        null,
+        t0 + 10,
+      );
+
+      const afterRepeat = await env.DB.prepare(
+        "SELECT circuit_state, consecutive_failures, cooldown_until, updated_at, last_error_code FROM provider_health WHERE provider = 'gemini'",
+      ).first<{
+        circuit_state: string;
+        consecutive_failures: number;
+        cooldown_until: number;
+        updated_at: number;
+        last_error_code: string | null;
+      }>();
+
+      expect(afterRepeat).toEqual({
+        circuit_state: "OPEN",
+        consecutive_failures: 6,
+        cooldown_until: t0 + 300,
+        updated_at: t0,
+        last_error_code: "http_503",
+      });
+      expect(afterRepeat!.cooldown_until - afterRepeat!.updated_at).toBe(300);
+
+      // Subsequent HALF_OPEN failure at t0 + 300 keeps full 300s backoff instead of collapsing to 120s
+      await recordProviderOutcome(
+        env.DB,
+        "gemini",
+        false,
+        null,
+        "http_502",
+        null,
+        t0 + 300,
+      );
+      const afterHalfOpenFail = await loadProviderHealth(env.DB, t0 + 301);
+      expect(afterHalfOpenFail.get("gemini")?.cooldown_until).toBe(
+        t0 + 300 + 300,
+      );
     });
   });
 });

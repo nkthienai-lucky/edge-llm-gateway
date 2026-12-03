@@ -171,6 +171,19 @@ describe("Task 1: /health, fail-closed gate, unified error envelope, and D1 migr
       messages: [],
     });
 
+    // Non-finite or non-positive maxBytes must fail closed
+    for (const invalidMax of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const req = new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-length": "2" },
+        body: "{}",
+      });
+      await expect(parseJsonBody(req, invalidMax)).rejects.toMatchObject({
+        status: 500,
+        code: "internal_error",
+      });
+    }
+
     // errorResponse redacts non-GatewayError messages and sets Retry-After when specified
     const leakedErrRes = errorResponse(
       new Error("upstream failed with Bearer sk-secret-123"),

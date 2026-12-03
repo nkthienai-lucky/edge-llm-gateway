@@ -22,8 +22,10 @@ static RE_CARD: LazyLock<Regex> = LazyLock::new(|| {
 static RE_CCCD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d{12}\b").expect("valid regex"));
 
 static RE_VN_PHONE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?P<pre>^|[^\w])(?:\+?84\s?|0)[35789](?:\d{8}|\d{2}[.\s-]\d{3}[.\s-]\d{3})\b")
-        .expect("valid regex")
+    Regex::new(
+        r"(?P<pre>^|[^\w])(?:\+?84\s?|0)[35789](?:\d{8}|\d{2}[.\s-]\d{3}[.\s-]\d{3}|\d[.\s-]\d{3}[.\s-]\d{4})\b",
+    )
+    .expect("valid regex")
 });
 
 /// Redacts secrets and PII (Bearer tokens, API keys, emails, 16-digit cards,

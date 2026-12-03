@@ -189,18 +189,23 @@ async function readAllRestWithIdleTimeout(
   const chunks: Uint8Array[] = [firstChunk];
   let totalBytes = firstChunk.byteLength;
 
-  while (true) {
-    const { done, value } = await readWithIdleTimeout(
-      reader,
-      idleChunkTimeoutMs,
-    );
-    if (done) {
-      break;
+  try {
+    while (true) {
+      const { done, value } = await readWithIdleTimeout(
+        reader,
+        idleChunkTimeoutMs,
+      );
+      if (done) {
+        break;
+      }
+      if (value && value.byteLength > 0) {
+        chunks.push(value);
+        totalBytes += value.byteLength;
+      }
     }
-    if (value && value.byteLength > 0) {
-      chunks.push(value);
-      totalBytes += value.byteLength;
-    }
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
   }
 
   const combined = new Uint8Array(totalBytes);
@@ -364,7 +369,9 @@ function classifyFailureError(
   if (
     controllerAborted ||
     (err instanceof Error &&
-      (err.message === "ttft_timeout" || err.name === "AbortError"))
+      (err.message === "ttft_timeout" ||
+        err.message === "idle_chunk_timeout" ||
+        err.name === "AbortError"))
   ) {
     return { errorCode: "upstream_timeout", isTimeout: true };
   }
@@ -575,17 +582,19 @@ export async function executeWithFailover(
 
         // Failover ONLY on 429 or 5xx. Non-429 4xx stops immediately without leaking raw upstream body.
         if (upstreamRes.status !== 429 && upstreamRes.status < 500) {
-          const clientStatus =
-            upstreamRes.status === 400 || upstreamRes.status === 422
-              ? 400
-              : 502;
+          const isClientPayloadError =
+            upstreamRes.status === 400 || upstreamRes.status === 422;
+          const clientStatus = isClientPayloadError ? 400 : 502;
           const clientCode =
             clientStatus === 400 ? "invalid_request" : "upstream_error";
-          failedAttempts.push({
-            provider: candidate.provider,
-            errorCode: `http_${upstreamRes.status}`,
-            retryAfterSec,
-          });
+          // Client payload rejections (400/422) must not trip the global provider circuit breaker.
+          if (!isClientPayloadError) {
+            failedAttempts.push({
+              provider: candidate.provider,
+              errorCode: `http_${upstreamRes.status}`,
+              retryAfterSec,
+            });
+          }
           throw new GatewayFailoverError(
             clientStatus,
             clientCode,
@@ -773,7 +782,7 @@ export async function executeWithFailover(
     throw new GatewayFailoverError(
       504,
       "upstream_timeout",
-      "Upstream provider timed out before returning first byte.",
+      "Upstream provider timed out.",
       failedAttempts,
       lastProvider,
       lastModel,
@@ -885,7 +894,7 @@ function createSseResponseStream(
             ctx.reader,
             ctx.idleChunkTimeoutMs,
           );
-          if (done) {
+          if (done || cancelled) {
             break;
           }
           if (value && value.byteLength > 0) {
@@ -900,8 +909,8 @@ function createSseResponseStream(
           if (!sawDone) {
             streamController.enqueue(encoder.encode("data: [DONE]\n\n"));
           }
+          streamController.close();
         }
-        streamController.close();
       } catch (err) {
         ok = false;
         const isIdleTimeout =

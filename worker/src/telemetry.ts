@@ -135,6 +135,9 @@ export async function writeTelemetryNow(
   }
 
   for (const failed of record.failedAttempts) {
+    if (failed.errorCode === "http_400" || failed.errorCode === "http_422") {
+      continue;
+    }
     tasks.push(
       recordProviderOutcome(
         env.DB,

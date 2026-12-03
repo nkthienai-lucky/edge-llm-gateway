@@ -132,9 +132,18 @@ async fn send_single_request(
     };
 
     let outcome = match req.send().await {
-        Ok(resp) if resp.status().is_success() => RequestOutcome::Ok,
-        Ok(resp) if resp.status() == StatusCode::TOO_MANY_REQUESTS => RequestOutcome::RateLimited,
-        Ok(_) | Err(_) => RequestOutcome::OtherError,
+        Ok(resp) => {
+            let status = resp.status();
+            let _ = resp.bytes().await;
+            if status.is_success() {
+                RequestOutcome::Ok
+            } else if status == StatusCode::TOO_MANY_REQUESTS {
+                RequestOutcome::RateLimited
+            } else {
+                RequestOutcome::OtherError
+            }
+        }
+        Err(_) => RequestOutcome::OtherError,
     };
 
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;

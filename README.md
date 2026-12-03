@@ -47,9 +47,9 @@ flowchart LR
 
 ---
 
-## Cấu trúc Repository mục tiêu (Planned Layout cho M1–M4)
+## Cấu trúc Repository (M1 Implemented; M2–M4 Planned)
 
-> **Lưu ý:** Repo đang ở **Phase 0 (Docs First)**. Các thư mục code bên dưới sẽ được khởi tạo theo kế hoạch M1–M4 sau khi thiết kế được duyệt.
+> **Trạng thái hiện tại:** **M1 — Core Edge Gateway** đã hoàn tất và kiểm chứng offline (`worker/`, `crates/gw-core`, `crates/gw-cli`, `test-vectors/`). Các thành phần M2–M4 (`crates/gw-local`, `ui/`, `training/`, `eval/`, `ops/`, `.github/workflows/`) đang ở trạng thái planned theo lộ trình bên dưới.
 
 ```text
 edge-llm-gateway/
@@ -58,6 +58,7 @@ edge-llm-gateway/
 ├── LESSONS.md
 ├── .env.example
 ├── .gitignore
+├── Cargo.toml                           # [M1] Rust workspace (gw-core, gw-cli)
 ├── docs/                                # Tài liệu chuẩn production (Phase 0 — ĐÃ CÓ)
 │   ├── 01-PRD-AND-SCOPE.md
 │   ├── 02-ARCHITECTURE.md
@@ -69,16 +70,17 @@ edge-llm-gateway/
 │   ├── 08-RUNBOOKS-AND-INCIDENTS.md
 │   ├── 09-MODEL-AND-HARDWARE-RESEARCH.md
 │   └── adr/                             # Architecture Decision Records (ADR-001..006)
-├── worker/                              # [M1] Edge Hot Path (TypeScript / Cloudflare Workers)
+├── test-vectors/                        # [M1] Shared cross-language canonical SHA-256 vectors (ĐÃ CÓ)
+├── worker/                              # [M1] Edge Hot Path (TypeScript / Cloudflare Workers — ĐÃ CÓ)
 ├── crates/                              # [M1-M3] Rust Workspace (rustls)
-│   ├── gw-core/                         #   Schema, canonical hash, PII scrub, eval metrics
-│   ├── gw-cli/                          #   Eval gate, burst load test, flywheel exporter, GitOps
-│   └── gw-local/                        #   Local native Axum server (Ollama / llama-server / mock)
-├── ui/                                  # [M3] Admin Console (React + Vite + TypeScript)
-├── training/                            # [M3] QLoRA/BF16-LoRA/DPO + NVFP4/GGUF/AWQ + Modal vLLM
-├── eval/                                # [M2-M3] Frozen Vietnamese/bilingual JSON & Tool datasets
-├── ops/                                 # [M3-M4] Grafana dashboard JSON, alerts, k6 scripts
-└── .github/workflows/                   # [M4] CI/CD + Eval Regression Gate
+│   ├── gw-core/                         #   [M1] Canonical NFC/JSON hash, VN-safe PII scrub (ĐÃ CÓ)
+│   ├── gw-cli/                          #   [M1] health, key create, burst-test CLI (ĐÃ CÓ)
+│   └── gw-local/                        #   [M2 Planned] Local native Axum server (Ollama / llama-server / mock)
+├── ui/                                  # [M3 Planned] Admin Console (React + Vite + TypeScript)
+├── training/                            # [M3 Planned] QLoRA/BF16-LoRA/DPO + NVFP4/GGUF/AWQ + Modal vLLM
+├── eval/                                # [M2-M3 Planned] Frozen Vietnamese/bilingual JSON & Tool datasets
+├── ops/                                 # [M3-M4 Planned] Grafana dashboard JSON, alerts, k6 scripts
+└── .github/workflows/                   # [M4 Planned] CI/CD + Eval Regression Gate
 ```
 
 ---

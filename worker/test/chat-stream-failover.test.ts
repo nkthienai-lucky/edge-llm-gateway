@@ -717,19 +717,25 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
     });
 
     it("GET /v1/models enforces atomic RPM rate limits", async () => {
-      const burstKey = await createTestVirtualKey({ rpm_limit: 2, rpd_limit: 100 });
-      const reqFactory = () =>
-        callWorker(
-          new Request("http://gateway.local/v1/models", {
-            method: "GET",
-            headers: { Authorization: `Bearer ${burstKey.rawKey}` },
-          }),
-        );
+      const fixedNowMs = Date.parse("2026-12-03T12:00:10.000Z");
+      const nowSpy = vi.spyOn(Date, "now").mockReturnValue(fixedNowMs);
+      try {
+        const burstKey = await createTestVirtualKey({ rpm_limit: 2, rpd_limit: 100 });
+        const reqFactory = () =>
+          callWorker(
+            new Request("http://gateway.local/v1/models", {
+              method: "GET",
+              headers: { Authorization: `Bearer ${burstKey.rawKey}` },
+            }),
+          );
 
-      const responses = await Promise.all([reqFactory(), reqFactory(), reqFactory(), reqFactory()]);
-      const statuses = responses.map((r) => r.status);
-      expect(statuses.filter((s) => s === 200)).toHaveLength(2);
-      expect(statuses.filter((s) => s === 429)).toHaveLength(2);
+        const responses = await Promise.all([reqFactory(), reqFactory(), reqFactory(), reqFactory()]);
+        const statuses = responses.map((r) => r.status);
+        expect(statuses.filter((s) => s === 200)).toHaveLength(2);
+        expect(statuses.filter((s) => s === 429)).toHaveLength(2);
+      } finally {
+        nowSpy.mockRestore();
+      }
     });
 
     it("GET /admin/overview & GET /admin/logs return 24h rollups, p50/p95 TTFT, provider health, and filtered logs", async () => {
@@ -975,6 +981,167 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
       expect(text).toContain('"content":"Xin "');
       expect(text).toContain('"content":"chào"');
       expect(text).toContain("data: [DONE]");
+    });
+
+    it("does not trip global provider circuit breaker on 3 consecutive 400/422 client rejections while still writing 400 audit logs", async () => {
+      const chatKey = await createTestVirtualKey();
+      let reqIdx = 0;
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          reqIdx++;
+          const status = reqIdx === 2 ? 422 : 400;
+          return new Response(JSON.stringify({ error: "bad payload" }), {
+            status,
+            headers: { "Content-Type": "application/json" },
+          });
+        }),
+      );
+
+      for (let i = 0; i < 3; i++) {
+        const res = await callWorker(
+          new Request("http://gateway.local/v1/chat/completions", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${chatKey.rawKey}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              model: "auto:fastest",
+              messages: [{ role: "user", content: `bad client req ${i}` }],
+            }),
+          }),
+        );
+        expect(res.status).toBe(400);
+        const errBody = (await res.json()) as { error: { code: string } };
+        expect(errBody.error.code).toBe("invalid_request");
+      }
+
+      // provider_health must remain healthy (no row or CLOSED with consecutive_failures=0)
+      const groqHealth = await env.DB.prepare(
+        "SELECT circuit_state, consecutive_failures FROM provider_health WHERE provider = 'groq'",
+      ).first<{ circuit_state: string; consecutive_failures: number }>();
+      expect(groqHealth?.circuit_state ?? "CLOSED").toBe("CLOSED");
+      expect(groqHealth?.consecutive_failures ?? 0).toBe(0);
+
+      // Audit logs and hourly_rollups must still record the 3 client 400 failures
+      const logCount = await env.DB.prepare(
+        "SELECT COUNT(*) AS cnt FROM request_logs WHERE provider = 'groq' AND status_code = 400 AND error_code = 'invalid_request'",
+      ).first<{ cnt: number }>();
+      expect(logCount?.cnt).toBe(3);
+
+      const rollup = await env.DB.prepare(
+        "SELECT req_count, error_count FROM hourly_rollups WHERE provider = 'groq' AND cache_status = 'MISS'",
+      ).first<{ req_count: number; error_count: number }>();
+      expect(rollup).toEqual({ req_count: 3, error_count: 3 });
+    });
+
+    it("non-streaming mid-body idle timeout cancels upstream reader and returns 504 upstream_timeout on single candidate", async () => {
+      const chatKey = await createTestVirtualKey();
+      let upstreamReaderCancelled = false;
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('{"id":"partial"'));
+              // Never sends remaining JSON bytes -> triggers idle_chunk_timeout
+            },
+            cancel() {
+              upstreamReaderCancelled = true;
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }),
+      );
+
+      const res = await callWorker(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${chatKey.rawKey}`,
+            "Content-Type": "application/json",
+            "X-GW-No-Fallback": "true",
+          },
+          body: JSON.stringify({
+            model: "groq:openai/gpt-oss-20b",
+            messages: [{ role: "user", content: "non-stream mid-body timeout" }],
+            stream: false,
+          }),
+        }),
+        { TTFT_TIMEOUT_MS: "200", IDLE_CHUNK_TIMEOUT_MS: "50" },
+      );
+
+      expect(res.status).toBe(504);
+      const body = (await res.json()) as { error: { code: string } };
+      expect(body.error.code).toBe("upstream_timeout");
+      expect(upstreamReaderCancelled).toBe(true);
+    });
+
+    it("client cancelling an active SSE stream closes cleanly without error telemetry or TypeError", async () => {
+      const encoder = new TextEncoder();
+      const candidates: ProviderCandidate[] = [
+        { provider: "groq", model: "openai/gpt-oss-20b", score: 0.2 },
+      ];
+      let upstreamCancelled = false;
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  'data: {"id":"1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Hi"}}]}\n\n',
+                ),
+              );
+              // Keep stream open waiting for more chunks
+            },
+            cancel() {
+              upstreamCancelled = true;
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }),
+      );
+
+      const telemetryCalls: Array<{ ok: boolean; errorCode: string | null }> = [];
+      const res = await executeWithFailover(
+        candidates,
+        {
+          model: "auto:fastest",
+          messages: [{ role: "user", content: "client cancel" }],
+          stream: true,
+        },
+        { ...env, ...TEST_ENV_OVERRIDES },
+        {
+          ttftTimeoutMs: 200,
+          idleChunkTimeoutMs: 500,
+          onComplete: (meta) => {
+            telemetryCalls.push({ ok: meta.ok, errorCode: meta.errorCode });
+          },
+        },
+      );
+
+      expect(res.status).toBe(200);
+      const reader = res.body!.getReader();
+      const firstRead = await reader.read();
+      expect(firstRead.done).toBe(false);
+
+      // Client cancels mid-stream while downstream reader is awaiting next chunk
+      await reader.cancel("client aborted");
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(upstreamCancelled).toBe(true);
+      expect(telemetryCalls).toEqual([{ ok: true, errorCode: null }]);
     });
   });
 });

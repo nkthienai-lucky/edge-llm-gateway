@@ -83,10 +83,53 @@ fn canonical_rejects_non_finite_temperature() {
 }
 
 #[test]
+fn canonical_normalizes_negative_zero_and_sorts_integer_keys_lexicographically() {
+    let input_neg_zero = CanonicalCacheInput {
+        route_mode: Some("auto:fastest".into()),
+        model_group: Some("auto:fastest".into()),
+        tenant_scope: Some("tenant-1".into()),
+        temperature: Some(-0.0),
+        messages: Some(vec![serde_json::json!({
+            "role": "user",
+            "content": "hi",
+            "score": -0.0
+        })]),
+        response_format: Some(serde_json::json!({
+            "10": "ten",
+            "2": "two",
+            "a": 1
+        })),
+        ..Default::default()
+    };
+
+    let input_pos_zero = CanonicalCacheInput {
+        temperature: Some(0.0),
+        messages: Some(vec![serde_json::json!({
+            "role": "user",
+            "content": "hi",
+            "score": 0.0
+        })]),
+        ..input_neg_zero.clone()
+    };
+
+    let json_neg = canonical_json(&input_neg_zero).expect("neg zero canonical_json");
+    let json_pos = canonical_json(&input_pos_zero).expect("pos zero canonical_json");
+    assert_eq!(json_neg, json_pos);
+    assert!(json_neg.contains("\"temperature\":0"));
+    assert!(json_neg.contains("\"score\":0"));
+    assert!(json_neg.contains("\"response_format\":{\"10\":\"ten\",\"2\":\"two\",\"a\":1}"));
+    assert_eq!(
+        canonical_cache_key(&input_neg_zero).expect("hash neg"),
+        canonical_cache_key(&input_pos_zero).expect("hash pos")
+    );
+}
+
+#[test]
 fn scrub_pii_redacts_sensitive_patterns_without_corrupting_vietnamese_text() {
     let raw = concat!(
         "Khách hàng Nguyễn Văn A, email: nguyen.van.a+test@gmail.com, ",
-        "SĐT: 0912345678 và +84987654321 và 84351234567, ",
+        "SĐT: 0912345678, 091 234 5678, 091-234-5678, +84 91 234 5678, ",
+        "+84987654321 và 84351234567, ",
         "CCCD: 079095012345, thẻ: 4111-1111-1111-1111 hoặc 4111111111111111. ",
         "Keys: gw_live_0123456789abcdef0123456789abcdef, ",
         "sk-proj_AbCdEf1234567890, gsk_liveKey1234567890, ",
@@ -97,6 +140,9 @@ fn scrub_pii_redacts_sensitive_patterns_without_corrupting_vietnamese_text() {
 
     assert!(!scrubbed.contains("nguyen.van.a+test@gmail.com"));
     assert!(!scrubbed.contains("0912345678"));
+    assert!(!scrubbed.contains("091 234 5678"));
+    assert!(!scrubbed.contains("091-234-5678"));
+    assert!(!scrubbed.contains("+84 91 234 5678"));
     assert!(!scrubbed.contains("84987654321"));
     assert!(!scrubbed.contains("84351234567"));
     assert!(!scrubbed.contains("079095012345"));

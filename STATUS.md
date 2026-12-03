@@ -1,25 +1,25 @@
 # STATUS — edge-llm-gateway
 
-Last updated: 2026-12-03 (M1 — Core Edge Gateway Complete, Local & Offline Verified; `HEAD` `eecb497` + Task 8 `/v1/models` rate-limit fix & `cargo fmt` pending commit)
+Last updated: 2026-12-03 (M1 — Core Edge Gateway Complete & Post-Review Hardened; Local & Offline Verified)
 
 ## Current State: M1 Complete (Local & Offline Verified; Live Cloudflare Provisioning Pending)
 
-Core M1 edge gateway (`worker/`) and Rust control-plane/CLI workspace (`crates/gw-core`, `crates/gw-cli`) are implemented and verified locally:
+Core M1 edge gateway (`worker/`), shared parity vectors (`test-vectors/`), and Rust control-plane/CLI workspace (`crates/gw-core`, `crates/gw-cli`) are implemented and verified locally:
 
 - **Cloudflare Worker (`worker/`):** Pure-TypeScript gateway targeting `placement: { region: "gcp:asia-southeast1" }`, D1 migrations `0001`–`0004` (`11` tables, `ten_default` seeded), HMAC-SHA256 Virtual Key management (`/admin/keys`), atomic D1 `db.batch()` RPM/RPD/TPM/shadow-budget rate limiting, Late-2026 multi-LLM router (`auto:fastest`, `auto:smart`, `auto:quota`, `auto:distilled`, `explicit`) with D1 circuit breaker, zero-buffer SSE UTF-8/CRLF-safe pass-through & failover with SSRF/redirect/body-secret redaction, `ctx.waitUntil` telemetry (`request_logs`, `hourly_rollups`), `GET /v1/models`, `GET /admin/overview`, and `GET /admin/logs`.
 - **Rust Workspace (`crates/`):**
-  - `gw-core`: NFKC + deterministic JSON canonical cache key SHA-256 (`test-vectors/canonical-cache-vectors.json` parity with TypeScript `worker/src/canonical.ts`) and Vietnamese-safe PII scrubber.
+  - `gw-core`: NFC + deterministic JSON canonical cache key SHA-256 (`test-vectors/canonical-cache-vectors.json` parity with TypeScript `worker/src/canonical.ts`) and Vietnamese-safe PII scrubber.
   - `gw-cli`: Pure-`rustls` CLI (`health`, `key create`, `burst-test`) with zero `openssl-sys` or `native-tls` dependencies in `Cargo.lock`.
 
 ## Verified Measurements & Test Results (Checked 2026-12-03)
 
 | Check | Result | Observed Details |
 |---|---|---|
-| **Worker Unit/Integration (`cd worker && npm test`)** | **PASS (`6` files, `51/51` tests)** | `canonical.test.ts` (3), `health-and-gate.test.ts` (5), `ratelimit.test.ts` (5), `auth-keys.test.ts` (6), `router-breaker.test.ts` (17), `chat-stream-failover.test.ts` (15) via `vitest-pool-workers` |
+| **Worker Unit/Integration (`cd worker && npm test`)** | **PASS (`6` files, `57/57` tests)** | `canonical.test.ts` (3), `health-and-gate.test.ts` (5), `ratelimit.test.ts` (5), `auth-keys.test.ts` (6), `router-breaker.test.ts` (20), `chat-stream-failover.test.ts` (18) via `vitest-pool-workers` |
 | **Worker Typecheck (`cd worker && npm run typecheck`)** | **PASS (`0` errors)** | `tsc --noEmit -p tsconfig.json` |
-| **Staging Dry-Run & Bundle (`npx wrangler deploy --dry-run --env staging --outdir dist`)** | **PASS** | Wrangler upload report: `90.51 KiB` raw / `21.35 KiB` gzip (`worker/dist/index.js`: `92,684` bytes raw, `21,808` bytes via `gzip -c`), well under Cloudflare Free `3 MiB` (`3,145,728` bytes) limit |
+| **Staging Dry-Run & Bundle (`npx wrangler deploy --dry-run --env staging --outdir dist`)** | **PASS** | Wrangler upload report: `91.41 KiB` raw / `21.53 KiB` gzip (`worker/dist/index.js`: `93,604` bytes raw, `21,989` bytes via `gzip -c`), well under Cloudflare Free `3 MiB` (`3,145,728` bytes) limit |
 | **Rust Format & Lint (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`)** | **PASS (`0` warnings)** | `gw-core` and `gw-cli` clean |
-| **Rust Tests (`cargo test --workspace`)** | **PASS (`14/14` tests)** | `gw-cli` unit (`4` + `3`), `gw-cli` integration (`4`), `gw-core` vector/PII integration (`3`) |
+| **Rust Tests (`cargo test --workspace`)** | **PASS (`15/15` tests)** | `gw-cli` unit (`4` + `3`), `gw-cli` integration (`4`), `gw-core` vector/PII integration (`4`) |
 | **TLS Dependency Gate (`! grep -qE "openssl-sys\|native-tls" Cargo.lock`)** | **PASS (`0` matches)** | Pure `rustls` verified |
 | **Local E2E (`wrangler dev --config wrangler.test.jsonc --port 18787` + D1 `--local` + `gw-cli`)** | **PASS (exit `0`)** | `gw-cli health` -> `{"status":"ok","region":"asia-southeast1"}`; `gw-cli key create --rpm 5 --rpd 500` -> `201 Created`; `gw-cli burst-test --count 15 --expect-allowed 5 --path /v1/models --method GET` -> `total=15 ok=5 (expected=5) rate_limited(429)=10 other_errors=0 p50=1061.65ms p95=1062.16ms` |
 

@@ -246,17 +246,26 @@ export async function recordProviderOutcome(
         effectiveState,
         retryAfterSec,
       );
+      const nextCooldownUntil =
+        effectiveState === "OPEN"
+          ? Math.max(prev.cooldown_until, ts + cooldownSec)
+          : ts + cooldownSec;
+      const nextUpdatedAt =
+        effectiveState === "OPEN" && nextCooldownUntil <= prev.cooldown_until
+          ? prev.updated_at
+          : ts;
+
       nextRow = {
         provider,
         circuit_state: "OPEN",
         ewma_ttft_ms: prev.ewma_ttft_ms,
         consecutive_failures: nextFailures,
-        cooldown_until: ts + cooldownSec,
+        cooldown_until: nextCooldownUntil,
         daily_requests: prev.daily_requests,
         daily_tokens: prev.daily_tokens,
         quota_day: today,
         last_error_code: errorCode,
-        updated_at: ts,
+        updated_at: nextUpdatedAt,
       };
     } else {
       nextRow = {

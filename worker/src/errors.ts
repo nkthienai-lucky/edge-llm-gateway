@@ -59,6 +59,14 @@ export async function parseJsonBody<T>(
   req: Request,
   maxBytes: number,
 ): Promise<T> {
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
+    throw new GatewayError(
+      500,
+      "internal_error",
+      "Invalid maxBytes configuration for request body parsing.",
+    );
+  }
+
   const contentLengthHeader = req.headers.get("content-length");
   if (contentLengthHeader !== null) {
     const trimmed = contentLengthHeader.trim();

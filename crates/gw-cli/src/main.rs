@@ -112,14 +112,21 @@ async fn run_health(url: &str) -> Result<ExitCode> {
     let status = resp.status();
     let body = resp.text().await.context("failed to read /health body")?;
 
-    if !body.is_empty() {
-        println!("{body}");
-    }
-
     if status.is_success() {
+        if !body.is_empty() {
+            println!("{body}");
+        }
         Ok(ExitCode::SUCCESS)
     } else {
-        eprintln!("health check returned HTTP {}", status.as_u16());
+        if body.is_empty() {
+            eprintln!("health check returned HTTP {}", status.as_u16());
+        } else {
+            eprintln!(
+                "health check returned HTTP {}: {}",
+                status.as_u16(),
+                scrub_pii(&body)
+            );
+        }
         Ok(ExitCode::from(1))
     }
 }

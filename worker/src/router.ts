@@ -246,7 +246,11 @@ export function resolveRoutingContext(
   };
 }
 
-export function isProviderConfigured(provider: ProviderId, env: Env): boolean {
+export function isProviderConfigured(
+  provider: ProviderId,
+  env: Env,
+  hasExplicitModel = false,
+): boolean {
   switch (provider) {
     case "groq":
       return nonEmpty(env.GROQ_API_KEY) !== null;
@@ -263,7 +267,10 @@ export function isProviderConfigured(provider: ProviderId, env: Env): boolean {
     case "cerebras-opt":
       return nonEmpty(env.CEREBRAS_API_KEY) !== null;
     case "workers-ai":
-      return Boolean(env.AI) && nonEmpty(env.CF_WORKERS_AI_CHAT_MODEL) !== null;
+      return (
+        Boolean(env.AI) &&
+        (hasExplicitModel || nonEmpty(env.CF_WORKERS_AI_CHAT_MODEL) !== null)
+      );
     case "cf-byo-lora":
       return Boolean(env.AI) && nonEmpty(env.CF_BYO_LORA_ID) !== null;
     case "modal-vllm":
@@ -311,8 +318,9 @@ function isProviderEligible(
   healthMap: Map<ProviderId, ProviderHealthRow>,
   env: Env,
   nowSec: number,
+  hasExplicitModel = false,
 ): boolean {
-  if (!isProviderConfigured(provider, env)) {
+  if (!isProviderConfigured(provider, env, hasExplicitModel)) {
     return false;
   }
   if (ctx.privacyMode === "strict" && provider === "gemini") {
@@ -410,7 +418,7 @@ export function selectCandidates(
       if (
         ctx.explicitProvider &&
         ctx.explicitModel &&
-        isProviderEligible(ctx.explicitProvider, ctx, healthMap, env, ts)
+        isProviderEligible(ctx.explicitProvider, ctx, healthMap, env, ts, true)
       ) {
         results.push(
           scoreProvider(

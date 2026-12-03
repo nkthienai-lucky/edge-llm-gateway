@@ -45,3 +45,27 @@ Append-only log. Format mỗi mục: ngày, phân loại (`SUCCESS` / `WARNING` 
 - **What happened:** Ghi nhận từ `knowledge-assistant/LESSONS.md`: nếu cấu hình Wrangler dùng cho test có `"ai": { "binding": "AI" }`, `vitest-pool-workers` sẽ cố kết nối `api.cloudflare.com` lúc khởi tạo và fail trong môi trường offline.
 - **Why:** Workers AI binding luôn đòi remote preview session trong Miniflare/workerd.
 - **Next time:** Duy trì file `worker/wrangler.test.jsonc` riêng không khai báo `ai` binding và inject mock/fake cho `AI`/`VEC` trong unit test; đồng thời ghim `compatibility_date` khớp phiên bản `workerd` đã cài.
+
+## 2026-12-03 WARNING: Thay đổi lớn mặt bằng Free-Tier Cloud cuối 2026 (Cerebras, GitHub Models, Groq, Gemini)
+
+- **What happened:** Kiểm chứng trực tiếp các API free tháng 12/2026 cho thấy: (1) **Cerebras** bỏ free tier thường trực, chuyển sang `$5` trial 30 ngày đòi thẻ; (2) **GitHub Models** đóng cửa vĩnh viễn ngày `2026-07-30`; (3) **GroqCloud** gỡ `llama-3.3-70b-versatile` và `llama-3.1-8b-instant`, chuyển sang `qwen/qwen3.8-27b` và `openai/gpt-oss-120b`/`20b` với trần `8,000 TPM` nhưng **miễn tính token trong cached prompt prefix**; (4) **Google Gemini** deprecate `gemini-2.5-flash` từ `2026-12-01` để chuyển sang `gemini-3.5-flash-lite` và `gemini-3.8-flash`.
+- **Why:** Các hãng tái phân bổ năng lực phần cứng sang thế hệ model cuối 2026 và siết điều khoản free-tier.
+- **Next time:** Dùng pool free đứng sẵn gồm **Groq + Gemini 3.5/3.8 + Mistral + SambaNova + OpenRouter `:free` + Workers AI**, cấu hình model ID qua env var chứ không hardcode, và đặt system prompt tĩnh ở đầu để ăn Groq prompt caching. (Xem [ADR-006](docs/adr/ADR-006-late-2026-standing-free-provider-pool-and-model-selection.md).)
+
+## 2026-12-03 WARNING: `NVIDIA NIM` free tier chỉ dành cho thử nghiệm phi thương mại
+
+- **What happened:** Tra cứu điều khoản `build.nvidia.com` cho thấy gói Developer Prototyping miễn phí (`~40 RPM`) chỉ cho phép đánh giá/thử nghiệm phi thương mại.
+- **Why:** Vi phạm điều khoản nếu chuyển trực tiếp sang tenant trả phí thương mại.
+- **Next time:** Gắn flag `X-Commercial-Safe: true` (hoặc `tenant.plan == 'pro'`) để Router tự động bỏ qua `nvidia-nim` khi chạy traffic thương mại.
+
+## 2026-12-03 WARNING: Lưu ý huấn luyện `Qwen3.5` 4-bit trên RTX 5060 `8 GB` & Tối ưu Modal `vLLM`
+
+- **What happened:** Tài liệu Unsloth (2026) ghi nhận train `Qwen3.5` bằng QLoRA 4-bit có thể phát sinh sai số quant cao hơn bình thường, và bản BF16 LoRA (`~10 GB` cho `4B`) hoặc DPO/GRPO (`~12–18 GB`) đều vượt `8,151 MiB` VRAM của `RTX 5060`. Đồng thời, Modal **GPU Memory Snapshots** (`enable_gpu_snapshot=True` + `vllm serve --enable-sleep-mode`) cắt cold start xuống `~12s` (từ `~118s`).
+- **Why:** Kiến trúc hybrid của `Qwen3.5` nhạy với sai số 4-bit khi backprop và DPO cần giữ đồng thời policy + reference model.
+- **Next time:** Dùng `RTX 5060` cho QLoRA `Qwen3.5-4B` thử nghiệm nhanh và inference `Dynamic NVFP4` / `Unsloth Dynamic 2.0 GGUF`; chạy bản release **BF16 LoRA + DPO/GRPO** trên **Modal L4 (`24 GB`, `$30/mo` free)** và phục vụ qua `vLLM V1 + XGrammar + GPU Memory Snapshots`.
+
+## 2026-12-03 SUCCESS: `Inkling-2-Mini-GSQ-RCO-GGUF` và `@cf/qwen/qwen3-embedding-0.6b`
+
+- **What happened:** Kiểm chứng Hugging Face & Cloudflare catalog cho thấy `ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF` (`IQ3_S`, `3.50 bpw`, `10.50 GB` GPU + `0.93 GB` CPU RAM) đạt `99.2%` điểm base `26.07B` MoE và chạy hybrid được trên `RTX 5060 + 23 GiB RAM` với `llama-server b12611+` (`--n-cpu-moe 4 --spec-type draft-dspark`); còn `@cf/qwen/qwen3-embedding-0.6b` (`1024d`, `32k` ctx) chỉ tốn `~1,075 Neurons / 1M tokens` (~`9.3M` tokens/ngày free).
+- **Why:** Mixed-precision GSQ-RCO giữ attention/output ở bit cao còn MoE experts có thể offload sang RAM; `qwen3-embedding-0.6b` khớp chuẩn `1024` dims của Vectorize với chi phí Neuron cực thấp.
+- **Next time:** Đặt `@cf/qwen/qwen3-embedding-0.6b` làm embedding mặc định cho L2 Semantic Cache và `/v1/embeddings`, và dùng `Inkling-2-Mini-GSQ-RCO` / `Qwen3.6-35B-A3B` làm Private Zero-Quota Teacher trong pipeline distillation.

@@ -29,21 +29,21 @@ flowchart TB
         Cron["Cron Trigger (0 */6 * * *)\nRetention & Rollup Compaction"]
     end
 
-    subgraph Upstreams["Inference Upstreams ($0/tháng)"]
-        T1["Cerebras (~2k tok/s)"]
-        T2["Groq LPU (30 RPM)"]
-        T3["Gemini Flash (VN / Long Ctx)"]
-        T4["OpenRouter (:free)"]
-        T5["Workers AI (bge-m3 + LLM)"]
-        S1["Student: CF BYO-LoRA\n(Punica, 0 ms cold start)"]
-        S2["Student: Modal vLLM\n(L4 24GB, --enable-lora + AWQ)"]
+    subgraph Upstreams["Inference Upstreams ($0/tháng — Standing 12/2026)"]
+        T1["Groq LPU (qwen3.8-27b / gpt-oss)"]
+        T2["Gemini 3.5/3.8 Flash (VN / Long Ctx)"]
+        T3["Mistral / SambaNova / OpenRouter"]
+        T4["Workers AI (qwen3-embed + LLM)"]
+        T5["NVIDIA NIM (Non-commercial opt)"]
+        S1["Student: CF BYO-LoRA\n(Mistral-7B, Punica 0 ms)"]
+        S2["Student: Modal vLLM V1 + XGrammar\n(Qwen3.5, GPU Snapshots ~12s)"]
     end
 
     subgraph LLMOps["Observability & Control Plane ($0/tháng)"]
         LF["Langfuse Cloud Free\n(50k units/mo)"]
         GF["Grafana Cloud Free\n(OTLP Traces/Metrics/Logs)"]
         Rust["Rust Workspace (crates/)\ngw-core · gw-cli · gw-local"]
-        Train["Training & Quantize\nRTX 5060 8GB / Modal L4\nQLoRA + DPO + GGUF/AWQ"]
+        Train["Training & Private Teachers\nRTX 5060 8GB / Modal L4\nQwen3.5 + Inkling-2-Mini + NVFP4/GGUF"]
         HF["Hugging Face Hub\n(Model & Adapter Registry)"]
     end
 
@@ -75,20 +75,20 @@ sequenceDiagram
     participant W as CF Worker (Edge TS)
     participant D1 as D1 / Upstash
     participant V as Workers AI + Vectorize
-    participant U as Upstream Provider (Cerebras/Groq/...)
+    participant U as Upstream Provider (Groq/Gemini/Mistral/...)
     participant O as Langfuse + Grafana OTLP
 
     C->>W: POST /v1/chat/completions (Bearer gw_live_..., X-GW-Route: auto:fastest)
-    W->>D1: Verify HMAC key hash + Atomic rate limit (1 query)
+    W->>D1: Verify HMAC key hash + Atomic rate limit (1 batch)
     alt Over RPM/RPD limit
         W-->>C: 429 Too Many Requests (Retry-After)
     else Allowed
-        opt Cacheable (temp == 0 & Cache != bypass & Privacy != strict)
+        opt Cacheable (temp <= 0.05 & Cache != bypass & Privacy != strict)
             W->>D1: Lookup L1 exact_cache (SHA-256 canonical key)
             alt L1 HIT
                 W-->>C: 200 OK (X-GW-Cache-Status: HIT-L1, <50 ms)
             else L1 MISS & Semantic Cache ON
-                W->>V: Embed query (bge-m3) -> Vectorize topK=1
+                W->>V: Embed query (qwen3-embedding-0.6b) -> Vectorize topK=1
                 alt Cosine >= 0.96
                     W-->>C: 200 OK (X-GW-Cache-Status: HIT-L2)
                 end
@@ -114,7 +114,7 @@ sequenceDiagram
 |---|---|---|---|
 | **Edge Hot Path (`worker/`)** | TypeScript, Cloudflare Workers (`gcp:asia-southeast1`) | Auth, Atomic Rate Limit, L1/L2 Cache, Prompt lookup, Router + Circuit Breaker, SSE pass-through, Stateless MCP, async `waitUntil` telemetry | Không chạy Rust/WASM nặng; không chạy multi-step agent loop dài; không log secret/PII thô |
 | **Control Plane & Eval CLI (`crates/`)** | Rust (`gw-core`, `gw-cli`, `gw-local` dùng `rustls` + `Axum`) | Canonical hashing & PII scrubbing dùng chung spec, Local Axum dev gateway (phản chiếu `/v1/*`, `/mcp`, `/health`, `/admin/*` trên SQLite local dùng cùng DDL D1, trỏ tới Ollama/`llama.cpp` hoặc mock offline), Rust Eval Regression Gate, Burst Load Tester, Flywheel JSONL Exporter, GitOps sync | Không biên dịch lên Workers Free hot path (`workers-rs` vượt 10 ms CPU); không dùng `native-tls` |
-| **Distillation & Quantization (`training/`)** | Python (`transformers`, `peft`, `trl`, `bitsandbytes`, `llama.cpp`, `modal`) | QLoRA SFT, DPO alignment, GGUF (`FP16`/`Q8_0`/`Q4_K_M`) & AWQ 4-bit quantization, benchmark so sánh với Teacher, upload HF Hub & BYO-LoRA / Modal `vLLM` | Không tự ý promote model lên production nếu chưa qua Rust Eval Gate |
+| **Distillation & Quantization (`training/`)** | Python (`transformers`, `peft`, `trl`, `bitsandbytes`, `unsloth`, `llama.cpp`, `modal`) | QLoRA & BF16 LoRA SFT, DPO/GRPO alignment, `NVFP4`/`GSQ-RCO`/`Dynamic 2.0 GGUF`/`AWQ`/`FP8` quantization, benchmark so sánh với Teacher, upload HF Hub & BYO-LoRA / Modal `vLLM V1 + XGrammar` | Không tự ý promote model lên production nếu chưa qua Rust Eval Gate |
 | **Admin Console (`ui/`)** | React 19 + Vite + TypeScript (gắn qua Wrangler `[assets]` trên cùng Worker với `run_worker_first: ["/v1/*", "/mcp", "/admin/*", "/health"]`, `not_found_handling: "single-page-application"`) | Playground so sánh model song song, xem metrics/TTFT/cache/circuit-breaker, quản lý Prompt & A/B, tạo/thu hồi Virtual API Key, duyệt mẫu Flywheel | Không chứa Admin secret cứng trong bundle; Admin action luôn đòi `ADMIN_TOKEN` nhập phiên |
 
 ---
@@ -150,6 +150,8 @@ Cloudflare Workers Free giới hạn **10 ms CPU thực thi** cho mỗi request 
    - Google AI Studio free tier có thể sử dụng prompt cho mục đích cải thiện sản phẩm của Google. Do đó khi request gắn `X-Data-Privacy: strict` (hoặc tenant có cờ `privacy_mode = 'strict'`):
      - Router **loại bỏ Gemini free tier** khỏi danh sách ứng viên.
      - Tắt ghi vào `exact_cache`, `gw-semantic-cache` và `flywheel_samples`.
+   - **Commercial Safety Mode (`X-Commercial-Safe: true` hoặc `tenant.plan == 'pro'`):**
+     - Router **loại bỏ NVIDIA NIM** (vốn chỉ cấp miễn phí cho thử nghiệm phi thương mại).
    - **PII Scrubber 2 lớp (bảo toàn trần `10 ms` CPU):**
      - *Lớp Edge (`ctx.waitUntil`, `< 0.5 ms` CPU):* chạy bộ regex gọn nhẹ trên text cắt ngắn `<= 8 KB` để ẩn ngay Bearer/API key (`gw_live_...`, `sk-...`), email, số điện thoại/CCCD 10–12 chữ số trước khi ghi vào D1 `flywheel_samples` hoặc đẩy tới Langfuse.
      - *Lớp Rust Offline (`gw-cli flywheel export`):* chạy lần kiểm tra sâu thứ hai trên toàn bộ mẫu trước khi ghi file JSONL huấn luyện.

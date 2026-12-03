@@ -7,7 +7,7 @@
 ## 1. Quy ước chung & Headers
 
 ### 1.1 Authentication
-- **Data Plane (`/v1/*`) & MCP (`/mcp`):** `Authorization: Bearer gw_live_<...>`
+- **Data Plane (`/v1/*`) & MCP (`/mcp`):** `Authorization: Bearer gw_live_<...>` (hoặc `X-Internal-Token: <INTERNAL_TOKEN>` khi gọi nội bộ qua Cloudflare Service Binding từ worker cùng hệ sinh thái).
 - **Admin Plane (`/admin/*`):** `Authorization: Bearer <ADMIN_TOKEN>`
 - **Health (`/health`):** Công khai, không cần auth (chỉ trả trạng thái cơ bản, không lộ cấu hình).
 
@@ -15,27 +15,31 @@
 | Header | Giá trị hợp lệ | Mặc định | Ý nghĩa |
 |---|---|---|---|
 | `X-GW-Route` | `auto:fastest` \| `auto:smart` \| `auto:quota` \| `auto:distilled` \| `explicit` | *(suy ra theo bảng ưu tiên)* | Chiến lược chọn model |
+| `X-GW-No-Fallback` | `false` \| `true` | `false` | `true` = tắt failover tự động sang provider khác khi gọi `explicit` |
 | `X-GW-Cache` | `default` \| `bypass` \| `exact-only` | `default` | Điều khiển L1/L2 cache |
 | `X-GW-Prompt` | `<slug>` \| `<slug>@v<N>` | *(none)* | Nạp system prompt (+ schema nếu có) từ Prompt Registry; bỏ `@v<N>` sẽ áp dụng A/B experiment nếu đang bật |
 | `X-GW-Prompt-Mode` | `prepend` \| `override` | `prepend` | Nếu caller đã gửi `system` message: chèn prompt registry lên trước hoặc ghi đè |
 | `X-GW-Session` | string (`<= 64` chars) | *(none)* | Nhóm các lượt gọi vào cùng trace session trên Langfuse |
 | `X-Data-Privacy` | `standard` \| `strict` | `standard` | `strict` = bỏ qua Gemini free tier, tắt cache L1/L2, tắt lưu flywheel |
+| `X-Commercial-Safe` | `false` \| `true` | `false` | `true` = loại bỏ NVIDIA NIM free tier (vốn chỉ cấp phép thử nghiệm phi thương mại) |
 
 **Thứ tự ưu tiên Routing (Precedence):**
 1. Nếu `X-GW-Route` được gửi tường minh → dùng chế độ đó (nếu là `explicit`, dùng `body.model`).
 2. Nếu không có `X-GW-Route`:
    - `body.model` bắt đầu bằng `auto:` → dùng chế độ `auto:*` đó.
-   - `body.model` có dạng `<provider>:<model>` (vd `cerebras:llama-3.3-70b`) → `explicit`.
+   - `body.model` có dạng `<provider>:<model>` (vd `groq:qwen/qwen3.8-27b`) → `explicit`.
    - `body.model` là alias chuẩn OpenAI (vd `gpt-4o`, `gpt-4o-mini`, `gpt-3.5-turbo`) → map qua bảng alias sang `auto:smart` hoặc `auto:fastest` để SDK OpenAI chạy mượt không cần sửa code.
 3. Nếu không khớp mục 1–2 và request có dùng `X-GW-Prompt` → dùng `prompts.default_route`.
 4. Mặc định cuối cùng → `DEFAULT_ROUTE_MODE` (`auto:fastest`).
+
+**Tối ưu Groq Prompt Caching:** khi render `X-GW-Prompt`, luôn đặt `system_template` tĩnh ở message `system` đầu tiên (không chèn timestamp hay ID động vào đầu system prompt) để tái sử dụng cached prefix trên Groq — phần prefix cache không bị trừ vào hạn mức `8,000 TPM`.
 
 **Quy tắc gộp `response_format` khi dùng `X-GW-Prompt`:** nếu caller gửi `response_format` trong body thì ưu tiên `response_format` của caller; nếu caller bỏ trống và prompt trong registry có `json_schema`, gateway tự gắn `response_format` từ prompt.
 
 ### 1.3 Response Diagnostic Headers
 Mọi response thành công từ `/v1/chat/completions` đều trả kèm:
 - `X-GW-Request-Id`: UUID v4 dùng đối chiếu trên Langfuse / Grafana / D1 `request_logs`
-- `X-GW-Provider`: `cerebras` \| `groq` \| `gemini` \| `openrouter` \| `workers-ai` \| `cf-byo-lora` \| `modal-vllm` \| `cache`
+- `X-GW-Provider`: `groq` \| `gemini` \| `mistral` \| `sambanova` \| `nvidia-nim` \| `openrouter` \| `workers-ai` \| `cf-byo-lora` \| `modal-vllm` \| `cerebras-opt` \| `cache`
 - `X-GW-Model-Used`: tên model thực tế đã phục vụ
 - `X-GW-Cache-Status`: `HIT-L1` \| `HIT-L2` \| `MISS` \| `BYPASS`
 - `X-GW-TTFT-Ms`: thời gian tới token đầu tiên (ms)
@@ -82,7 +86,7 @@ Tương thích OpenAI Chat Completions API (hỗ trợ `stream: true|false`, `re
 - Chuẩn hóa các điểm khác biệt giữa Gemini / Workers AI / OpenRouter về đúng định dạng `chat.completion.chunk` của OpenAI trước khi đẩy xuống client.
 
 ### 2.2 `POST /v1/embeddings`
-- Mặc định dùng `@cf/baai/bge-m3` (`1024` dims) trên Workers AI (hoặc model chỉ định).
+- Mặc định dùng `@cf/qwen/qwen3-embedding-0.6b` (`1024` dims, `32k` ctx) trên Workers AI, fallback `@cf/baai/bge-m3` (hoặc model chỉ định).
 - Trả về đúng chuẩn `{"object":"list","data":[{"object":"embedding","index":0,"embedding":[...]}],"model":"...","usage":{...}}`.
 
 ### 2.3 `GET /v1/models`

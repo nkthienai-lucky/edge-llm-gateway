@@ -8,20 +8,21 @@
 
 Router tự động lọc bỏ mọi provider chưa được cấu hình API key, đang ở trạng thái `OPEN`, hoặc vi phạm ràng buộc quyền riêng tư/context length.
 
-| Route Mode | Ưu tiên lựa chọn & Thứ tự Fallback | Phù hợp cho |
+| Route Mode | Ưu tiên lựa chọn & Thứ tự Fallback (12/2026 Standing Free) | Phù hợp cho |
 |---|---|---|
-| `auto:fastest` *(mặc định)* | `Cerebras` (~2,000 tok/s) → `Groq` → `CF BYO-LoRA` (nếu có) → `Gemini Flash` → `Workers AI` → `OpenRouter :free` | Chat realtime, autocomplete, tool-calling ngắn (`<= 8k` tokens) |
-| `auto:smart` | Nếu `est_tokens > 4000` hoặc `json_schema` phức tạp: `Gemini Flash` → `Cerebras` (chỉ khi `<= 6500` est_tokens) → `OpenRouter :free` → `Workers AI`. Nếu ngắn (`<= 4000`): `Cerebras` → `Gemini Flash` → `Groq` → `OpenRouter :free` | Trích xuất JSON tiếng Việt/song ngữ, phân tích tài liệu vừa |
-| `auto:quota` | Sắp xếp tăng dần theo `daily_requests / soft_daily_cap` (`cerebras: 1000`, `groq: 900`, `gemini: 1000`, `openrouter: 45`, `workers-ai: 500`, `cf-byo-lora: 300`, `modal-vllm: 200`) | Chạy batch eval, nạp flywheel, lưu lượng nền |
-| `auto:distilled` | `CF BYO-LoRA` (`0 ms` cold start) → `Modal vLLM --enable-lora` (chỉ chọn khi đã warm hoặc pre-warm OK) → Fallback `Cerebras` / `Gemini Flash` | Production inference trên Student SLM sau khi đã qua Eval Gate |
+| `auto:fastest` *(mặc định)* | `Groq` (`openai/gpt-oss-20b` / `qwen/qwen3.8-27b`) → `CF BYO-LoRA` (`0 ms`, nếu có) → `Mistral` → `Gemini 3.5 Flash-Lite` → `NVIDIA NIM` *(chỉ khi `X-Commercial-Safe != true`)* → `Workers AI` → `OpenRouter :free` *(nếu `CEREBRAS_API_KEY` được nạp, ưu tiên tương đương Groq)* | Chat realtime, autocomplete, tool-calling ngắn (`<= 6k` tokens) |
+| `auto:smart` | Nếu `est_tokens > 4000` hoặc `json_schema` phức tạp: `Gemini 3.5/3.8 Flash` → `Mistral` → `SambaNova` (`gpt-oss-120b` / `gemma-4-31B-it`) → `NVIDIA NIM` *(nếu non-commercial)* → `Groq` (`<= 6k` est_tokens) → `OpenRouter :free`. Nếu ngắn (`<= 4000`): `Groq qwen3.8-27b` → `Gemini 3.5 Flash-Lite` → `Mistral` → `OpenRouter :free` | Trích xuất JSON tiếng Việt/song ngữ, phân tích tài liệu |
+| `auto:quota` | Sắp xếp tăng dần theo `daily_requests / soft_daily_cap` (`groq: 900`, `gemini: 800`, `mistral: 800`, `nvidia-nim: 500`, `cerebras-opt: 500`, `workers-ai: 500`, `cf-byo-lora: 300`, `modal-vllm: 200`, `openrouter: 45`, `sambanova: 18`) | Chạy batch eval, nạp flywheel, lưu lượng nền |
+| `auto:distilled` | `CF BYO-LoRA` (`0 ms` cold start) → `Modal vLLM --enable-lora` (chỉ chọn khi warm / snapshot restored `~12s`) → Fallback `Groq` / `Gemini 3.5 Flash-Lite` | Production inference trên Student SLM sau khi đã qua Eval Gate |
 | `explicit` | Đúng `<provider>:<model>` do client chỉ định (chỉ fallback nếu client không set `X-GW-No-Fallback: true`) | Benchmark cố định 1 model, A/B testing |
 
 ### Quy tắc lọc ứng viên & Adapter Upstream
 1. **Privacy Lock:** Nếu `X-Data-Privacy: strict` hoặc `tenant.privacy_mode == 'strict'` → loại `gemini` (free tier) khỏi danh sách ứng viên.
-2. **Context Window Guard:** Ước lượng token input `est_tokens = ceil(char_len / 3.2)` (an toàn cho tiếng Việt). Nếu `est_tokens > 6500` → loại `cerebras` free (vốn giới hạn context `~8,192`) và `groq` model có TPM thấp.
-3. **Structured Output & Adapter Format:**
+2. **Commercial-Safe Lock:** Nếu `X-Commercial-Safe: true` hoặc `tenant.plan == 'pro'` → loại `nvidia-nim` (chỉ cấp miễn phí cho thử nghiệm phi thương mại).
+3. **Context Window & Groq TPM Guard:** Ước lượng token input `est_tokens = ceil(char_len / 3.2)` (an toàn cho tiếng Việt). Nếu `est_tokens > 6000` → loại `groq` model bị trần `8,000 TPM` để tránh đốt hết quota phút trong 1–2 request (ưu tiên `gemini` hoặc `mistral`). Với mọi prompt dùng lại trên `groq`, luôn đặt **system prompt tĩnh ở đầu** để ăn Groq cached prefix (không tính vào `8k TPM`).
+4. **Structured Output & Adapter Format:**
    - **Gemini API:** sử dụng trực tiếp OpenAI-compatible endpoint của Google (`https://generativelanguage.googleapis.com/v1beta/openai/chat/completions`) để không cần viết translator phức tạp ở Edge (`< 5 ms` CPU).
-   - **Structured Output (`json_schema` / `tools`):** ưu tiên `gemini`, `cerebras`, `groq`, `cf-byo-lora`, `modal-vllm`; các model chat chung trên `workers-ai` đóng vai trò fallback cuối kèm chỉ dẫn JSON trong system prompt.
+   - **Structured Output (`json_schema` / `tools`):** ưu tiên `gemini`, `groq`, `mistral`, `cf-byo-lora`, `modal-vllm` (`XGrammar`); các model chat chung trên `workers-ai` đóng vai trò fallback cuối kèm chỉ dẫn JSON trong system prompt.
 
 ---
 
@@ -87,10 +88,10 @@ Request chỉ đi qua L1/L2 Cache khi thỏa mãn **tất cả**:
 - **Chi phí:** `0` neuron, `0` token, latency `<50 ms` (`Upstash` ~`10–25 ms`, `D1` ~`15–40 ms`).
 - **Xử lý khi client yêu cầu `stream: true` mà HIT cache:** Worker tổng hợp 1–2 SSE chunk chuẩn OpenAI từ `response_json` đã cache + `[DONE]`, giữ nguyên tính tương thích SDK 100%.
 
-### 4.3 L2 Semantic Cache (Workers AI `bge-m3` + Vectorize `1024d`)
+### 4.3 L2 Semantic Cache (Workers AI `@cf/qwen/qwen3-embedding-0.6b` + Vectorize `1024d`)
 - **Giới hạn phạm vi (Single-Turn Only):** Chỉ kích hoạt khi `X-GW-Cache === "default"`, `ENABLE_SEMANTIC_CACHE === "true"`, **chỉ có đúng 1 `user` message** (kèm tối đa 1 `system` message), độ dài `>= 16` ký tự, và không có stateful `tools` — hội thoại nhiều lượt bỏ qua L2 để tránh nhầm ngữ cảnh.
 - **Quy trình:**
-  1. Gọi Workers AI `@cf/baai/bge-m3` tạo vector `1024` chiều cho text chuẩn hóa NFC.
+  1. Gọi Workers AI `@cf/qwen/qwen3-embedding-0.6b` tạo vector `1024` chiều cho text chuẩn hóa NFC (fallback `@cf/baai/bge-m3`; mỗi 1M tokens chỉ tốn `~1,075` Neurons trong tổng `10,000 Neurons/ngày`).
   2. Query Vectorize `gw-semantic-cache` với bộ filter bắt buộc (đều đã đánh metadata index): `{ tenant_id, model_group, prompt_ref, schema_hash, experiment_variant }`, `topK: 1`.
   3. Nếu `match.score >= 0.96` và `expires_at > now` → đọc `exact_cache` theo `match.metadata.exact_cache_key` → trả về `X-GW-Cache-Status: HIT-L2`.
   4. Nếu MISS → sau khi upstream trả lời hợp lệ (`schema_valid !== 0`), ghi vào `exact_cache` (kèm `vector_id`) và `waitUntil(VEC.upsert(...))`.

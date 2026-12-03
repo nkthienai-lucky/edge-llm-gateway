@@ -87,7 +87,7 @@ CREATE TABLE IF NOT EXISTS exact_cache (
 CREATE INDEX IF NOT EXISTS idx_exact_cache_expires ON exact_cache(expires_at);
 
 CREATE TABLE IF NOT EXISTS provider_health (
-  provider        TEXT PRIMARY KEY,              -- 'cerebras' | 'groq' | 'gemini' | 'openrouter' | 'workers-ai' | 'cf-byo-lora' | 'modal-vllm'
+  provider        TEXT PRIMARY KEY,              -- 'groq' | 'gemini' | 'mistral' | 'sambanova' | 'nvidia-nim' | 'openrouter' | 'workers-ai' | 'cf-byo-lora' | 'modal-vllm' | 'cerebras-opt'
   circuit_state   TEXT NOT NULL DEFAULT 'CLOSED',-- 'CLOSED' | 'OPEN' | 'HALF_OPEN'
   ewma_ttft_ms    REAL NOT NULL DEFAULT 500.0,
   consecutive_failures INTEGER NOT NULL DEFAULT 0,
@@ -123,8 +123,8 @@ CREATE TABLE IF NOT EXISTS experiments (
   id              TEXT PRIMARY KEY,              -- e.g. 'exp_lora_canary_01'
   name            TEXT NOT NULL,
   kind            TEXT NOT NULL,                 -- 'prompt_ab' | 'model_canary' | 'model_shadow'
-  control_ref     TEXT NOT NULL,                 -- e.g. 'cerebras:llama-3.3-70b' or 'json-extract@v1'
-  treatment_ref   TEXT NOT NULL,                 -- e.g. 'cf-byo-lora:gemma-2b-json-v2' or 'json-extract@v2'
+  control_ref     TEXT NOT NULL,                 -- e.g. 'groq:qwen/qwen3.8-27b' or 'json-extract@v1'
+  treatment_ref   TEXT NOT NULL,                 -- e.g. 'cf-byo-lora:mistral-7b-json-v1' or 'json-extract@v2'
   traffic_pct     INTEGER NOT NULL DEFAULT 10,   -- 0..100
   status          TEXT NOT NULL DEFAULT 'active',-- 'draft' | 'active' | 'paused' | 'promoted' | 'rolled_back'
   created_at      INTEGER NOT NULL,
@@ -192,11 +192,11 @@ CREATE TABLE IF NOT EXISTS flywheel_samples (
 CREATE INDEX IF NOT EXISTS idx_flywheel_task_score ON flywheel_samples(task_type, schema_valid, judge_score);
 
 CREATE TABLE IF NOT EXISTS model_versions (
-  id              TEXT PRIMARY KEY,              -- e.g. 'mv_gemma2b_json_v1'
-  base_model      TEXT NOT NULL,                 -- e.g. 'google/gemma-2-2b-it'
-  method          TEXT NOT NULL,                 -- 'qlora_sft' | 'qlora_dpo'
-  quantization    TEXT NOT NULL,                 -- 'unquantized_lora' | 'gguf_q4_k_m' | 'gguf_q8_0' | 'awq_4bit' | 'fp16'
-  serving_target  TEXT NOT NULL,                 -- 'cf-byo-lora' | 'modal-vllm' | 'local-ollama'
+  id              TEXT PRIMARY KEY,              -- e.g. 'mv_qwen35_4b_json_v1'
+  base_model      TEXT NOT NULL,                 -- e.g. 'Qwen/Qwen3.5-4B' | 'Qwen/Qwen3.5-9B' | 'mistralai/Mistral-7B-Instruct-v0.2'
+  method          TEXT NOT NULL,                 -- 'qlora_sft' | 'bf16_lora_sft' | 'dpo' | 'grpo'
+  quantization    TEXT NOT NULL,                 -- 'unquantized_lora' | 'nvfp4' | 'gguf_dynamic_2_0' | 'gguf_q4_k_m' | 'gguf_iq3_s' | 'awq_4bit' | 'fp8' | 'fp16'
+  serving_target  TEXT NOT NULL,                 -- 'cf-byo-lora' | 'modal-vllm' | 'local-llama-server'
   artifact_uri    TEXT NOT NULL,                 -- e.g. 'hf://user/repo@rev' or 'cf-finetune://<id>'
   artifact_sha256 TEXT NOT NULL,
   eval_dataset_sha256 TEXT NOT NULL,
@@ -213,7 +213,7 @@ CREATE TABLE IF NOT EXISTS model_versions (
 ## 2. Cloudflare Vectorize Index (L2 Semantic Cache)
 
 - **Index Name:** `gw-semantic-cache`
-- **Embedding Model:** `@cf/baai/bge-m3` trên Cloudflare Workers AI (`1024` dimensions, hỗ trợ tốt tiếng Việt & song ngữ).
+- **Embedding Model:** `@cf/qwen/qwen3-embedding-0.6b` trên Cloudflare Workers AI (`1024` dimensions, context tới `32k`, chi phí `~1,075 Neurons / 1M tokens` ≈ `9.3M` tokens/ngày free; fallback `@cf/baai/bge-m3`).
 - **Metric:** `cosine`.
 - **Metadata Indexes (bắt buộc tạo trước khi `upsert`):** `tenant_id` (string), `model_group` (string), `prompt_ref` (string), `schema_hash` (string), `experiment_variant` (string).
 - **Vector ID:** `sc_<tenant_id>_<sha256_prefix_24>` (lưu kèm vào `exact_cache.vector_id` để `POST /admin/cache/purge` có thể gọi `VEC.deleteByIds`).

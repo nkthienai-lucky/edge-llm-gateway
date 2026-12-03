@@ -4,7 +4,7 @@
 - **Liên quan:** [03 — Data Model](../03-DATA-MODEL.md), [07 — LLMOps & Monitoring](../07-LLMOPS-MONITORING-AND-CICD.md)
 
 ## Context (Bối cảnh)
-Một cổng API thương mại-sẵn sàng cần chặn chính xác RPM/RPD theo từng Virtual Key để không bị lạm dụng đốt sạch hạn mức free của Cerebras/Groq/Gemini.
+Một cổng API thương mại-sẵn sàng cần chặn chính xác RPM/RPD theo từng Virtual Key để không bị lạm dụng đốt sạch hạn mức free của Groq/Gemini/Mistral.
 
 Kết quả đo đạc burst thực tế từ dự án `vision-assistant/LESSONS.md` (2026-12-01) cho thấy **Cloudflare Rate Limiting binding KHÔNG chặn được burst đồng thời**: khi bắn `12` request song song vào endpoint giới hạn `6/phút` và `300` request song song vào endpoint giới hạn `120/phút`, toàn bộ request đều lọt qua mà không nhận `429`.
 

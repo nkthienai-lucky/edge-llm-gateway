@@ -28,7 +28,7 @@ Request Done
 ```
 
 ### 2.1 Langfuse Cloud Free (`50,000 units/tháng`, giữ `30 ngày`)
-- **Endpoint:** `POST https://cloud.langfuse.com/api/public/ingestion`
+- **Endpoint:** `POST ${LANGFUSE_BASE_URL}/api/public/ingestion` (mặc định `https://cloud.langfuse.com/api/public/ingestion`)
 - **Auth:** `Authorization: Basic ${base64(LANGFUSE_PUBLIC_KEY + ":" + LANGFUSE_SECRET_KEY)}`
 - **Cấu trúc Batch (giữ tổng payload `< 3.5 MB`):**
   ```json
@@ -76,7 +76,7 @@ Request Done
 
 ### 2.3 Bộ Panel Grafana Dashboard (`ops/grafana-dashboard.json`)
 1. **Throughput & Availability:** Req/s theo route (`auto:fastest`, `smart`, `distilled`), % `2xx` vs `429` vs `5xx`.
-2. **Latency Breakdown:** P50 / P95 / P99 TTFT theo từng provider (`Cerebras` vs `Groq` vs `Gemini` vs `BYO-LoRA` vs `Modal vLLM`).
+2. **Latency Breakdown:** P50 / P95 / P99 TTFT theo từng provider (`Groq` vs `Gemini 3.5/3.8` vs `Mistral` vs `SambaNova` vs `BYO-LoRA` vs `Modal vLLM`).
 3. **Cache Efficiency:** Tỷ lệ `HIT-L1`, `HIT-L2`, `MISS`, ước tính số token & USD tiết kiệm được.
 4. **Resilience & Quotas:** Trạng thái Circuit Breaker (`0=CLOSED, 1=HALF_OPEN, 2=OPEN`), số lần failover, % tiêu thụ quota ngày trên Workers AI / Groq / D1.
 5. **Canary / Quality:** So sánh `schema_pass_rate` và `judge_score` giữa Teacher vs Student SLM theo thời gian.

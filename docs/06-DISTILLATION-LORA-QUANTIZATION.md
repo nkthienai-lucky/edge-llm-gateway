@@ -1,6 +1,6 @@
 # 06 — Distillation, QLoRA/DPO, Quantization & Student Serving
 
-> **Mục tiêu:** Biến dữ liệu chạy thật qua gateway thành vòng lặp tự cải tiến (**Data Flywheel**): trích xuất dữ liệu sạch → fine-tune **QLoRA SFT + DPO** → lượng tử hóa (**GGUF / AWQ**) có đo đạc đánh đổi → triển khai Student SLM lên **Cloudflare Workers AI BYO-LoRA (`0 ms` cold start)** và **Modal `vLLM`** ở chi phí **$0/tháng**.
+> **Mục tiêu:** Biến dữ liệu chạy thật qua gateway thành vòng lặp tự cải tiến (**Data Flywheel**): trích xuất dữ liệu sạch → fine-tune **QLoRA/BF16-LoRA SFT + DPO** → lượng tử hóa (**`NVFP4` / `Dynamic 2.0 GGUF` / `AWQ` / `FP8`**) có đo đạc đánh đổi → triển khai Student SLM lên **Cloudflare Workers AI BYO-LoRA (`0 ms` cold start)** và **Modal `vLLM V1 + XGrammar + GPU Snapshots`** ở chi phí **$0/tháng**.
 
 ---
 
@@ -29,57 +29,59 @@ Lọc: schema_valid=1, judge_score >= 0.85, khử trùng lặp cosine/hash
 
 ---
 
-## 2. Pipeline Huấn luyện QLoRA SFT + DPO (`training/`)
+## 2. Pipeline Huấn luyện QLoRA / BF16-LoRA + DPO (`training/`)
 
-Để tương thích chặt chẽ với danh sách base model được **Cloudflare Workers AI BYO-LoRA** hỗ trợ (hiện hỗ trợ `Mistral-7B-v0.2`, `Gemma-1 2B/7B`, `Llama-2-7B`; chưa hỗ trợ `Qwen2.5` hay `Gemma-2`), pipeline chia **2 track rõ ràng và bổ trợ nhau**:
+Dựa trên kiểm chứng thực tế tháng 12/2026 ([09 — Model & Hardware Research](09-MODEL-AND-HARDWARE-RESEARCH.md)), pipeline chia **3 track rõ ràng** khớp đúng phần cứng local `RTX 5060 8 GB`, `Modal L4 24 GB` (`$30/mo` free), và `Cloudflare BYO-LoRA`:
 
-### Track A — GPU Local `NVIDIA RTX 5060` (`8,151 MiB` VRAM, CUDA `13.3`)
-- **Mục tiêu:** Fine-tune tiếng Việt chất lượng cao & thực nghiệm Quantization `GGUF` (`FP16` vs `Q8_0` vs `Q4_K_M`) trên máy local (`Qwen/Qwen2.5-3B-Instruct`), đồng thời hỗ trợ train `google/gemma-2b-it` khi muốn test BYO-LoRA hoàn toàn offline/local không cần Modal.
-- **Cấu hình QLoRA SFT an toàn `<6.5 GB` VRAM:**
-  - `load_in_4bit=True`, `bnb_4bit_quant_type="nf4"`, `bnb_4bit_use_double_quant=True`, `bnb_4bit_compute_dtype=torch.bfloat16`
-  - `gradient_checkpointing=True`, `max_seq_length=1536`, `per_device_train_batch_size=1`, `gradient_accumulation_steps=16`
-  - LoRA: `r=16`, `lora_alpha=32`, `lora_dropout=0.05`, target `q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj`
-  - Optimizer: `paged_adamw_8bit`, cosine LR `2e-4`, warmup `5%`.
-- **Cấu hình DPO (TRL `DPOTrainer`):** chạy ngay trên adapter SFT với `beta=0.1`, `lr=5e-5`, `max_length=1536`, ưu tiên sửa lỗi schema JSON, sai kiểu dữ liệu và bịa trường khi văn bản thiếu thông tin.
+### Track A — Local `RTX 5060 (8 GB Blackwell)` + `i7-10700 (23 GiB RAM)`
+- **Student SFT nhanh:** **`Qwen/Qwen3.5-4B`** bằng **QLoRA 4-bit** (`~5–6 GB` peak VRAM, `max_seq_length <= 2048`, `per_device_train_batch_size=1`, `gradient_accumulation_steps=16`, `r=16`, `lora_alpha=32`, `paged_adamw_8bit`).
+- **Private Zero-Quota Teachers (Sinh dữ liệu Flywheel miễn phí, không giới hạn RPD):**
+  - **`ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF`** (`IQ3_S`, `3.50 bpw`, `10.50 GB` GPU + `0.93 GB` CPU BF16 embedding, `99.2%` base recovery) + `dspark` speculative decoding (`--spec-type draft-dspark --spec-draft-n-max 5`), chạy hybrid qua `llama-server b12611+` (`--n-cpu-moe 4 -fa on -ctk q4_0 -ctv q4_0 -t 8`).
+  - **`Qwen/Qwen3.6-35B-A3B`** (`35B` MoE / `3B` active, đã đo `15–27 tok/s` với `--n-cpu-moe`).
 
-### Track B — Modal Starter (`$30/tháng` credit free, GPU `L4 24 GB VRAM`) — Shared Cloud Base
-- **Base model dùng chung cho cả 2 đường Cloud Serving:** **`mistralai/Mistral-7B-Instruct-v0.2`** (1 lần train QLoRA/DPO trên Modal L4 tạo ra **đồng thời** adapter unquantized `r=16` cho `@cf/mistral/mistral-7b-instruct-v0.2-lora` VÀ bản merged `AWQ 4-bit` + LoRA cho Modal `vLLM`).
-- Bật `max_containers=1`, scale-to-zero, lưu Hugging Face cache trong `modal.Volume` để không tải lại weights nhiều lần.
+### Track B — Modal Starter (`$30/tháng` free credit, GPU `L4 24 GB VRAM`) — Release Training
+- **Vì sao train release trên Modal L4?** Unsloth khuyến cáo 4-bit QLoRA trên `Qwen3.5` có sai lệch lượng tử hóa khi backprop, còn **BF16 LoRA (`~10 GB` cho `4B`, `~22 GB` cho `9B`)** và **DPO/GRPO (`~12–18 GB`)** vượt `8 GB` của `RTX 5060`.
+- **Thực thi:** Train **`Qwen/Qwen3.5-4B`** hoặc **`Qwen/Qwen3.5-9B`** với **BF16 LoRA SFT + DPO (`beta=0.1`, `lr=5e-5`)** trên L4 (`max_containers=1`, cache weights trên `modal.Volume`).
+
+### Track C — Cloudflare Workers AI BYO-LoRA (`0 ms` Cold Start Edge Canary)
+- **Base model:** **`mistralai/Mistral-7B-Instruct-v0.2`** (thuộc danh sách hỗ trợ chính thức `@cf/mistral/mistral-7b-instruct-v0.2-lora`; Cloudflare chưa hỗ trợ `Qwen3.5` hay `Gemma-4`).
+- Train BF16/QLoRA trên `Modal L4` → xuất adapter **unquantized** (`r=16`, `< 300 MB`, `"model_type": "mistral"`).
 
 ---
 
 ## 3. Lượng tử hóa & Ma trận Benchmark (Quantization Lab)
 
-Mọi model sau khi hoàn tất SFT + DPO đều phải chạy **bảng đo đối chứng 4 mức nén** trên cùng tập `eval/held_out.jsonl`:
+Mọi model sau khi hoàn tất SFT + DPO đều phải chạy **bảng đo đối chứng** trên cùng tập `eval/held_out.jsonl`:
 
 | Biến thể | Định dạng | Mục tiêu triển khai | Các chỉ số bắt buộc đo & ghi vào `model_versions` |
 |---|---|---|---|
-| **Baseline Teacher** | Cloud API (`Gemini Flash` / `Cerebras`) | Đường chuẩn trần chất lượng | Schema Pass %, Field F1, Tool Acc, Abstain Acc, P50/P95 TTFT |
-| **Zero-shot Base SLM** | `FP16` / `BF16` chưa fine-tune | Chứng minh mức tăng từ QLoRA+DPO | Như trên + Peak VRAM (MB) |
-| **Student Merged `FP16`** | `safetensors` (`BF16/FP16`) | Mức chuẩn trước khi nén | Như trên + Disk size (GB) |
-| **Student `Q8_0` / `AWQ 4-bit`** | `GGUF Q8_0` (local) & `AWQ` (Modal `vLLM`) | Cân bằng chất lượng / VRAM | Delta F1 so với `FP16`, Peak VRAM, tok/s |
-| **Student `Q4_K_M`** | `GGUF Q4_K_M` (`llama.cpp` / Ollama) | Tối ưu CPU/RAM/8GB GPU | Delta F1 so với `FP16`, Peak VRAM, tok/s |
+| **Baseline Cloud Teacher** | Cloud API (`Gemini 3.5/3.8` / `Groq qwen3.8`) | Đường chuẩn cloud | Schema Pass %, Field F1, Tool Acc, Abstain Acc, P50/P95 TTFT |
+| **Private MoE Teacher** | `Inkling-2-Mini-GSQ-RCO-IQ3_S` / `Qwen3.6-35B-A3B` | Đường chuẩn local/Modal free | Như trên + Peak VRAM/RAM, tok/s |
+| **Zero-shot Base SLM** | `Qwen3.5-4B/9B` chưa fine-tune | Chứng minh mức tăng từ LoRA+DPO | Như trên + Peak VRAM (MB) |
+| **Student Merged `FP16/BF16`** | `safetensors` | Mức chuẩn trước khi nén | Như trên + Disk size (GB) |
+| **Student `Dynamic NVFP4` / `AWQ` / `FP8`** | `NVFP4` (`RTX 5060`), `FP8`/`AWQ` (`Modal vLLM`) | Inference tốc độ cao trên GPU | Delta F1 so với `FP16`, Peak VRAM, tok/s |
+| **Student `Dynamic 2.0 GGUF` (`Q4_K_M` / `Q8_0`)** | `Unsloth Dynamic 2.0 GGUF` (`llama-server`) | Tối ưu 8 GB VRAM / CPU RAM | Delta F1 so với `FP16`, Peak VRAM, tok/s |
 
-> **Luật cứng chống suy giảm âm thầm:** Chỉ chấp nhận bản quantized (`Q4_K_M` hoặc `AWQ`) nếu độ tụt `Field F1` so với `FP16` **không quá `2.0%`** và `JSON Schema Pass Rate >= 95.0%`.
+> **Luật cứng chống suy giảm âm thầm:** Chỉ chấp nhận bản quantized (`NVFP4` / `Dynamic 2.0 Q4_K_M` / `AWQ` / `FP8`) nếu độ tụt `Field F1` so với `FP16` **không quá `2.0%`** và `JSON Schema Pass Rate >= 95.0%`.
 
 ---
 
 ## 4. Triển khai Student Serving 0đ (Hai đường bổ trợ nhau)
 
-Theo [ADR-004](adr/ADR-004-dual-student-serving-byo-lora-and-modal-vllm.md), hệ thống tách rõ **2 artifact đầu ra** để tận dụng thế mạnh riêng của từng nền tảng free:
+Theo [ADR-004](adr/ADR-004-dual-student-serving-byo-lora-and-modal-vllm.md) và [ADR-006](adr/ADR-006-late-2026-standing-free-provider-pool-and-model-selection.md), hệ thống tách rõ **2 đường serving**:
 
 ### Đường 1 — Cloudflare Workers AI BYO-LoRA (`0 ms` Cold Start, ưu tiên Canary)
-- **Điều kiện kỹ thuật bắt buộc (đã kiểm chứng 2026):**
-  - Base model thuộc danh sách Cloudflare hỗ trợ `-lora` (ví dụ `@cf/google/gemma-2b-it-lora`, `@cf/mistral/mistral-7b-instruct-v0.2-lora`, `@cf/meta-llama/llama-2-7b-chat-hf-lora`).
-  - Adapter **KHÔNG được lượng tử hóa (unquantized)** — export đúng `adapter_model.safetensors` và `adapter_config.json` (bắt buộc có `"model_type": "gemma"` / `"mistral"` / `"llama"`).
-  - Rank `r <= 32` (chúng ta dùng `r=16` nên đạt chuẩn dư dả), dung lượng file `< 300 MB` (giới hạn tài khoản `100` adapters).
+- **Điều kiện kỹ thuật bắt buộc (đã kiểm chứng 12/2026):**
+  - Base model thuộc danh sách Cloudflare hỗ trợ `-lora`: `@cf/mistral/mistral-7b-instruct-v0.2-lora`, `@cf/google/gemma-2b-it-lora`, `@cf/google/gemma-7b-it-lora`, `@cf/meta-llama/llama-2-7b-chat-hf-lora`.
+  - Adapter **KHÔNG được lượng tử hóa (unquantized)** — export đúng `adapter_model.safetensors` và `adapter_config.json` (bắt buộc có `"model_type": "mistral"` / `"gemma"` / `"llama"`).
+  - Rank `r <= 32` (dùng `r=16`), dung lượng file `< 300 MB` (giới hạn tài khoản `100` adapters).
 - **Lý do dùng cho Canary:** Chạy bằng Punica multi-tenant LoRA kernel trên hạ tầng Workers AI — **không cold start**, không tốn `$30` credit Modal, gọi trực tiếp qua `env.AI.run(model, { messages, lora: CF_BYO_LORA_ID })`.
 
-### Đường 2 — Modal Serverless `vLLM --enable-lora` (`$30/tháng` free credit)
-- Phục vụ model **`mistralai/Mistral-7B-Instruct-v0.2`** **AWQ 4-bit** (hoặc `Qwen2.5-7B` nếu đánh giá riêng Track A+) kèm nhiều LoRA adapter động (`--enable-lora --max-loras 4`) trên GPU `L4`.
-- Áp dụng đầy đủ bài học từ `vision-assistant/LESSONS.md`:
-  - Bake hoặc cache Hugging Face weights vào `modal.Volume` + `CUDA_CACHE_PATH` để rút cold start.
-  - Edge Worker **luôn gọi `GET /health` pre-warm** (hoặc kiểm tra warm flag) trước khi đẩy traffic; nếu container đang ngủ (`502/504`/timeout), Router **lập tức fallback** sang Teacher trong `0 ms` chờ đợi cho người dùng.
+### Đường 2 — Modal Serverless `vLLM V1 + XGrammar + GPU Snapshots` (`$30/tháng` free credit)
+- Phục vụ **`Qwen/Qwen3.5-4B`** hoặc **`Qwen/Qwen3.5-9B`** (`FP8`/`AWQ`) kèm nhiều LoRA adapter động (`--enable-lora --max-loras 4`) và **`--guided-decoding-backend xgrammar`** (ép **100% đầu ra đúng JSON Schema** với chi phí `<5–10%` latency) trên GPU `L4`.
+- **Tối ưu Cold Start bằng Modal GPU Memory Snapshots (~`12s` thay vì `~118s`):**
+  - Bật `enable_memory_snapshot=True`, `experimental_options={"enable_gpu_snapshot": True}`, `scaledown_window=120`, `--enable-sleep-mode` trong `@modal.enter(snap=True)` + `POST /sleep`, và `@modal.enter()` gọi `POST /wake_up`.
+  - Edge Worker vẫn gọi `GET /health` kiểm tra/đánh thức và **fallback ngay sang Teacher** nếu Modal đang restore snapshot (`~12s`) để người dùng không phải chờ.
 
 ---
 

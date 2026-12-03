@@ -4,7 +4,7 @@
 
 ---
 
-## RB-01: Bão `429 Too Many Requests` từ Cerebras / Groq / Gemini
+## RB-01: Bão `429 Too Many Requests` / Chạm `8,000 TPM` từ Groq / Gemini / Mistral
 
 - **Triệu chứng:** Alert Grafana báo `failover_rate > 30%` hoặc `/v1/chat/completions` trả `502 all_providers_failed`.
 - **Kiểm tra nhanh:**
@@ -13,8 +13,9 @@
   ```
 - **Xử lý:**
   1. Xác nhận Circuit Breaker đã chuyển provider bị bão sang `OPEN` (nếu chưa, tạm thời mở thủ công hoặc ép `DEFAULT_ROUTE_MODE=auto:quota`).
-  2. Kiểm tra xem một Virtual Key có đang spam không (`GET /admin/overview` → top tenants); nếu có, giảm `rpm_limit`/`rpd_limit` hoặc vô hiệu hóa key đó qua `DELETE /admin/keys/:id`.
-  3. Bật mạnh cache (`ENABLE_SEMANTIC_CACHE=true`, hạ nhẹ `SEMANTIC_CACHE_THRESHOLD` tạm thời không thấp hơn `0.95` chỉ khi khẩn cấp; khuyến nghị giữ nguyên `0.96` và tăng L1 TTL).
+  2. Nếu `Groq` chạm `8,000 TPM` liên tục → kiểm tra lại cấu trúc system prompt có đặt phần tĩnh ở đầu để tận dụng **Groq cached prompt prefix** (không tính vào TPM/TPD) hay đang chèn timestamp động làm cache miss.
+  3. Kiểm tra xem một Virtual Key có đang spam không (`GET /admin/overview` → top tenants); nếu có, giảm `rpm_limit`/`rpd_limit` hoặc vô hiệu hóa key đó qua `DELETE /admin/keys/:id`.
+  4. Bật mạnh cache (`ENABLE_SEMANTIC_CACHE=true`, giữ ngưỡng an toàn `0.96` và tăng L1 TTL).
 - **Khôi phục:** Sau `60–300s`, Circuit Breaker tự thăm dò `HALF_OPEN` và đóng lại khi upstream hết `429`.
 
 ---
@@ -71,7 +72,7 @@
 - **Xử lý ngay lập tức:**
   1. **Nếu lộ Virtual API Key (`gw_live_...`):** Thu hồi ngay `DELETE /admin/keys/:id` và cấp key mới.
   2. **Nếu lộ `ADMIN_TOKEN` hoặc `KEY_PEPPER`:** Xoay ngay bằng `npx wrangler secret put ADMIN_TOKEN --env production` (nếu xoay `KEY_PEPPER`, bắt buộc thu hồi và cấp lại toàn bộ Virtual Key đang dùng).
-  3. **Nếu lộ Provider Key (`CEREBRAS_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`):** Thu hồi tại dashboard của hãng đó, tạo key mới và cập nhật ngay lên cả `staging` và `production` qua `wrangler secret put`.
+  3. **Nếu lộ Provider Key (`GROQ_API_KEY`, `GEMINI_API_KEY`, `MISTRAL_API_KEY`, `SAMBANOVA_API_KEY`, `OPENROUTER_API_KEY`, `NVIDIA_NIM_API_KEY`, hoặc optional `CEREBRAS_API_KEY`):** Thu hồi tại dashboard của hãng đó, tạo key mới và cập nhật ngay lên cả `staging` và `production` qua `wrangler secret put`.
   4. Ghi nhận sự cố vào `LESSONS.md` (không bao giờ dán giá trị key mới vào file hay chat).
 
 ---

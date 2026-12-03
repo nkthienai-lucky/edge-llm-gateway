@@ -9,7 +9,7 @@
 
 Trong hệ sinh thái AI 2026, bài toán thực tế không nằm ở việc gọi được 1 API LLM, mà ở 4 nút thắt khi đưa vào sản phẩm thật:
 
-1. **Phụ thuộc một nhà cung cấp & đụng trần free tier (`429`)**: Cerebras rất nhanh nhưng giới hạn context/concurrency; Groq giới hạn TPM thấp; Gemini Flash mạnh tiếng Việt nhưng có điều khoản dùng dữ liệu free tier để huấn luyện; OpenRouter `:free` giới hạn 50 req/ngày.
+1. **Phụ thuộc một nhà cung cấp & đụng trần free tier (`429`)**: Các provider free cuối 2026 đều có nút thắt riêng (Groq trần `8,000 TPM` / `200k TPD`; Gemini Flash free dùng dữ liệu để cải thiện sản phẩm; SambaNova chỉ ~`20 RPD`; OpenRouter `:free` giới hạn `50 RPD`; NVIDIA NIM cấm dùng thương mại; Cerebras đã bỏ free thường trực).
 2. **Độ trễ lặp lại & lãng phí token**: nhiều truy vấn giống nhau hoặc tương đương ngữ nghĩa vẫn gọi lại LLM tốn `500–2,000 ms` và đốt quota.
 3. **Khoảng trống giữa "Fine-tune / Quantize trong lab" và "Production Serving"**: model QLoRA/DPO và bản lượng tử hóa (GGUF/AWQ) thường nằm chết trong notebook vì không có dữ liệu thật từ production, không có điểm chuẩn so sánh với model lớn (Teacher), và không có cổng triển khai Canary an toàn.
 4. **Thiếu LLMOps & kiểm soát chất lượng**: sửa prompt hoặc đổi model thường làm tụt chất lượng âm thầm nếu không có tracing, A/B test và cổng chặn tự động (Eval Regression Gate) trong CI/CD.
@@ -37,13 +37,13 @@ Trong hệ sinh thái AI 2026, bài toán thực tế không nằm ở việc g�
 - **Đầu vào:** Văn bản tiếng Việt hoặc song ngữ Anh–Việt (email hỗ trợ khách hàng, đoạn mô tả đơn hàng/hóa đơn, yêu cầu thao tác hệ thống) kèm JSON Schema hoặc danh sách tool declarations.
 - **Đầu ra:** JSON hợp lệ 100% theo schema cho trước (hoặc `tool_calls` chuẩn OpenAI) — từ chối rõ ràng (`abstain` / `missing_fields`) khi văn bản nguồn thiếu thông tin, không bịa số liệu.
 - **Vì sao chọn bài toán này?**
-  1. Model nhỏ (`2B–7B`) sau khi fine-tune **QLoRA + DPO** trên dữ liệu sạch có thể đạt chất lượng ngang ngửa model lớn (`70B+`) trong tác vụ hẹp nhưng với TTFT thấp hơn và không phụ thuộc hạn mức API bên ngoài.
+  1. Model nhỏ (`2B–9B`) sau khi fine-tune **QLoRA/BF16-LoRA + DPO** trên dữ liệu sạch có thể đạt chất lượng ngang ngửa model lớn (`70B+`) trong tác vụ hẹp nhưng với TTFT thấp hơn và không phụ thuộc hạn mức API bên ngoài.
   2. Đo được **định lượng tuyệt đối**, không cảm tính:
      - **JSON Schema Pass Rate** (`%` output parse được và hợp lệ với JSON Schema).
      - **Field Exact Match & Normalized F1** (có bảo toàn dấu tiếng Việt NFC).
      - **Tool-Call Accuracy** (đúng tên hàm + đúng kiểu/giá trị tham số).
      - **Abstention Accuracy** (không bịa khi trường thông tin không tồn tại).
-     - **End-to-End Latency (`TTFT`, `Total ms`)** & **Quantization Quality Delta** (`Δ` điểm số khi nén `FP16 → Q8_0 → Q4_K_M / AWQ`).
+     - **End-to-End Latency (`TTFT`, `Total ms`)** & **Quantization Quality Delta** (`Δ` điểm số khi nén `FP16 → NVFP4 / Q8_0 / Q4_K_M / AWQ / FP8`).
 
 ---
 
@@ -52,9 +52,9 @@ Trong hệ sinh thái AI 2026, bài toán thực tế không nằm ở việc g�
 ### Goals (Phải đạt)
 - **G1 — Zero-Cost Production Stack:** Chạy hoàn toàn trên các gói Free Tier đã kiểm chứng (`$0/tháng`), kích hoạt tính năng nâng cao dần chỉ bằng cách thêm `wrangler secret`.
 - **G2 — Ultra-Low Latency Hot Path:** Edge Worker TypeScript đạt CPU time trung vị `<5 ms` (nằm dưới trần cứng `10 ms` của Cloudflare Workers Free), cold start `0 ms`, SSE pass-through không buffer.
-- **G3 — Resilient Multi-LLM Routing:** Định tuyến thông minh qua 5 nguồn free (`Cerebras`, `Groq`, `Gemini`, `OpenRouter`, `Workers AI`), tự động failover khi gặp `429`/`5xx`/timeout nhờ Circuit Breaker + EWMA latency.
-- **G4 — 2-Tier Caching:** Giảm độ trễ truy vấn lặp xuống `<50 ms` và tiết kiệm quota upstream bằng L1 Exact Cache + L2 Semantic Cache (Vectorize).
-- **G5 — End-to-End Distillation & Quantization:** Có quy trình tự động xuất dữ liệu từ Data Flywheel (ẩn PII), huấn luyện QLoRA + DPO (`RTX 5060` & `Modal L4`), lượng tử hóa (`GGUF` & `AWQ`), chạy **BYO-LoRA** (`0 ms` cold start) / **Modal `vLLM`** và đánh giá bằng **Rust Eval Gate**.
+- **G3 — Resilient Multi-LLM Routing:** Định tuyến thông minh qua pool `$0/tháng` đứng sẵn cuối 2026 (`Groq`, `Gemini 3.5/3.8 Flash`, `Mistral`, `SambaNova`, `OpenRouter :free`, `Workers AI`, tùy chọn `NVIDIA NIM` phi thương mại), tự động failover khi gặp `429`/`5xx`/timeout nhờ Circuit Breaker + EWMA latency + privacy/commercial filters.
+- **G4 — 2-Tier Caching:** Giảm độ trễ truy vấn lặp xuống `<50 ms` và tiết kiệm quota upstream bằng L1 Exact Cache + L2 Semantic Cache (Vectorize + `@cf/qwen/qwen3-embedding-0.6b`).
+- **G5 — End-to-End Distillation & Quantization:** Có quy trình tự động xuất dữ liệu từ Data Flywheel (ẩn PII) + Private MoE Teachers (`Inkling-2-Mini-GSQ-RCO` / `Qwen3.6-35B-A3B`), huấn luyện QLoRA/BF16-LoRA + DPO (`RTX 5060` & `Modal L4`), lượng tử hóa (`NVFP4`/`Dynamic 2.0 GGUF`/`AWQ`/`FP8`), chạy **BYO-LoRA** (`0 ms` cold start) / **Modal `vLLM + XGrammar + GPU Snapshots`** và đánh giá bằng **Rust Eval Gate**.
 - **G6 — Full LLMOps & Observability (`0 ms` overhead):** Ghi metrics/logs/traces qua `ctx.waitUntil` tới D1, Langfuse Cloud và Grafana Cloud OTLP; CI/CD tự động chặn deploy nếu eval hoặc burst test trượt.
 - **G7 — Commercial-Ready Data Model:** Sẵn sàng bảng `tenants`, `api_keys`, `rate_limit_windows`, `request_logs` (có `estimated_cost_usd` và quota ngày/phút).
 
@@ -77,6 +77,6 @@ Trong hệ sinh thái AI 2026, bài toán thực tế không nằm ở việc g�
 | Milestone | Phạm vi chính | Tiêu chí nghiệm thu định lượng |
 |---|---|---|
 | **M1 — Core Edge Gateway** | Worker TS (`asia-southeast1`), D1 schema cốt lõi, Virtual Key auth (HMAC-SHA256), Atomic D1 Rate Limit, Multi-LLM Router (`auto:fastest`/`smart`/`quota`), Circuit Breaker, SSE pass-through, Rust `gw-core` & `gw-cli` (burst tester) | • `POST /v1/chat/completions` streaming & non-streaming chạy thật qua >= 2 providers<br>• Rust burst test `20` req song song chứng minh giới hạn RPM chặn đúng `429`<br>• Mô phỏng `429`/`5xx` provider A → tự failover sang provider B trong `1` request<br>• Edge CPU median `< 5 ms` (đo qua `wrangler tail`) |
-| **M2 — 2-Tier Cache, Prompts, MCP & Local Axum** | L1 Exact Cache (D1 + optional Upstash), L2 Vectorize Semantic Cache (`bge-m3`, cosine `>= 0.96`), Prompt Registry + A/B split, Stateless `POST /mcp`, Rust `gw-local` (Axum) | • L1 Cache hit `< 50 ms`, `X-GW-Cache-Status: HIT-L1`<br>• L2 Semantic Cache hit cho câu hỏi diễn đạt khác nhưng cùng nghĩa<br>• `POST /mcp` pass `initialize`, `tools/list`, `tools/call`<br>• `gw-local` chạy độc lập offline không cần tài khoản cloud |
-| **M3 — Flywheel, QLoRA/DPO, Quantization & LLMOps** | Data Flywheel exporter + PII scrubber, QLoRA SFT + DPO (`RTX 5060` & `Modal L4`), GGUF (`FP16`/`Q8_0`/`Q4_K_M`) + AWQ benchmark, Workers AI BYO-LoRA + Modal `vLLM` adapter, Shadow/Canary, Langfuse + Grafana OTLP, React Admin Console | • Tập eval đóng băng (`dev` >= 60 mẫu, `held_out` >= 40 mẫu) có SHA-256<br>• Bảng đo thật trước/sau QLoRA+DPO và bảng delta `FP16 vs Q8_0 vs Q4_K_M / AWQ`<br>• Student BYO-LoRA đạt Schema Pass `>= 95%` và giữ `>= 90%` điểm Teacher trước khi promote<br>• Trace xuất hiện trên Langfuse & Grafana OTLP với `0 ms` cộng thêm vào TTFT |
+| **M2 — 2-Tier Cache, Prompts, MCP & Local Axum** | L1 Exact Cache (D1 + optional Upstash), L2 Vectorize Semantic Cache (`@cf/qwen/qwen3-embedding-0.6b`, cosine `>= 0.96`), Prompt Registry + A/B split, Stateless `POST /mcp`, Rust `gw-local` (Axum) | • L1 Cache hit `< 50 ms`, `X-GW-Cache-Status: HIT-L1`<br>• L2 Semantic Cache hit cho câu hỏi diễn đạt khác nhưng cùng nghĩa<br>• `POST /mcp` pass `initialize`, `tools/list`, `tools/call`<br>• `gw-local` chạy độc lập offline qua `llama-server`/mock không cần tài khoản cloud |
+| **M3 — Flywheel, QLoRA/DPO, Quantization & LLMOps** | Data Flywheel + Private MoE Teachers (`Inkling-2-Mini-GSQ-RCO`/`Qwen3.6`), QLoRA/BF16-LoRA + DPO (`Qwen3.5-4B/9B` trên `RTX 5060` & `Modal L4`, `Mistral-7B` cho CF BYO-LoRA), `NVFP4`/`Dynamic 2.0 GGUF`/`AWQ` benchmark, Modal `vLLM + XGrammar + GPU Snapshots`, Shadow/Canary, Langfuse + Grafana OTLP, React Admin Console | • Tập eval đóng băng (`dev` >= 60 mẫu, `held_out` >= 40 mẫu) có SHA-256<br>• Bảng đo thật trước/sau fine-tune và bảng delta quant (`FP16`/`NVFP4`/`GGUF`/`AWQ`)<br>• Student đạt Schema Pass `>= 95%` và giữ `>= 90%` điểm Teacher trước khi promote<br>• Trace xuất hiện trên Langfuse & Grafana OTLP với `0 ms` cộng thêm vào TTFT |
 | **M4 — Production Hardening, CI/CD & Drills** | GitHub Actions pipeline (lint, offline tests, staging deploy, Rust Eval Gate, k6 load test, prod deploy), Runbook drills (RB-01..RB-06), cập nhật `STATUS.md` | • CI tự động chặn khi sửa prompt/model làm tụt ngưỡng eval<br>• k6 + Rust load test `0` lỗi `Error 1102` trên Cloudflare Workers Free<br>• Diễn tập tối thiểu 2 runbook (429 storm + rollback) và ghi log kết quả thật |

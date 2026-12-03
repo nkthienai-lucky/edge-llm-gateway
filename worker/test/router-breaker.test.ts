@@ -188,6 +188,28 @@ describe("Task 4: Smart Router, Precedence Matrix, Filters & Circuit Breaker", (
       expect(ctx.routeMode).toBe("auto:fastest");
     });
 
+    it("does not match Object.prototype keys like constructor or toString as OpenAI aliases", () => {
+      const req = new Request("https://gw.test/v1/chat/completions", {
+        method: "POST",
+      });
+      for (const protoKey of ["constructor", "toString"]) {
+        const ctx = resolveRoutingContext(
+          req,
+          makeBody({ model: protoKey }),
+          makeAuth(),
+          makeEnv({ DEFAULT_ROUTE_MODE: "auto:fastest" }),
+        );
+        expect(ctx.routeMode).toBe("auto:fastest");
+        const candidates = selectCandidates(
+          ctx,
+          makeHealthMap(),
+          makeEnv(),
+          1796300000,
+        );
+        expect(candidates.length).toBeGreaterThan(0);
+      }
+    });
+
     it("enforces auth.allowedRoutes with 403 route_forbidden when non-empty", () => {
       const req = new Request("https://gw.test/v1/chat/completions", {
         method: "POST",

@@ -202,7 +202,7 @@ export function resolveRoutingContext(
       );
     }
     routeMode = bodyModel;
-  } else if (bodyModel !== null && bodyModel in OPENAI_ROUTE_ALIASES) {
+  } else if (bodyModel !== null && Object.hasOwn(OPENAI_ROUTE_ALIASES, bodyModel)) {
     routeMode = OPENAI_ROUTE_ALIASES[bodyModel];
   } else if (bodyModel !== null && bodyModel.includes(":")) {
     const parsed = parseExplicitModel(bodyModel);

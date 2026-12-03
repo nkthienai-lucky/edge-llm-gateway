@@ -1,0 +1,266 @@
+{
+  "version": 1,
+  "description": "Cross-language canonical cache key parity vectors shared between TypeScript (worker/src/canonical.ts) and Rust (crates/gw-core)",
+  "vectors": [
+    {
+      "id": "basic_english",
+      "case": "a_basic_english",
+      "input": {
+        "experiment_variant": null,
+        "max_tokens": 256,
+        "messages": [
+          {
+            "role": "system",
+            "content": "Be concise."
+          },
+          {
+            "role": "user",
+            "content": "Explain edge caching in one sentence."
+          }
+        ],
+        "model_group": "auto:fastest",
+        "prompt_ref": null,
+        "response_format": null,
+        "route_mode": "auto:fastest",
+        "temperature": 0,
+        "tenant_scope": "tenant-demo",
+        "tool_choice": null,
+        "tools": null
+      },
+      "expected_canonical_json": "{\"experiment_variant\":null,\"max_tokens\":256,\"messages\":[{\"content\":\"Be concise.\",\"role\":\"system\"},{\"content\":\"Explain edge caching in one sentence.\",\"role\":\"user\"}],\"model_group\":\"auto:fastest\",\"prompt_ref\":null,\"response_format\":null,\"route_mode\":\"auto:fastest\",\"temperature\":0,\"tenant_scope\":\"tenant-demo\",\"tool_choice\":null,\"tools\":null}",
+      "expected_sha256": "1951ac7b401c96d1245197ef51308cdf6e4d9ed6168ce32b7392176170e50cdd"
+    },
+    {
+      "id": "vietnamese_nfd",
+      "case": "b_nfd_vs_nfc_vietnamese",
+      "input": {
+        "experiment_variant": null,
+        "max_tokens": 512,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Tie\u0302\u0301ng Vie\u0323\u0302t"
+          }
+        ],
+        "model_group": "auto:smart",
+        "prompt_ref": "vn-extract@v1",
+        "response_format": null,
+        "route_mode": "auto:smart",
+        "temperature": 0,
+        "tenant_scope": "tenant-vn",
+        "tool_choice": null,
+        "tools": null
+      },
+      "expected_canonical_json": "{\"experiment_variant\":null,\"max_tokens\":512,\"messages\":[{\"content\":\"Tiếng Việt\",\"role\":\"user\"}],\"model_group\":\"auto:smart\",\"prompt_ref\":\"vn-extract@v1\",\"response_format\":null,\"route_mode\":\"auto:smart\",\"temperature\":0,\"tenant_scope\":\"tenant-vn\",\"tool_choice\":null,\"tools\":null}",
+      "expected_sha256": "5c185940da9fca569934c8e4e0174451945ea13233c6da711ed5aaeaafaaa9e8"
+    },
+    {
+      "id": "vietnamese_nfc",
+      "case": "b_nfd_vs_nfc_vietnamese",
+      "input": {
+        "experiment_variant": null,
+        "max_tokens": 512,
+        "messages": [
+          {
+            "role": "user",
+            "content": "Tiếng Việt"
+          }
+        ],
+        "model_group": "auto:smart",
+        "prompt_ref": "vn-extract@v1",
+        "response_format": null,
+        "route_mode": "auto:smart",
+        "temperature": 0,
+        "tenant_scope": "tenant-vn",
+        "tool_choice": null,
+        "tools": null
+      },
+      "expected_canonical_json": "{\"experiment_variant\":null,\"max_tokens\":512,\"messages\":[{\"content\":\"Tiếng Việt\",\"role\":\"user\"}],\"model_group\":\"auto:smart\",\"prompt_ref\":\"vn-extract@v1\",\"response_format\":null,\"route_mode\":\"auto:smart\",\"temperature\":0,\"tenant_scope\":\"tenant-vn\",\"tool_choice\":null,\"tools\":null}",
+      "expected_sha256": "5c185940da9fca569934c8e4e0174451945ea13233c6da711ed5aaeaafaaa9e8"
+    },
+    {
+      "id": "tenant_scope_other",
+      "case": "c_tenant_experiment_isolation",
+      "input": {
+        "experiment_variant": null,
+        "max_tokens": 256,
+        "messages": [
+          {
+            "role": "system",
+            "content": "Be concise."
+          },
+          {
+            "role": "user",
+            "content": "Explain edge caching in one sentence."
+          }
+        ],
+        "model_group": "auto:fastest",
+        "prompt_ref": null,
+        "response_format": null,
+        "route_mode": "auto:fastest",
+        "temperature": 0,
+        "tenant_scope": "tenant-other",
+        "tool_choice": null,
+        "tools": null
+      },
+      "expected_canonical_json": "{\"experiment_variant\":null,\"max_tokens\":256,\"messages\":[{\"content\":\"Be concise.\",\"role\":\"system\"},{\"content\":\"Explain edge caching in one sentence.\",\"role\":\"user\"}],\"model_group\":\"auto:fastest\",\"prompt_ref\":null,\"response_format\":null,\"route_mode\":\"auto:fastest\",\"temperature\":0,\"tenant_scope\":\"tenant-other\",\"tool_choice\":null,\"tools\":null}",
+      "expected_sha256": "de048e39534794ada6ae0e59d506f18d40a6635b87e259487bd3f37c5edd92e4"
+    },
+    {
+      "id": "experiment_variant_treatment",
+      "case": "c_tenant_experiment_isolation",
+      "input": {
+        "experiment_variant": "exp-01:treatment",
+        "max_tokens": 256,
+        "messages": [
+          {
+            "role": "system",
+            "content": "Be concise."
+          },
+          {
+            "role": "user",
+            "content": "Explain edge caching in one sentence."
+          }
+        ],
+        "model_group": "auto:fastest",
+        "prompt_ref": null,
+        "response_format": null,
+        "route_mode": "auto:fastest",
+        "temperature": 0,
+        "tenant_scope": "tenant-demo",
+        "tool_choice": null,
+        "tools": null
+      },
+      "expected_canonical_json": "{\"experiment_variant\":\"exp-01:treatment\",\"max_tokens\":256,\"messages\":[{\"content\":\"Be concise.\",\"role\":\"system\"},{\"content\":\"Explain edge caching in one sentence.\",\"role\":\"user\"}],\"model_group\":\"auto:fastest\",\"prompt_ref\":null,\"response_format\":null,\"route_mode\":\"auto:fastest\",\"temperature\":0,\"tenant_scope\":\"tenant-demo\",\"tool_choice\":null,\"tools\":null}",
+      "expected_sha256": "0c1b43c81d58c4e459b8fb59eca014715a8153e99bc8dac189a0acb2829a57c5"
+    },
+    {
+      "id": "key_order_a",
+      "case": "d_key_order_independence",
+      "input": {
+        "experiment_variant": null,
+        "max_tokens": 128,
+        "messages": [
+          {
+            "content": "Extract weather",
+            "role": "user"
+          }
+        ],
+        "model_group": "explicit:groq:qwen/qwen3.8-27b",
+        "prompt_ref": null,
+        "response_format": {
+          "type": "json_schema",
+          "json_schema": {
+            "name": "weather_out",
+            "strict": true,
+            "schema": {
+              "type": "object",
+              "required": [
+                "city",
+                "temp_c"
+              ],
+              "properties": {
+                "city": {
+                  "type": "string"
+                },
+                "temp_c": {
+                  "type": "number"
+                }
+              },
+              "additionalProperties": false
+            }
+          }
+        },
+        "route_mode": "explicit",
+        "temperature": 0.0,
+        "tenant_scope": "tenant-tools",
+        "tool_choice": "auto",
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Lookup weather",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "city": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "city"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "expected_canonical_json": "{\"experiment_variant\":null,\"max_tokens\":128,\"messages\":[{\"content\":\"Extract weather\",\"role\":\"user\"}],\"model_group\":\"explicit:groq:qwen/qwen3.8-27b\",\"prompt_ref\":null,\"response_format\":{\"json_schema\":{\"name\":\"weather_out\",\"schema\":{\"additionalProperties\":false,\"properties\":{\"city\":{\"type\":\"string\"},\"temp_c\":{\"type\":\"number\"}},\"required\":[\"city\",\"temp_c\"],\"type\":\"object\"},\"strict\":true},\"type\":\"json_schema\"},\"route_mode\":\"explicit\",\"temperature\":0,\"tenant_scope\":\"tenant-tools\",\"tool_choice\":\"auto\",\"tools\":[{\"function\":{\"description\":\"Lookup weather\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"}},\"type\":\"function\"}]}",
+      "expected_sha256": "da52bf407f4deff87b29141ff650973ccf3e416de1173d63d479e84fb0d4ae3d"
+    },
+    {
+      "id": "key_order_b",
+      "case": "d_key_order_independence",
+      "input": {
+        "tools": [
+          {
+            "function": {
+              "parameters": {
+                "required": [
+                  "city"
+                ],
+                "properties": {
+                  "city": {
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "description": "Lookup weather",
+              "name": "get_weather"
+            },
+            "type": "function"
+          }
+        ],
+        "tool_choice": "auto",
+        "tenant_scope": "tenant-tools",
+        "temperature": 0,
+        "route_mode": "explicit",
+        "response_format": {
+          "json_schema": {
+            "schema": {
+              "additionalProperties": false,
+              "properties": {
+                "temp_c": {
+                  "type": "number"
+                },
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city",
+                "temp_c"
+              ],
+              "type": "object"
+            },
+            "strict": true,
+            "name": "weather_out"
+          },
+          "type": "json_schema"
+        },
+        "model_group": "explicit:groq:qwen/qwen3.8-27b",
+        "messages": [
+          {
+            "role": "user",
+            "content": "Extract weather"
+          }
+        ],
+        "max_tokens": 128
+      },
+      "expected_canonical_json": "{\"experiment_variant\":null,\"max_tokens\":128,\"messages\":[{\"content\":\"Extract weather\",\"role\":\"user\"}],\"model_group\":\"explicit:groq:qwen/qwen3.8-27b\",\"prompt_ref\":null,\"response_format\":{\"json_schema\":{\"name\":\"weather_out\",\"schema\":{\"additionalProperties\":false,\"properties\":{\"city\":{\"type\":\"string\"},\"temp_c\":{\"type\":\"number\"}},\"required\":[\"city\",\"temp_c\"],\"type\":\"object\"},\"strict\":true},\"type\":\"json_schema\"},\"route_mode\":\"explicit\",\"temperature\":0,\"tenant_scope\":\"tenant-tools\",\"tool_choice\":\"auto\",\"tools\":[{\"function\":{\"description\":\"Lookup weather\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"}},\"type\":\"function\"}]}",
+      "expected_sha256": "da52bf407f4deff87b29141ff650973ccf3e416de1173d63d479e84fb0d4ae3d"
+    }
+  ]
+}

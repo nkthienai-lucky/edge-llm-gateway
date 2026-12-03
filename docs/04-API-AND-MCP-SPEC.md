@@ -1,0 +1,165 @@
+# 04 — API & Stateless MCP Specification
+
+> Tài liệu hợp đồng API đầy đủ cho **Data Plane (`/v1/*`)**, **Stateless MCP (`/mcp`)** và **Admin Control Plane (`/admin/*`)**.
+
+---
+
+## 1. Quy ước chung & Headers
+
+### 1.1 Authentication
+- **Data Plane (`/v1/*`) & MCP (`/mcp`):** `Authorization: Bearer gw_live_<...>`
+- **Admin Plane (`/admin/*`):** `Authorization: Bearer <ADMIN_TOKEN>`
+- **Health (`/health`):** Công khai, không cần auth (chỉ trả trạng thái cơ bản, không lộ cấu hình).
+
+### 1.2 Request Control Headers (`X-GW-*`) & Thứ tự ưu tiên Routing
+| Header | Giá trị hợp lệ | Mặc định | Ý nghĩa |
+|---|---|---|---|
+| `X-GW-Route` | `auto:fastest` \| `auto:smart` \| `auto:quota` \| `auto:distilled` \| `explicit` | *(suy ra theo bảng ưu tiên)* | Chiến lược chọn model |
+| `X-GW-Cache` | `default` \| `bypass` \| `exact-only` | `default` | Điều khiển L1/L2 cache |
+| `X-GW-Prompt` | `<slug>` \| `<slug>@v<N>` | *(none)* | Nạp system prompt (+ schema nếu có) từ Prompt Registry; bỏ `@v<N>` sẽ áp dụng A/B experiment nếu đang bật |
+| `X-GW-Prompt-Mode` | `prepend` \| `override` | `prepend` | Nếu caller đã gửi `system` message: chèn prompt registry lên trước hoặc ghi đè |
+| `X-GW-Session` | string (`<= 64` chars) | *(none)* | Nhóm các lượt gọi vào cùng trace session trên Langfuse |
+| `X-Data-Privacy` | `standard` \| `strict` | `standard` | `strict` = bỏ qua Gemini free tier, tắt cache L1/L2, tắt lưu flywheel |
+
+**Thứ tự ưu tiên Routing (Precedence):**
+1. Nếu `X-GW-Route` được gửi tường minh → dùng chế độ đó (nếu là `explicit`, dùng `body.model`).
+2. Nếu không có `X-GW-Route`:
+   - `body.model` bắt đầu bằng `auto:` → dùng chế độ `auto:*` đó.
+   - `body.model` có dạng `<provider>:<model>` (vd `cerebras:llama-3.3-70b`) → `explicit`.
+   - `body.model` là alias chuẩn OpenAI (vd `gpt-4o`, `gpt-4o-mini`, `gpt-3.5-turbo`) → map qua bảng alias sang `auto:smart` hoặc `auto:fastest` để SDK OpenAI chạy mượt không cần sửa code.
+3. Nếu không khớp mục 1–2 và request có dùng `X-GW-Prompt` → dùng `prompts.default_route`.
+4. Mặc định cuối cùng → `DEFAULT_ROUTE_MODE` (`auto:fastest`).
+
+**Quy tắc gộp `response_format` khi dùng `X-GW-Prompt`:** nếu caller gửi `response_format` trong body thì ưu tiên `response_format` của caller; nếu caller bỏ trống và prompt trong registry có `json_schema`, gateway tự gắn `response_format` từ prompt.
+
+### 1.3 Response Diagnostic Headers
+Mọi response thành công từ `/v1/chat/completions` đều trả kèm:
+- `X-GW-Request-Id`: UUID v4 dùng đối chiếu trên Langfuse / Grafana / D1 `request_logs`
+- `X-GW-Provider`: `cerebras` \| `groq` \| `gemini` \| `openrouter` \| `workers-ai` \| `cf-byo-lora` \| `modal-vllm` \| `cache`
+- `X-GW-Model-Used`: tên model thực tế đã phục vụ
+- `X-GW-Cache-Status`: `HIT-L1` \| `HIT-L2` \| `MISS` \| `BYPASS`
+- `X-GW-TTFT-Ms`: thời gian tới token đầu tiên (ms)
+- `X-GW-Prompt-Version`: `<slug>@v<N>` (nếu có)
+- `X-GW-Experiment`: `<exp_id>:<variant>` (nếu đi qua Canary/Shadow/A-B)
+
+---
+
+## 2. OpenAI-Compatible Data Plane (`/v1/*`)
+
+### 2.1 `POST /v1/chat/completions`
+Tương thích OpenAI Chat Completions API (hỗ trợ `stream: true|false`, `response_format` JSON Schema, `tools` / `tool_choice`, `temperature`, `max_tokens`).
+
+**Request Example:**
+```json
+{
+  "model": "auto:smart",
+  "messages": [
+    { "role": "user", "content": "Trích xuất thông tin đơn hàng: Anh Minh đặt 2 hộp trà 350k giao tới Q1." }
+  ],
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "order_extract",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "properties": {
+          "customer_name": { "type": "string" },
+          "quantity": { "type": "integer" },
+          "total_vnd": { "type": "integer" }
+        },
+        "required": ["customer_name", "quantity", "total_vnd"]
+      }
+    }
+  },
+  "temperature": 0,
+  "stream": true
+}
+```
+
+**Streaming Response (`Content-Type: text/event-stream`):**
+- Pass-through chuẩn OpenAI SSE: `data: {"id":"...","object":"chat.completion.chunk","choices":[...]}\n\n` và kết thúc bằng `data: [DONE]\n\n`.
+- Chuẩn hóa các điểm khác biệt giữa Gemini / Workers AI / OpenRouter về đúng định dạng `chat.completion.chunk` của OpenAI trước khi đẩy xuống client.
+
+### 2.2 `POST /v1/embeddings`
+- Mặc định dùng `@cf/baai/bge-m3` (`1024` dims) trên Workers AI (hoặc model chỉ định).
+- Trả về đúng chuẩn `{"object":"list","data":[{"object":"embedding","index":0,"embedding":[...]}],"model":"...","usage":{...}}`.
+
+### 2.3 `GET /v1/models`
+Trả danh sách cả **virtual route models** (`auto:fastest`, `auto:smart`, `auto:quota`, `auto:distilled`) lẫn các model upstream/student đang ở trạng thái `CLOSED` hoặc `HALF_OPEN`.
+
+---
+
+## 3. Stateless MCP Endpoint (`POST /mcp`)
+
+Tuân thủ đặc tả **MCP Streamable HTTP (stateless JSON-RPC 2.0)** — không yêu cầu Durable Objects hay sticky session, mỗi request có thể chạy ở bất kỳ edge node nào với `<3 ms` CPU.
+
+- **Route `POST /mcp`:** nhận JSON-RPC 2.0 request (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`, `prompts/list`, `prompts/get`).
+- **Route `GET /mcp` / `GET /sse` (legacy):** trả `405 Method Not Allowed` / `410 Gone` hướng dẫn client dùng `POST /mcp` Streamable HTTP.
+
+### Danh sách MCP Tools cung cấp sẵn
+
+| Tool Name | Input Schema chính | Hành vi thực thi |
+|---|---|---|
+| `gateway_complete` | `{ prompt: string, route?: string, system?: string, max_tokens?: number }` | Gọi nội bộ pipeline Router + 2-Tier Cache và trả văn bản kết quả + metadata provider/latency |
+| `gateway_extract_json` | `{ text: string, json_schema: object, route?: string }` | Chạy extraction với `temperature=0`, ép kiểm tra JSON Schema; ưu tiên Student BYO-LoRA nếu `route="auto:distilled"` |
+| `gateway_provider_status` | `{}` | Đọc `provider_health` từ D1 trả bảng `circuit_state`, `ewma_ttft_ms`, `daily_requests` |
+| `gateway_eval_prompt` | `{ prompt_slug: string, sample_input: string, expected_schema?: object }` | Chạy thử prompt từ Prompt Registry trên input mẫu và trả kết quả kèm `schema_valid` |
+
+**Ví dụ gọi `tools/call` qua `POST /mcp`:**
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/call",
+  "params": {
+    "name": "gateway_provider_status",
+    "arguments": {}
+  }
+}
+```
+
+---
+
+## 4. Admin Control Plane (`/admin/*`) & Health
+
+| Method & Path | Mô tả |
+|---|---|
+| `GET /health` | Public liveness check: `{"status":"ok","region":"asia-southeast1","version":"..."}` |
+| `GET /admin/overview` | Thống kê 24h: tổng request, cache hit rate L1/L2, p50/p95 TTFT, trạng thái circuit breaker từng provider |
+| `GET /admin/logs` | Truy vấn `request_logs` gần nhất theo bộ lọc (`tenant_id`, `provider`, `status_code`, `limit <= 100`) |
+| `POST /admin/keys` · `GET /admin/keys` · `DELETE /admin/keys/:id` | Tạo (trả raw key **đúng 1 lần duy nhất**), liệt kê theo prefix, thu hồi Virtual API Key |
+| `POST /admin/prompts` · `GET /admin/prompts` | Tạo/cập nhật version prompt mới (hỗ trợ GitOps sync từ `gw-cli`) |
+| `POST /admin/experiments` · `GET /admin/experiments` · `PATCH /admin/experiments/:id` | Liệt kê, tạo hoặc đổi trạng thái (`active`, `paused`, `promoted`, `rolled_back`) cho A/B & Canary |
+| `GET /admin/flywheel/samples` · `PATCH /admin/flywheel/samples/:id` · `GET /admin/flywheel/export` | Duyệt/chỉnh điểm hoặc xuất `flywheel_samples` (đã ẩn PII, có lọc `schema_valid=1` & `judge_score>=0.85`) dạng JSONL/NDJSON cho Rust CLI |
+| `POST /admin/models` · `GET /admin/models` · `PATCH /admin/models/:id` | Liệt kê, đăng ký version Student model (CF BYO-LoRA / Modal `vLLM`) và cập nhật trạng thái promotion |
+| `POST /admin/cache/purge` | Xóa L1 (`exact_cache`) và gọi `VEC.deleteByIds` cho `vector_id` khi `purge_vectorize: true`; hoặc reset Circuit Breaker |
+| `POST /admin/feedback` | Ghi nhận feedback (`score: 0|1` + `expected_json` nếu sai) cho `request_id` → đẩy vào `flywheel_samples` & Langfuse `SCORE_CREATE` |
+
+---
+
+## 5. Chuẩn Mã lỗi (Unified Error Envelope)
+
+Mọi lỗi đều trả JSON nhất quán và **không bao giờ rò rỉ stack trace hay API key upstream**:
+
+```json
+{
+  "error": {
+    "code": "rate_limit_exceeded",
+    "message": "Virtual key RPM limit exceeded. Retry after 18s.",
+    "type": "gateway_error",
+    "request_id": "6f2e8f6d-..."
+  }
+}
+```
+
+| HTTP | `error.code` | Khi nào xảy ra |
+|---|---|---|
+| `400` | `invalid_request` | Payload sai schema OpenAI, `json_schema` không hợp lệ, hoặc custom URL vi phạm SSRF guard |
+| `401` | `unauthorized` | Thiếu hoặc sai Virtual Key / Admin Token |
+| `403` | `route_forbidden` | Key không có scope cho route/endpoint được yêu cầu |
+| `402` | `budget_exceeded` | Tenant có `daily_budget_usd > 0` đã chạm trần chi phí shadow trong ngày |
+| `429` | `rate_limit_exceeded` | Vượt ngưỡng RPM/RPD/TPM nguyên tử của Virtual Key |
+| `502` | `all_providers_failed` | Toàn bộ chuỗi candidate fallback đều lỗi hoặc circuit đang `OPEN` |
+| `503` | `service_misconfigured` | Thiếu secret bắt buộc (`KEY_PEPPER`, `ADMIN_TOKEN`) — fail closed |
+| `504` | `upstream_timeout` | Upstream không trả first byte trong ngân sách TTFT timeout |

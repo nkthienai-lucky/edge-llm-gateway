@@ -1,0 +1,50 @@
+# Agent scratch & planning documents (must remain local & untracked)
+.superpowers/
+docs/superpowers/
+.claude/
+
+# Secrets & environment files
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+*.pem
+*.key
+secret.text
+
+# Rust build artifacts
+target/
+**/*.rs.bk
+
+# Node / Web UI / Wrangler artifacts
+node_modules/
+dist/
+.wrangler/
+.vitest-cache/
+
+# Python / Training artifacts
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+wandb/
+
+# Model weights, adapters, and dataset artifacts
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.pth
+*.onnx
+artifacts/models/
+artifacts/datasets/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

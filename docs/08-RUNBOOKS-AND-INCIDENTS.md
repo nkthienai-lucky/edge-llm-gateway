@@ -1,0 +1,85 @@
+# 08 — Operational Runbooks & Incident Response
+
+> Hướng dẫn xử lý từng bước (copy-paste lệnh được ngay) cho 6 sự cố vận hành thực tế nhất trên kiến trúc 0đ.
+
+---
+
+## RB-01: Bão `429 Too Many Requests` từ Cerebras / Groq / Gemini
+
+- **Triệu chứng:** Alert Grafana báo `failover_rate > 30%` hoặc `/v1/chat/completions` trả `502 all_providers_failed`.
+- **Kiểm tra nhanh:**
+  ```bash
+  curl -s -H "Authorization: Bearer $ADMIN_TOKEN" "$GATEWAY_URL/admin/overview" | jq '.providers'
+  ```
+- **Xử lý:**
+  1. Xác nhận Circuit Breaker đã chuyển provider bị bão sang `OPEN` (nếu chưa, tạm thời mở thủ công hoặc ép `DEFAULT_ROUTE_MODE=auto:quota`).
+  2. Kiểm tra xem một Virtual Key có đang spam không (`GET /admin/overview` → top tenants); nếu có, giảm `rpm_limit`/`rpd_limit` hoặc vô hiệu hóa key đó qua `DELETE /admin/keys/:id`.
+  3. Bật mạnh cache (`ENABLE_SEMANTIC_CACHE=true`, hạ nhẹ `SEMANTIC_CACHE_THRESHOLD` tạm thời không thấp hơn `0.95` chỉ khi khẩn cấp; khuyến nghị giữ nguyên `0.96` và tăng L1 TTL).
+- **Khôi phục:** Sau `60–300s`, Circuit Breaker tự thăm dò `HALF_OPEN` và đóng lại khi upstream hết `429`.
+
+---
+
+## RB-02: Cloudflare Workers Free chạm trần `10 ms` CPU (`Error 1102`)
+
+- **Triệu chứng:** `wrangler tail --env production` xuất hiện outcome `"exceededCpu"`, người dùng nhận `500/1102` từ Cloudflare.
+- **Kiểm tra nhanh:**
+  ```bash
+  npx wrangler tail --env production --format json | jq '{outcome, cpuTime, wallTime, url: .event.request.url}'
+  ```
+- **Xử lý:**
+  1. Nếu `cpuTime` tăng đột biến do payload JSON quá lớn hoặc parse regex phức tạp → kiểm tra kích thước max request body (hạ `MAX_REQUEST_BYTES` xuống `64 KB` trong config) và tắt semantic embedding cho prompt quá dài (`> 2,000` ký tự).
+  2. Tắt tạm các sink telemetry phụ (`LANGFUSE` / `GRAFANA_OTLP`) bằng secret rỗng hoặc lấy mẫu `TELEMETRY_SAMPLE_RATE=0.2` để giảm CPU stringify trong `waitUntil`.
+  3. Chạy lại `ops/k6-load.js` trên staging để xác nhận CPU median quay về `< 5 ms` trước khi deploy lại production.
+
+---
+
+## RB-03: Nhiễm độc Cache (Cache Poisoning / Trả sai câu trả lời cũ)
+
+- **Triệu chứng:** User phản hồi cùng 1 câu trả lời sai lặp lại với header `X-GW-Cache-Status: HIT-L1` hoặc `HIT-L2`.
+- **Xử lý:**
+  1. Kiểm tra `X-GW-Request-Id` để xác định `exact_cache_key` và `prompt_ref`.
+  2. Gọi purge ngay trên Admin API:
+     ```bash
+     curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
+       -H "Content-Type: application/json" \
+       -d '{"scope":"all","purge_vectorize":true}' \
+       "$GATEWAY_URL/admin/cache/purge"
+     ```
+  3. Nếu do 1 câu trả lời lỗi vượt qua validator → kiểm tra lại điều kiện `schema_valid === 1` trước khi ghi `exact_cache` trong Worker, bổ sung test hồi quy vào `eval/dev.jsonl`.
+
+---
+
+## RB-04: Tụt chất lượng sau khi đổi Prompt hoặc Promote Student LoRA (Rollback)
+
+- **Triệu chứng:** Tỷ lệ `schema_pass_rate` trong Canary/Production tụt `< 92%` hoặc Langfuse xuất hiện loạt score `0` từ feedback.
+- **Xử lý (Rollback trong < 30 giây):**
+  1. Chuyển trạng thái experiment sang `rolled_back`:
+     ```bash
+     curl -X PATCH -H "Authorization: Bearer $ADMIN_TOKEN" \
+       -H "Content-Type: application/json" \
+       -d '{"status":"rolled_back","traffic_pct":0}' \
+       "$GATEWAY_URL/admin/experiments/$EXP_ID"
+     ```
+  2. Nếu là prompt version mới bị lỗi, ghim lại version ổn định trước đó (`is_active=1` cho `v_prev`, tắt `v_bad`) via `gw-cli prompt rollback <slug> --to v1`.
+  3. Xuất các mẫu fail (`schema_valid = 0`) làm mẫu `rejected` cho vòng DPO tiếp theo.
+
+---
+
+## RB-05: Rò rỉ Virtual API Key, `ADMIN_TOKEN` hoặc Provider Key
+
+- **Triệu chứng:** Phát hiện key xuất hiện trong chat, log, PR hoặc có traffic bất thường từ IP lạ.
+- **Xử lý ngay lập tức:**
+  1. **Nếu lộ Virtual API Key (`gw_live_...`):** Thu hồi ngay `DELETE /admin/keys/:id` và cấp key mới.
+  2. **Nếu lộ `ADMIN_TOKEN` hoặc `KEY_PEPPER`:** Xoay ngay bằng `npx wrangler secret put ADMIN_TOKEN --env production` (nếu xoay `KEY_PEPPER`, bắt buộc thu hồi và cấp lại toàn bộ Virtual Key đang dùng).
+  3. **Nếu lộ Provider Key (`CEREBRAS_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`):** Thu hồi tại dashboard của hãng đó, tạo key mới và cập nhật ngay lên cả `staging` và `production` qua `wrangler secret put`.
+  4. Ghi nhận sự cố vào `LESSONS.md` (không bao giờ dán giá trị key mới vào file hay chat).
+
+---
+
+## RB-06: Chạm trần Free Tier (D1 `100k` writes/ngày, Workers AI `10k` Neurons/ngày, Langfuse `50k` units/tháng)
+
+- **Triệu chứng:** Cảnh báo quota đạt `>= 85%` hoặc Workers AI trả lỗi vượt 10,000 Neurons/ngày.
+- **Xử lý tự động / thủ công:**
+  1. **Workers AI `10k` Neurons/ngày:** Tạm tắt tạo embedding mới cho L2 Semantic Cache (`ENABLE_SEMANTIC_CACHE=false`) để giữ nguyên phần Neurons cho `BYO-LoRA` hoặc fallback nhẹ; L1 Exact Cache trên D1 vẫn hoạt động bình thường.
+  2. **D1 `100k` rows write/ngày:** Giảm tần suất ghi `request_logs` chi tiết bằng `DETAIL_LOG_SAMPLE_RATE=0.25` (chỉ ghi `hourly_rollups` và các request lỗi/flywheel).
+  3. **Langfuse `50k` units/tháng:** Tắt log `HIT-L1`/`HIT-L2` lên Langfuse, chỉ đẩy `MISS` và các phiên bản `experiment` đang đo đạc.

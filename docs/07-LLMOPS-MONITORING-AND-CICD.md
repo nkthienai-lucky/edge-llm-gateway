@@ -1,0 +1,114 @@
+# 07 — LLMOps, Observability, Monitoring & CI/CD
+
+> **Nguyên tắc vàng:** Toàn bộ hoạt động ghi trace, metrics, logs và đẩy dữ liệu về Langfuse + Grafana Cloud chạy trong **`ctx.waitUntil()`** sau khi response đã bắt đầu/kết thúc trả về client → **`0 ms` độ trễ cộng thêm cho người dùng**.
+
+---
+
+## 1. SLIs, SLOs & Error Budgets
+
+| Chỉ số (SLI) | Mục tiêu (SLO) | Ngưỡng cảnh báo (Alert) |
+|---|---|---|
+| **Gateway Availability** (`non-5xx / total`) | `>= 99.5%` (7 ngày) | Error rate `> 2%` trong 5 phút liên tiếp |
+| **Edge CPU Time** (`wrangler tail cpuTime`) | Median `< 5 ms`, Max `< 9 ms` | P90 `>= 8 ms` hoặc xuất hiện `exceededCpu` (`1102`) |
+| **Cache Hit Latency** (`HIT-L1` / `HIT-L2`) | P95 `< 80 ms` | P95 `> 200 ms` |
+| **Auto-Fastest TTFT** (`MISS`) | P50 `< 450 ms`, P95 `< 1,200 ms` | P95 `> 2,500 ms` trong 10 phút |
+| **Student JSON Schema Pass Rate** | `>= 95.0%` | Tụt xuống `< 92.0%` → kích hoạt rollback Canary |
+| **Free Quota Headroom** | `< 80%` trần ngày (Workers/D1/Langfuse/Groq) | Vượt `85%` quota ngày → tự chuyển route tiết kiệm |
+
+---
+
+## 2. Kiến trúc Telemetry 3 Đích (`ctx.waitUntil`)
+
+```text
+Request Done
+   │
+   ├──► 1. D1 `request_logs` + `hourly_rollups` (luôn bật, xem ngay trên Admin UI)
+   ├──► 2. Langfuse Cloud Free (`POST /api/public/ingestion`, tối đa 50k units/tháng)
+   └──► 3. Grafana Cloud Free (OTLP/HTTP JSON: `/otlp/v1/traces`, `/metrics`, `/logs`)
+```
+
+### 2.1 Langfuse Cloud Free (`50,000 units/tháng`, giữ `30 ngày`)
+- **Endpoint:** `POST https://cloud.langfuse.com/api/public/ingestion`
+- **Auth:** `Authorization: Basic ${base64(LANGFUSE_PUBLIC_KEY + ":" + LANGFUSE_SECRET_KEY)}`
+- **Cấu trúc Batch (giữ tổng payload `< 3.5 MB`):**
+  ```json
+  {
+    "batch": [
+      {
+        "id": "<uuid>",
+        "type": "TRACE_CREATE",
+        "timestamp": "2026-12-03T10:30:00.000Z",
+        "body": {
+          "id": "<request_id>",
+          "name": "gateway.chat.completions",
+          "userId": "<tenant_id>",
+          "sessionId": "<X-GW-Session>",
+          "metadata": { "route": "auto:fastest", "cache": "MISS", "experiment": "..." }
+        }
+      },
+      {
+        "id": "<uuid>",
+        "type": "GENERATION_CREATE",
+        "timestamp": "2026-12-03T10:30:00.450Z",
+        "body": {
+          "id": "<gen_uuid>",
+          "traceId": "<request_id>",
+          "name": "<provider>:<model_used>",
+          "model": "<model_used>",
+          "input": "<redacted_if_strict_or_truncated_4kb>",
+          "output": "<redacted_or_truncated_4kb>",
+          "usage": { "promptTokens": 120, "completionTokens": 64, "totalTokens": 184 }
+        }
+      }
+    ]
+  }
+  ```
+- **Xử lý lỗi & Tiết kiệm quota 50k units:**
+  - Request `HIT-L1`/`HIT-L2` mặc định chỉ gửi metric về Grafana + D1 (không đốt `unit` Langfuse trừ khi bật `LANGFUSE_LOG_CACHE_HITS=true`).
+  - Xử lý đúng HTTP `207 Multi-Status`: ghi cảnh báo đếm phần tử lỗi mà không throw crash `waitUntil`.
+
+### 2.2 Grafana Cloud Free (OTLP/HTTP JSON — `14 ngày` retention)
+- **Endpoints:**
+  - Traces (Tempo): `POST ${GRAFANA_OTLP_ENDPOINT}/v1/traces` (`resourceSpans` theo đặc tả OTLP JSON)
+  - Metrics (Prometheus): `POST ${GRAFANA_OTLP_ENDPOINT}/v1/metrics` (`gw_requests_total`, `gw_ttft_ms`, `gw_cache_hits_total`, `gw_provider_failovers_total`, `gw_rate_limit_429_total`, `gw_worker_cpu_ms`)
+  - Logs (Loki): `POST ${GRAFANA_OTLP_ENDPOINT}/v1/logs` (structured JSON logs **đã loại bỏ hoàn toàn API key & PII**)
+- **Auth:** `Authorization: Basic ${base64(GRAFANA_INSTANCE_ID + ":" + GRAFANA_API_TOKEN)}`
+
+### 2.3 Bộ Panel Grafana Dashboard (`ops/grafana-dashboard.json`)
+1. **Throughput & Availability:** Req/s theo route (`auto:fastest`, `smart`, `distilled`), % `2xx` vs `429` vs `5xx`.
+2. **Latency Breakdown:** P50 / P95 / P99 TTFT theo từng provider (`Cerebras` vs `Groq` vs `Gemini` vs `BYO-LoRA` vs `Modal vLLM`).
+3. **Cache Efficiency:** Tỷ lệ `HIT-L1`, `HIT-L2`, `MISS`, ước tính số token & USD tiết kiệm được.
+4. **Resilience & Quotas:** Trạng thái Circuit Breaker (`0=CLOSED, 1=HALF_OPEN, 2=OPEN`), số lần failover, % tiêu thụ quota ngày trên Workers AI / Groq / D1.
+5. **Canary / Quality:** So sánh `schema_pass_rate` và `judge_score` giữa Teacher vs Student SLM theo thời gian.
+
+---
+
+## 3. Kiểm thử Tải & Chống Bão Request (k6 + Rust Burst Tester)
+
+Theo bài học từ `vision-assistant/LESSONS.md`, **mọi giới hạn và circuit breaker đều phải được kiểm chứng bằng burst song song thật**:
+
+1. **Rust Burst Rate-Limit Test (`gw-cli burst-test`):**
+   - Bắn `25` request đồng thời (`tokio::join_all`) vào 1 Virtual Key có `rpm_limit = 10` → khẳng định **đúng `10` request `200 OK` và `15` request `429`** (không lọt burst).
+2. **Failover Fault-Injection Test:**
+   - Giả lập provider #1 trả `429`/`503` hoặc treo `> 8s` → khẳng định `100%` request tự chuyển sang provider #2 thành công và cập nhật `provider_health.circuit_state = 'OPEN'` sau `3` lỗi.
+3. **k6 Cloud / Local Load Test (`ops/k6-load.js`, nằm trong `500 VUh/tháng` free của Grafana Cloud):**
+   - Chạy kịch bản hỗn hợp (`40%` L1/L2 cache hit, `50%` streaming chat, `10%` structured JSON) với `20 VUs` trong `3 phút` → kiểm tra `wrangler tail` đảm bảo `0` sự kiện `exceededCpu` (`1102`) và CPU median `< 5 ms`.
+
+---
+
+## 4. Pipeline CI/CD với GitHub Actions (`.github/workflows/`)
+
+```text
+git push / PR
+   ├──► Job 1: Rust Workspace (`cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`)
+   ├──► Job 2: Edge Worker Offline (`wrangler.test.jsonc`, `tsc --noEmit`, `vitest` — 0 network)
+   ├──► Job 3: UI & Training Lint (`npm run build`, `ruff check`, `pytest`)
+   │
+   ▼ [Nhánh `main` — sau khi Job 1..3 xanh]
+   ├──► Job 4: Deploy Staging (`wrangler d1 migrations apply --env staging` + `wrangler deploy --env staging`)
+   ├──► Job 5: Eval Regression & Burst Gate
+   │      • Chạy `gw-cli eval --dataset eval/dev.jsonl --limit 20 --route auto:quota` (20 mẫu đại diện khi push để không đốt cạn free RPD; full `60+` mẫu chạy khi `workflow_dispatch` hoặc release) đối chiếu với `eval/baseline.json`
+   │      • Chạy `gw-cli burst-test` (bắt buộc qua bằng `ADMIN_TOKEN` / Virtual Key staging)
+   │      ↳ CHẶN DEPLOY nếu `schema_pass < 0.95`, `p95_ttft` tăng >20% so với `eval/baseline.json`, hoặc burst test lọt 429!
+   └──► Job 6: Promote Production (`wrangler deploy --env production`) + tag release
+```

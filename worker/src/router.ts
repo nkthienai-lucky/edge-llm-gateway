@@ -1,0 +1,490 @@
+import {
+  ALL_PROVIDER_IDS,
+  DEFAULT_EWMA_TTFT_MS,
+  normalizeNowSec,
+  utcDateYYYYMMDD,
+} from "./circuit-breaker";
+import { GatewayError } from "./errors";
+import { estimateInputTokens } from "./ratelimit";
+import type {
+  AuthContext,
+  ChatCompletionRequest,
+  Env,
+  ProviderCandidate,
+  ProviderHealthRow,
+  ProviderId,
+  RouteMode,
+  RoutingContext,
+} from "./types";
+
+const VALID_ROUTE_MODES: readonly RouteMode[] = [
+  "auto:fastest",
+  "auto:smart",
+  "auto:quota",
+  "auto:distilled",
+  "explicit",
+];
+
+const AUTO_ROUTE_MODES: readonly RouteMode[] = [
+  "auto:fastest",
+  "auto:smart",
+  "auto:quota",
+  "auto:distilled",
+];
+
+const OPENAI_ROUTE_ALIASES: Record<string, RouteMode> = {
+  "gpt-4o": "auto:smart",
+  "gpt-4o-mini": "auto:fastest",
+  "gpt-3.5-turbo": "auto:fastest",
+};
+
+const GROQ_TPM_GUARD_MAX_TOKENS = 6000;
+const SMART_LONG_CONTEXT_THRESHOLD = 4000;
+
+export const SOFT_DAILY_CAPS: Record<ProviderId, number> = {
+  groq: 900,
+  gemini: 800,
+  mistral: 800,
+  "nvidia-nim": 500,
+  "cerebras-opt": 500,
+  "workers-ai": 500,
+  "cf-byo-lora": 300,
+  "modal-vllm": 200,
+  openrouter: 45,
+  sambanova: 18,
+};
+
+const FASTEST_CHAIN: readonly ProviderId[] = [
+  "groq",
+  "cerebras-opt",
+  "cf-byo-lora",
+  "mistral",
+  "gemini",
+  "nvidia-nim",
+  "workers-ai",
+  "openrouter",
+];
+
+const SMART_SHORT_CHAIN: readonly ProviderId[] = [
+  "groq",
+  "gemini",
+  "mistral",
+  "openrouter",
+  "sambanova",
+  "nvidia-nim",
+  "workers-ai",
+];
+
+const SMART_LONG_CHAIN: readonly ProviderId[] = [
+  "gemini",
+  "mistral",
+  "sambanova",
+  "nvidia-nim",
+  "groq",
+  "openrouter",
+  "workers-ai",
+];
+
+const QUOTA_TIE_ORDER: readonly ProviderId[] = [
+  "groq",
+  "gemini",
+  "mistral",
+  "nvidia-nim",
+  "cerebras-opt",
+  "workers-ai",
+  "cf-byo-lora",
+  "modal-vllm",
+  "openrouter",
+  "sambanova",
+];
+
+const DISTILLED_STUDENT_CHAIN: readonly ProviderId[] = [
+  "cf-byo-lora",
+  "modal-vllm",
+];
+
+const DISTILLED_FALLBACK_CHAIN: readonly ProviderId[] = [
+  "groq",
+  "gemini",
+  "mistral",
+  "workers-ai",
+  "openrouter",
+];
+
+function nonEmpty(value: string | undefined | null): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function isProviderId(value: string): value is ProviderId {
+  return (ALL_PROVIDER_IDS as readonly string[]).includes(value);
+}
+
+function isRouteMode(value: string): value is RouteMode {
+  return (VALID_ROUTE_MODES as readonly string[]).includes(value);
+}
+
+function parseExplicitModel(
+  rawModel: string | undefined,
+): { provider: ProviderId; model: string } {
+  const trimmed = typeof rawModel === "string" ? rawModel.trim() : "";
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx <= 0) {
+    throw new GatewayError(
+      400,
+      "invalid_request",
+      "Explicit route requires model in '<provider>:<model>' format.",
+    );
+  }
+  const providerPart = trimmed.slice(0, colonIdx).trim();
+  const modelPart = trimmed.slice(colonIdx + 1).trim();
+  if (!isProviderId(providerPart) || modelPart.length === 0) {
+    throw new GatewayError(
+      400,
+      "invalid_request",
+      `Unsupported provider or empty model in '${trimmed}'.`,
+    );
+  }
+  return { provider: providerPart, model: modelPart };
+}
+
+function resolveDefaultRouteMode(rawDefault: string | undefined): RouteMode {
+  const candidate = nonEmpty(rawDefault);
+  if (
+    candidate !== null &&
+    (AUTO_ROUTE_MODES as readonly string[]).includes(candidate)
+  ) {
+    return candidate as RouteMode;
+  }
+  return "auto:fastest";
+}
+
+/**
+ * Resolves routing precedence (X-GW-Route > body.model > DEFAULT_ROUTE_MODE),
+ * enforces key allowedRoutes, and computes hard filter inputs.
+ */
+export function resolveRoutingContext(
+  req: Request,
+  body: ChatCompletionRequest,
+  auth: AuthContext,
+  env: Env,
+): RoutingContext {
+  const headerRoute = nonEmpty(req.headers.get("x-gw-route"));
+  const bodyModel = nonEmpty(body.model);
+
+  let routeMode: RouteMode;
+  let explicitProvider: ProviderId | undefined;
+  let explicitModel: string | undefined;
+
+  if (headerRoute !== null) {
+    if (!isRouteMode(headerRoute)) {
+      throw new GatewayError(
+        400,
+        "invalid_request",
+        `Invalid X-GW-Route value '${headerRoute}'.`,
+      );
+    }
+    routeMode = headerRoute;
+    if (routeMode === "explicit") {
+      const parsed = parseExplicitModel(body.model);
+      explicitProvider = parsed.provider;
+      explicitModel = parsed.model;
+    }
+  } else if (bodyModel !== null && bodyModel.startsWith("auto:")) {
+    if (!isRouteMode(bodyModel) || bodyModel === "explicit") {
+      throw new GatewayError(
+        400,
+        "invalid_request",
+        `Invalid auto route mode '${bodyModel}'.`,
+      );
+    }
+    routeMode = bodyModel;
+  } else if (bodyModel !== null && bodyModel in OPENAI_ROUTE_ALIASES) {
+    routeMode = OPENAI_ROUTE_ALIASES[bodyModel];
+  } else if (bodyModel !== null && bodyModel.includes(":")) {
+    const parsed = parseExplicitModel(bodyModel);
+    routeMode = "explicit";
+    explicitProvider = parsed.provider;
+    explicitModel = parsed.model;
+  } else {
+    routeMode = resolveDefaultRouteMode(env.DEFAULT_ROUTE_MODE);
+  }
+
+  if (auth.allowedRoutes.length > 0 && !auth.allowedRoutes.includes(routeMode)) {
+    throw new GatewayError(
+      403,
+      "route_forbidden",
+      `Route mode '${routeMode}' is not allowed for this API key.`,
+    );
+  }
+
+  const noFallback =
+    req.headers.get("x-gw-no-fallback")?.trim().toLowerCase() === "true";
+  const privacyHeader = req.headers.get("x-data-privacy")?.trim().toLowerCase();
+  const privacyMode =
+    privacyHeader === "strict" || auth.privacyMode === "strict"
+      ? "strict"
+      : "standard";
+  const commercialHeader = req.headers
+    .get("x-commercial-safe")
+    ?.trim()
+    .toLowerCase();
+  const commercialSafe =
+    commercialHeader === "true" || auth.tenantPlan === "pro";
+
+  return {
+    routeMode,
+    explicitProvider,
+    explicitModel,
+    noFallback,
+    privacyMode,
+    commercialSafe,
+    estInputTokens: estimateInputTokens(body),
+  };
+}
+
+function isProviderConfigured(provider: ProviderId, env: Env): boolean {
+  switch (provider) {
+    case "groq":
+      return nonEmpty(env.GROQ_API_KEY) !== null;
+    case "gemini":
+      return nonEmpty(env.GEMINI_API_KEY) !== null;
+    case "mistral":
+      return nonEmpty(env.MISTRAL_API_KEY) !== null;
+    case "sambanova":
+      return nonEmpty(env.SAMBANOVA_API_KEY) !== null;
+    case "nvidia-nim":
+      return nonEmpty(env.NVIDIA_NIM_API_KEY) !== null;
+    case "openrouter":
+      return nonEmpty(env.OPENROUTER_API_KEY) !== null;
+    case "cerebras-opt":
+      return nonEmpty(env.CEREBRAS_API_KEY) !== null;
+    case "workers-ai":
+      return Boolean(env.AI) && nonEmpty(env.CF_WORKERS_AI_CHAT_MODEL) !== null;
+    case "cf-byo-lora":
+      return Boolean(env.AI) && nonEmpty(env.CF_BYO_LORA_ID) !== null;
+    case "modal-vllm":
+      return nonEmpty(env.MODAL_VLLM_BASE_URL) !== null;
+  }
+}
+
+function defaultModelForProvider(
+  provider: ProviderId,
+  routeMode: RouteMode,
+  env: Env,
+): string {
+  switch (provider) {
+    case "groq":
+      return routeMode === "auto:fastest"
+        ? (nonEmpty(env.GROQ_FAST_MODEL) ?? "openai/gpt-oss-20b")
+        : (nonEmpty(env.GROQ_MODEL) ?? "qwen/qwen3.8-27b");
+    case "gemini":
+      return nonEmpty(env.GEMINI_MODEL) ?? "gemini-3.5-flash-lite";
+    case "mistral":
+      return nonEmpty(env.MISTRAL_MODEL) ?? "mistral-small-latest";
+    case "sambanova":
+      return nonEmpty(env.SAMBANOVA_MODEL) ?? "openai/gpt-oss-120b";
+    case "nvidia-nim":
+      return "qwen/qwen3.5-9b";
+    case "openrouter":
+      return "openrouter/free";
+    case "cerebras-opt":
+      return "qwen-3.8-27b";
+    case "cf-byo-lora":
+      return (
+        nonEmpty(env.CF_BYO_LORA_MODEL) ??
+        "@cf/mistral/mistral-7b-instruct-v0.2-lora"
+      );
+    case "workers-ai":
+      return nonEmpty(env.CF_WORKERS_AI_CHAT_MODEL) ?? "";
+    case "modal-vllm":
+      return "default";
+  }
+}
+
+function isProviderEligible(
+  provider: ProviderId,
+  ctx: RoutingContext,
+  healthMap: Map<ProviderId, ProviderHealthRow>,
+  env: Env,
+  nowSec: number,
+): boolean {
+  if (!isProviderConfigured(provider, env)) {
+    return false;
+  }
+  if (ctx.privacyMode === "strict" && provider === "gemini") {
+    return false;
+  }
+  if (ctx.commercialSafe && provider === "nvidia-nim") {
+    return false;
+  }
+  if (
+    ctx.estInputTokens > GROQ_TPM_GUARD_MAX_TOKENS &&
+    provider === "groq"
+  ) {
+    return false;
+  }
+
+  const health = healthMap.get(provider);
+  if (health && health.circuit_state === "OPEN" && nowSec < health.cooldown_until) {
+    return false;
+  }
+
+  return true;
+}
+
+interface ScoredCandidate {
+  candidate: ProviderCandidate;
+  quotaRatio: number;
+  tieIndex: number;
+}
+
+function scoreProvider(
+  provider: ProviderId,
+  model: string,
+  tieIndex: number,
+  healthMap: Map<ProviderId, ProviderHealthRow>,
+  today: string,
+): ScoredCandidate {
+  const row = healthMap.get(provider);
+  const ewma = row?.ewma_ttft_ms ?? DEFAULT_EWMA_TTFT_MS;
+  const dailyRequests =
+    row && row.quota_day === today ? row.daily_requests : 0;
+  const quotaRatio = dailyRequests / SOFT_DAILY_CAPS[provider];
+  const score = 0.65 * (ewma / 1000) + 0.35 * quotaRatio;
+
+  return {
+    candidate: { provider, model, score },
+    quotaRatio,
+    tieIndex,
+  };
+}
+
+function rankChainByScore(
+  chain: readonly ProviderId[],
+  ctx: RoutingContext,
+  healthMap: Map<ProviderId, ProviderHealthRow>,
+  env: Env,
+  nowSec: number,
+  today: string,
+  excluded?: ProviderId,
+): ProviderCandidate[] {
+  const scored: ScoredCandidate[] = [];
+  for (let i = 0; i < chain.length; i++) {
+    const provider = chain[i];
+    if (provider === excluded) {
+      continue;
+    }
+    if (!isProviderEligible(provider, ctx, healthMap, env, nowSec)) {
+      continue;
+    }
+    const model = defaultModelForProvider(provider, ctx.routeMode, env);
+    scored.push(scoreProvider(provider, model, i, healthMap, today));
+  }
+
+  scored.sort(
+    (a, b) => a.candidate.score - b.candidate.score || a.tieIndex - b.tieIndex,
+  );
+  return scored.map((entry) => entry.candidate);
+}
+
+/**
+ * Selects ordered provider candidates for the given routing context after
+ * applying configuration, privacy/commercial/TPM guards, circuit state, and EWMA scoring.
+ */
+export function selectCandidates(
+  ctx: RoutingContext,
+  healthMap: Map<ProviderId, ProviderHealthRow>,
+  env: Env,
+  nowSec: number,
+): ProviderCandidate[] {
+  const ts = normalizeNowSec(nowSec);
+  const today = utcDateYYYYMMDD(ts);
+
+  switch (ctx.routeMode) {
+    case "explicit": {
+      const results: ProviderCandidate[] = [];
+      if (
+        ctx.explicitProvider &&
+        ctx.explicitModel &&
+        isProviderEligible(ctx.explicitProvider, ctx, healthMap, env, ts)
+      ) {
+        results.push(
+          scoreProvider(
+            ctx.explicitProvider,
+            ctx.explicitModel,
+            0,
+            healthMap,
+            today,
+          ).candidate,
+        );
+      }
+      if (ctx.noFallback) {
+        return results;
+      }
+      const fallbacks = rankChainByScore(
+        FASTEST_CHAIN,
+        ctx,
+        healthMap,
+        env,
+        ts,
+        today,
+        ctx.explicitProvider,
+      );
+      return results.concat(fallbacks);
+    }
+
+    case "auto:fastest":
+      return rankChainByScore(FASTEST_CHAIN, ctx, healthMap, env, ts, today);
+
+    case "auto:smart": {
+      const chain =
+        ctx.estInputTokens > SMART_LONG_CONTEXT_THRESHOLD
+          ? SMART_LONG_CHAIN
+          : SMART_SHORT_CHAIN;
+      return rankChainByScore(chain, ctx, healthMap, env, ts, today);
+    }
+
+    case "auto:quota": {
+      const scored: ScoredCandidate[] = [];
+      for (let i = 0; i < QUOTA_TIE_ORDER.length; i++) {
+        const provider = QUOTA_TIE_ORDER[i];
+        if (!isProviderEligible(provider, ctx, healthMap, env, ts)) {
+          continue;
+        }
+        const model = defaultModelForProvider(provider, ctx.routeMode, env);
+        scored.push(scoreProvider(provider, model, i, healthMap, today));
+      }
+      scored.sort(
+        (a, b) =>
+          a.quotaRatio - b.quotaRatio ||
+          a.candidate.score - b.candidate.score ||
+          a.tieIndex - b.tieIndex,
+      );
+      return scored.map((entry) => entry.candidate);
+    }
+
+    case "auto:distilled": {
+      const students = rankChainByScore(
+        DISTILLED_STUDENT_CHAIN,
+        ctx,
+        healthMap,
+        env,
+        ts,
+        today,
+      );
+      const fallbacks = rankChainByScore(
+        DISTILLED_FALLBACK_CHAIN,
+        ctx,
+        healthMap,
+        env,
+        ts,
+        today,
+      );
+      return students.concat(fallbacks);
+    }
+  }
+}

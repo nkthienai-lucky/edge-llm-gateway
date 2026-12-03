@@ -1,0 +1,729 @@
+import { env } from "cloudflare:test";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  clearHealthCacheForTest,
+  loadProviderHealth,
+  recordProviderOutcome,
+} from "../src/circuit-breaker";
+import { GatewayError } from "../src/errors";
+import { resolveRoutingContext, selectCandidates } from "../src/router";
+import type {
+  AuthContext,
+  ChatCompletionRequest,
+  Env,
+  ProviderHealthRow,
+  ProviderId,
+} from "../src/types";
+
+function makeAuth(overrides: Partial<AuthContext> = {}): AuthContext {
+  return {
+    tenantId: "ten_router_test",
+    tenantPlan: "free",
+    privacyMode: "standard",
+    dailyBudgetUsd: 0,
+    apiKeyId: "key_router_test",
+    scopes: ["chat", "embed", "mcp"],
+    allowedRoutes: [],
+    rpmLimit: 60,
+    rpdLimit: 1000,
+    tpmLimit: 100000,
+    isInternal: false,
+    ...overrides,
+  };
+}
+
+function makeEnv(overrides: Partial<Env> = {}): Env {
+  return {
+    ...env,
+    DEFAULT_ROUTE_MODE: "auto:fastest",
+    GROQ_API_KEY: "gsk_test",
+    GEMINI_API_KEY: "gem_test",
+    MISTRAL_API_KEY: "mis_test",
+    SAMBANOVA_API_KEY: "sn_test",
+    NVIDIA_NIM_API_KEY: "nv_test",
+    OPENROUTER_API_KEY: "or_test",
+    CF_WORKERS_AI_CHAT_MODEL: "@cf/meta/llama-3.1-8b-instruct",
+    AI: {} as Ai,
+    ...overrides,
+  };
+}
+
+function makeBody(
+  overrides: Partial<ChatCompletionRequest> = {},
+): ChatCompletionRequest {
+  return {
+    messages: [{ role: "user", content: "Hello gateway" }],
+    ...overrides,
+  };
+}
+
+function makeHealthMap(
+  overrides: Partial<Record<ProviderId, Partial<ProviderHealthRow>>> = {},
+  nowSec = 1796300000,
+): Map<ProviderId, ProviderHealthRow> {
+  const quotaDay = new Date(nowSec * 1000).toISOString().slice(0, 10);
+  const providers: ProviderId[] = [
+    "groq",
+    "gemini",
+    "mistral",
+    "sambanova",
+    "nvidia-nim",
+    "openrouter",
+    "workers-ai",
+    "cf-byo-lora",
+    "modal-vllm",
+    "cerebras-opt",
+  ];
+  const map = new Map<ProviderId, ProviderHealthRow>();
+  for (const provider of providers) {
+    map.set(provider, {
+      provider,
+      circuit_state: "CLOSED",
+      ewma_ttft_ms: 500,
+      consecutive_failures: 0,
+      cooldown_until: 0,
+      daily_requests: 0,
+      daily_tokens: 0,
+      quota_day: quotaDay,
+      last_error_code: null,
+      updated_at: nowSec,
+      ...overrides[provider],
+    });
+  }
+  return map;
+}
+
+describe("Task 4: Smart Router, Precedence Matrix, Filters & Circuit Breaker", () => {
+  beforeEach(async () => {
+    clearHealthCacheForTest();
+    await env.DB.prepare("DELETE FROM provider_health").run();
+  });
+
+  describe("1. Routing precedence and auth.allowedRoutes", () => {
+    it("gives X-GW-Route precedence over body.model and OpenAI aliases", () => {
+      const req = new Request("https://gw.test/v1/chat/completions", {
+        method: "POST",
+        headers: { "X-GW-Route": "auto:smart" },
+      });
+      const ctx = resolveRoutingContext(
+        req,
+        makeBody({ model: "gpt-4o-mini" }),
+        makeAuth(),
+        makeEnv(),
+      );
+      expect(ctx.routeMode).toBe("auto:smart");
+      expect(ctx.explicitProvider).toBeUndefined();
+      expect(ctx.explicitModel).toBeUndefined();
+    });
+
+    it("maps OpenAI aliases gpt-4o -> auto:smart and gpt-4o-mini / gpt-3.5-turbo -> auto:fastest", () => {
+      const baseReq = new Request("https://gw.test/v1/chat/completions", {
+        method: "POST",
+      });
+      expect(
+        resolveRoutingContext(
+          baseReq,
+          makeBody({ model: "gpt-4o" }),
+          makeAuth(),
+          makeEnv(),
+        ).routeMode,
+      ).toBe("auto:smart");
+
+      expect(
+        resolveRoutingContext(
+          baseReq,
+          makeBody({ model: "gpt-4o-mini" }),
+          makeAuth(),
+          makeEnv(),
+        ).routeMode,
+      ).toBe("auto:fastest");
+
+      expect(
+        resolveRoutingContext(
+          baseReq,
+          makeBody({ model: "gpt-3.5-turbo" }),
+          makeAuth(),
+          makeEnv(),
+        ).routeMode,
+      ).toBe("auto:fastest");
+    });
+
+    it("parses <provider>:<model> into explicit mode and preserves colons inside model name", () => {
+      const baseReq = new Request("https://gw.test/v1/chat/completions", {
+        method: "POST",
+      });
+      const groqCtx = resolveRoutingContext(
+        baseReq,
+        makeBody({ model: "groq:qwen/qwen3.8-27b" }),
+        makeAuth(),
+        makeEnv(),
+      );
+      expect(groqCtx.routeMode).toBe("explicit");
+      expect(groqCtx.explicitProvider).toBe("groq");
+      expect(groqCtx.explicitModel).toBe("qwen/qwen3.8-27b");
+
+      const orCtx = resolveRoutingContext(
+        baseReq,
+        makeBody({ model: "openrouter:meta-llama/llama-3.3-70b-instruct:free" }),
+        makeAuth(),
+        makeEnv(),
+      );
+      expect(orCtx.routeMode).toBe("explicit");
+      expect(orCtx.explicitProvider).toBe("openrouter");
+      expect(orCtx.explicitModel).toBe(
+        "meta-llama/llama-3.3-70b-instruct:free",
+      );
+    });
+
+    it("falls back to env.DEFAULT_ROUTE_MODE (auto:fastest) when omitted", () => {
+      const req = new Request("https://gw.test/v1/chat/completions", {
+        method: "POST",
+      });
+      const ctx = resolveRoutingContext(
+        req,
+        makeBody({ model: undefined }),
+        makeAuth(),
+        makeEnv({ DEFAULT_ROUTE_MODE: "auto:fastest" }),
+      );
+      expect(ctx.routeMode).toBe("auto:fastest");
+    });
+
+    it("enforces auth.allowedRoutes with 403 route_forbidden when non-empty", () => {
+      const req = new Request("https://gw.test/v1/chat/completions", {
+        method: "POST",
+        headers: { "X-GW-Route": "auto:smart" },
+      });
+      const restrictedAuth = makeAuth({ allowedRoutes: ["auto:fastest"] });
+
+      try {
+        resolveRoutingContext(req, makeBody(), restrictedAuth, makeEnv());
+        expect.unreachable("Expected 403 route_forbidden");
+      } catch (err) {
+        expect(err).toBeInstanceOf(GatewayError);
+        const gwErr = err as GatewayError;
+        expect(gwErr.status).toBe(403);
+        expect(gwErr.code).toBe("route_forbidden");
+      }
+    });
+  });
+
+  describe("2. Hard Eligibility Filters", () => {
+    const nowSec = 1796300000;
+
+    it("skips providers with unconfigured API keys or bindings", () => {
+      const req = new Request("https://gw.test/v1/chat/completions", {
+        method: "POST",
+      });
+      const sparseEnv = makeEnv({
+        GROQ_API_KEY: "",
+        GEMINI_API_KEY: undefined,
+        MISTRAL_API_KEY: "mis_only",
+        SAMBANOVA_API_KEY: "",
+        NVIDIA_NIM_API_KEY: "",
+        OPENROUTER_API_KEY: "",
+        AI: undefined,
+      });
+      const ctx = resolveRoutingContext(req, makeBody(), makeAuth(), sparseEnv);
+      const candidates = selectCandidates(
+        ctx,
+        makeHealthMap({}, nowSec),
+        sparseEnv,
+        nowSec,
+      );
+      expect(candidates.map((c) => c.provider)).toEqual(["mistral"]);
+      expect(candidates[0].model).toBe("mistral-small-latest");
+    });
+
+    it("removes gemini when X-Data-Privacy: strict or auth.privacyMode === strict", () => {
+      const strictHeaderReq = new Request("https://gw.test/v1/chat/completions", {
+        method: "POST",
+        headers: { "X-Data-Privacy": "strict" },
+      });
+      const ctxHeader = resolveRoutingContext(
+        strictHeaderReq,
+        makeBody(),
+        makeAuth({ privacyMode: "standard" }),
+        makeEnv(),
+      );
+      expect(ctxHeader.privacyMode).toBe("strict");
+      const candidatesHeader = selectCandidates(
+        ctxHeader,
+        makeHealthMap({}, nowSec),
+        makeEnv(),
+        nowSec,
+      );
+      expect(candidatesHeader.some((c) => c.provider === "gemini")).toBe(false);
+
+      const standardReq = new Request("https://gw.test/v1/chat/completions", {
+        method: "POST",
+      });
+      const ctxTenant = resolveRoutingContext(
+        standardReq,
+        makeBody(),
+        makeAuth({ privacyMode: "strict" }),
+        makeEnv(),
+      );
+      expect(ctxTenant.privacyMode).toBe("strict");
+      const candidatesTenant = selectCandidates(
+        ctxTenant,
+        makeHealthMap({}, nowSec),
+        makeEnv(),
+        nowSec,
+      );
+      expect(candidatesTenant.some((c) => c.provider === "gemini")).toBe(false);
+    });
+
+    it("removes nvidia-nim when X-Commercial-Safe: true or auth.tenantPlan === pro", () => {
+      const commReq = new Request("https://gw.test/v1/chat/completions", {
+        method: "POST",
+        headers: { "X-Commercial-Safe": "true" },
+      });
+      const ctxHeader = resolveRoutingContext(
+        commReq,
+        makeBody(),
+        makeAuth({ tenantPlan: "free" }),
+        makeEnv(),
+      );
+      expect(ctxHeader.commercialSafe).toBe(true);
+      expect(
+        selectCandidates(
+          ctxHeader,
+          makeHealthMap({}, nowSec),
+          makeEnv(),
+          nowSec,
+        ).some((c) => c.provider === "nvidia-nim"),
+      ).toBe(false);
+
+      const normalReq = new Request("https://gw.test/v1/chat/completions", {
+        method: "POST",
+      });
+      const ctxPro = resolveRoutingContext(
+        normalReq,
+        makeBody(),
+        makeAuth({ tenantPlan: "pro" }),
+        makeEnv(),
+      );
+      expect(ctxPro.commercialSafe).toBe(true);
+      expect(
+        selectCandidates(
+          ctxPro,
+          makeHealthMap({}, nowSec),
+          makeEnv(),
+          nowSec,
+        ).some((c) => c.provider === "nvidia-nim"),
+      ).toBe(false);
+    });
+
+    it("removes groq when estimated input tokens > 6000 (8k TPM guard)", () => {
+      // > 6000 tokens at ~3.2 chars/token => > 19200 chars
+      const hugeText = "a".repeat(20000);
+      const req = new Request("https://gw.test/v1/chat/completions", {
+        method: "POST",
+      });
+      const ctx = resolveRoutingContext(
+        req,
+        makeBody({ messages: [{ role: "user", content: hugeText }] }),
+        makeAuth(),
+        makeEnv(),
+      );
+      expect(ctx.estInputTokens).toBeGreaterThan(6000);
+      const candidates = selectCandidates(
+        ctx,
+        makeHealthMap({}, nowSec),
+        makeEnv(),
+        nowSec,
+      );
+      expect(candidates.some((c) => c.provider === "groq")).toBe(false);
+    });
+
+    it("emits at most 1 candidate when X-GW-No-Fallback: true with explicit route", () => {
+      const req = new Request("https://gw.test/v1/chat/completions", {
+        method: "POST",
+        headers: { "X-GW-No-Fallback": "true" },
+      });
+      const ctx = resolveRoutingContext(
+        req,
+        makeBody({ model: "mistral:mistral-large-latest" }),
+        makeAuth(),
+        makeEnv(),
+      );
+      const candidates = selectCandidates(
+        ctx,
+        makeHealthMap({}, nowSec),
+        makeEnv(),
+        nowSec,
+      );
+      expect(candidates).toHaveLength(1);
+      expect(candidates[0].provider).toBe("mistral");
+      expect(candidates[0].model).toBe("mistral-large-latest");
+
+      // If explicit provider is OPEN, noFallback returns 0 candidates
+      const openHealth = makeHealthMap(
+        {
+          mistral: {
+            circuit_state: "OPEN",
+            cooldown_until: nowSec + 45,
+          },
+        },
+        nowSec,
+      );
+      expect(selectCandidates(ctx, openHealth, makeEnv(), nowSec)).toHaveLength(
+        0,
+      );
+    });
+  });
+
+  describe("3. Scoring, late-2026 default chains, and auto:quota", () => {
+    const nowSec = 1796300000;
+
+    it("produces the late-2026 default chains and models in healthy initial state", () => {
+      const req = new Request("https://gw.test/v1/chat/completions", {
+        method: "POST",
+      });
+      const fullEnv = makeEnv();
+      const health = makeHealthMap({}, nowSec);
+
+      const fastestCtx = resolveRoutingContext(
+        req,
+        makeBody({ model: "auto:fastest" }),
+        makeAuth(),
+        fullEnv,
+      );
+      const fastest = selectCandidates(fastestCtx, health, fullEnv, nowSec);
+      expect(fastest.map((c) => c.provider)).toEqual([
+        "groq",
+        "mistral",
+        "gemini",
+        "nvidia-nim",
+        "workers-ai",
+        "openrouter",
+      ]);
+      expect(fastest[0].model).toBe("openai/gpt-oss-20b");
+
+      const smartShortCtx = resolveRoutingContext(
+        req,
+        makeBody({ model: "auto:smart" }),
+        makeAuth(),
+        fullEnv,
+      );
+      const smartShort = selectCandidates(
+        smartShortCtx,
+        health,
+        fullEnv,
+        nowSec,
+      );
+      expect(smartShort[0]).toMatchObject({
+        provider: "groq",
+        model: "qwen/qwen3.8-27b",
+      });
+      expect(smartShort.map((c) => c.provider)).toContain("sambanova");
+      expect(smartShort.find((c) => c.provider === "sambanova")?.model).toBe(
+        "openai/gpt-oss-120b",
+      );
+      expect(smartShort.find((c) => c.provider === "gemini")?.model).toBe(
+        "gemini-3.5-flash-lite",
+      );
+      expect(smartShort.find((c) => c.provider === "nvidia-nim")?.model).toBe(
+        "qwen/qwen3.5-9b",
+      );
+      expect(smartShort.find((c) => c.provider === "openrouter")?.model).toBe(
+        "openrouter/free",
+      );
+    });
+
+    it("orders candidates by 0.65 * (ewma_ttft_ms / 1000) + 0.35 * (daily_requests / soft_daily_cap)", () => {
+      const req = new Request("https://gw.test/v1/chat/completions", {
+        method: "POST",
+        headers: { "X-GW-Route": "auto:fastest" },
+      });
+      const subEnv = makeEnv({
+        SAMBANOVA_API_KEY: "",
+        NVIDIA_NIM_API_KEY: "",
+        OPENROUTER_API_KEY: "",
+        AI: undefined,
+      });
+
+      // groq: 0.65*(1200/1000) + 0.35*(450/900) = 0.78 + 0.175 = 0.955
+      // gemini: 0.65*(400/1000) + 0.35*(80/800) = 0.26 + 0.035 = 0.295
+      // mistral: 0.65*(600/1000) + 0.35*(400/800) = 0.39 + 0.175 = 0.565
+      const health = makeHealthMap(
+        {
+          groq: { ewma_ttft_ms: 1200, daily_requests: 450 },
+          gemini: { ewma_ttft_ms: 400, daily_requests: 80 },
+          mistral: { ewma_ttft_ms: 600, daily_requests: 400 },
+        },
+        nowSec,
+      );
+
+      const ctx = resolveRoutingContext(req, makeBody(), makeAuth(), subEnv);
+      const candidates = selectCandidates(ctx, health, subEnv, nowSec);
+      expect(candidates.map((c) => c.provider)).toEqual([
+        "gemini",
+        "mistral",
+        "groq",
+      ]);
+      expect(candidates[0].score).toBeCloseTo(0.295, 6);
+      expect(candidates[1].score).toBeCloseTo(0.565, 6);
+      expect(candidates[2].score).toBeCloseTo(0.955, 6);
+    });
+
+    it("sorts auto:quota ascending by daily_requests / soft_daily_cap with score tie-break", () => {
+      const req = new Request("https://gw.test/v1/chat/completions", {
+        method: "POST",
+        headers: { "X-GW-Route": "auto:quota" },
+      });
+      const quotaEnv = makeEnv({
+        NVIDIA_NIM_API_KEY: "",
+        AI: undefined,
+      });
+
+      // groq: 450/900 = 0.50
+      // gemini: 160/800 = 0.20
+      // mistral: 160/800 = 0.20 (tie on ratio -> lower ewma_ttft_ms wins!)
+      // sambanova: 15/18 = 0.8333
+      // openrouter: 4/45 = 0.0888
+      const health = makeHealthMap(
+        {
+          groq: { ewma_ttft_ms: 150, daily_requests: 450 },
+          gemini: { ewma_ttft_ms: 600, daily_requests: 160 },
+          mistral: { ewma_ttft_ms: 300, daily_requests: 160 },
+          sambanova: { ewma_ttft_ms: 200, daily_requests: 15 },
+          openrouter: { ewma_ttft_ms: 900, daily_requests: 4 },
+        },
+        nowSec,
+      );
+
+      const ctx = resolveRoutingContext(req, makeBody(), makeAuth(), quotaEnv);
+      const candidates = selectCandidates(ctx, health, quotaEnv, nowSec);
+      expect(candidates.map((c) => c.provider)).toEqual([
+        "openrouter",
+        "mistral",
+        "gemini",
+        "groq",
+        "sambanova",
+      ]);
+    });
+
+    it("handles auto:smart >4000 tokens, auto:distilled student tier, optional cerebras-opt, and env model overrides", () => {
+      const req = new Request("https://gw.test/v1/chat/completions", {
+        method: "POST",
+      });
+      const richEnv = makeEnv({
+        CEREBRAS_API_KEY: "cer_test",
+        CF_BYO_LORA_ID: "lora_v1",
+        MODAL_VLLM_BASE_URL: "https://modal.example.com",
+        GROQ_FAST_MODEL: "custom/groq-fast",
+        GROQ_MODEL: "custom/groq-smart",
+      });
+      const health = makeHealthMap({}, nowSec);
+
+      const fastest = selectCandidates(
+        resolveRoutingContext(
+          req,
+          makeBody({ model: "auto:fastest" }),
+          makeAuth(),
+          richEnv,
+        ),
+        health,
+        richEnv,
+        nowSec,
+      );
+      expect(fastest.slice(0, 3).map((c) => c.provider)).toEqual([
+        "groq",
+        "cerebras-opt",
+        "cf-byo-lora",
+      ]);
+      expect(fastest[0].model).toBe("custom/groq-fast");
+      expect(fastest[1].model).toBe("qwen-3.8-27b");
+      expect(fastest[2].model).toBe("@cf/mistral/mistral-7b-instruct-v0.2-lora");
+
+      // > 4000 tokens (but <= 6000) in auto:smart prioritizes gemini -> mistral -> sambanova
+      const mediumText = "x".repeat(14000); // ~4375 tokens
+      const smartLongCtx = resolveRoutingContext(
+        req,
+        makeBody({
+          model: "auto:smart",
+          messages: [{ role: "user", content: mediumText }],
+        }),
+        makeAuth(),
+        richEnv,
+      );
+      expect(smartLongCtx.estInputTokens).toBeGreaterThan(4000);
+      expect(smartLongCtx.estInputTokens).toBeLessThanOrEqual(6000);
+      const smartLong = selectCandidates(smartLongCtx, health, richEnv, nowSec);
+      expect(smartLong.slice(0, 3).map((c) => c.provider)).toEqual([
+        "gemini",
+        "mistral",
+        "sambanova",
+      ]);
+      expect(smartLong.find((c) => c.provider === "groq")?.model).toBe(
+        "custom/groq-smart",
+      );
+
+      // auto:distilled prioritizes cf-byo-lora -> modal-vllm -> teacher fallbacks
+      const distilled = selectCandidates(
+        resolveRoutingContext(
+          req,
+          makeBody({ model: "auto:distilled" }),
+          makeAuth(),
+          richEnv,
+        ),
+        health,
+        richEnv,
+        nowSec,
+      );
+      expect(distilled.slice(0, 4).map((c) => c.provider)).toEqual([
+        "cf-byo-lora",
+        "modal-vllm",
+        "groq",
+        "gemini",
+      ]);
+      expect(distilled[1].model).toBe("default");
+    });
+  });
+
+  describe("4. Circuit Breaker state machine and 15s isolate cache", () => {
+    it("transitions CLOSED -> OPEN after 3 failures, blocks until cooldown, doubles on HALF_OPEN failure up to 300s, and resets on success", async () => {
+      const t0 = 1796300000;
+
+      // 2 failures stay CLOSED
+      await recordProviderOutcome(env.DB, "groq", false, null, "503", null, t0);
+      await recordProviderOutcome(
+        env.DB,
+        "groq",
+        false,
+        null,
+        "timeout",
+        null,
+        t0 + 1,
+      );
+      let health = await loadProviderHealth(env.DB, t0 + 1);
+      expect(health.get("groq")?.circuit_state).toBe("CLOSED");
+      expect(health.get("groq")?.consecutive_failures).toBe(2);
+
+      // 3rd failure with Retry-After=75 opens circuit with cooldown = max(60, 75) = 75s
+      await recordProviderOutcome(
+        env.DB,
+        "groq",
+        false,
+        null,
+        "429",
+        75,
+        t0 + 2,
+      );
+      // Immediate read in same isolate MUST see OPEN without waiting 15s cache expiry
+      health = await loadProviderHealth(env.DB, t0 + 3);
+      expect(health.get("groq")?.circuit_state).toBe("OPEN");
+      expect(health.get("groq")?.cooldown_until).toBe(t0 + 2 + 75);
+
+      // Blocked before cooldown_until
+      const req = new Request("https://gw.test/v1/chat/completions", {
+        method: "POST",
+      });
+      const ctx = resolveRoutingContext(req, makeBody(), makeAuth(), makeEnv());
+      const beforeCooldown = selectCandidates(ctx, health, makeEnv(), t0 + 76);
+      expect(beforeCooldown.some((c) => c.provider === "groq")).toBe(false);
+
+      // At cooldown_until -> HALF_OPEN allows selection
+      const tHalf1 = t0 + 2 + 75;
+      const healthHalf1 = await loadProviderHealth(env.DB, tHalf1);
+      expect(healthHalf1.get("groq")?.circuit_state).toBe("HALF_OPEN");
+      const duringHalf = selectCandidates(
+        ctx,
+        healthHalf1,
+        makeEnv(),
+        tHalf1,
+      );
+      expect(duringHalf.some((c) => c.provider === "groq")).toBe(true);
+
+      // Failure in HALF_OPEN doubles previous cooldown (75 * 2 = 150s)
+      await recordProviderOutcome(
+        env.DB,
+        "groq",
+        false,
+        null,
+        "502",
+        null,
+        tHalf1,
+      );
+      health = await loadProviderHealth(env.DB, tHalf1 + 1);
+      expect(health.get("groq")?.circuit_state).toBe("OPEN");
+      expect(health.get("groq")?.cooldown_until).toBe(tHalf1 + 150);
+
+      // Another HALF_OPEN failure doubles 150 -> 300s (capped at 300s)
+      const tHalf2 = tHalf1 + 150;
+      await recordProviderOutcome(
+        env.DB,
+        "groq",
+        false,
+        null,
+        "502",
+        null,
+        tHalf2,
+      );
+      health = await loadProviderHealth(env.DB, tHalf2 + 1);
+      expect(health.get("groq")?.cooldown_until).toBe(tHalf2 + 300);
+
+      // Another HALF_OPEN failure stays capped at 300s
+      const tHalf3 = tHalf2 + 300;
+      await recordProviderOutcome(
+        env.DB,
+        "groq",
+        false,
+        null,
+        "502",
+        null,
+        tHalf3,
+      );
+      health = await loadProviderHealth(env.DB, tHalf3 + 1);
+      expect(health.get("groq")?.cooldown_until).toBe(tHalf3 + 300);
+
+      // Recovery on success in HALF_OPEN resets failures and updates EWMA (0.25*ttft + 0.75*old)
+      const tRecover = tHalf3 + 300;
+      await recordProviderOutcome(
+        env.DB,
+        "groq",
+        true,
+        200,
+        null,
+        null,
+        tRecover,
+      );
+      health = await loadProviderHealth(env.DB, tRecover + 1);
+      const groq = health.get("groq");
+      expect(groq?.circuit_state).toBe("CLOSED");
+      expect(groq?.consecutive_failures).toBe(0);
+      expect(groq?.cooldown_until).toBe(0);
+      expect(groq?.last_error_code).toBeNull();
+      // 0.25 * 200 + 0.75 * 500 = 50 + 375 = 425
+      expect(groq?.ewma_ttft_ms).toBeCloseTo(425, 6);
+    });
+
+    it("caches health in-isolate for < 15s and resets daily counters on UTC day rollover", async () => {
+      const day1 = Math.floor(Date.parse("2026-12-03T23:59:50Z") / 1000);
+      await recordProviderOutcome(env.DB, "mistral", true, 300, null, null, day1);
+
+      const prepareSpy = vi.spyOn(env.DB, "prepare");
+      await loadProviderHealth(env.DB, day1);
+      expect(prepareSpy).toHaveBeenCalledTimes(1);
+
+      // Within 15s -> cache hit (0 extra D1 queries)
+      await loadProviderHealth(env.DB, day1 + 5);
+      expect(prepareSpy).toHaveBeenCalledTimes(1);
+
+      // Across UTC midnight (even within 15s) -> daily_requests resets to 0
+      const day2 = day1 + 12; // 2026-12-04T00:00:02Z
+      const rolled = await loadProviderHealth(env.DB, day2);
+      expect(rolled.get("mistral")?.daily_requests).toBe(0);
+      expect(rolled.get("mistral")?.daily_tokens).toBe(0);
+      expect(rolled.get("mistral")?.quota_day).toBe("2026-12-04");
+      expect(prepareSpy).toHaveBeenCalledTimes(1);
+
+      // At >= 15s -> cache expires and refreshes from D1
+      await loadProviderHealth(env.DB, day1 + 15);
+      expect(prepareSpy).toHaveBeenCalledTimes(2);
+
+      prepareSpy.mockRestore();
+    });
+  });
+});

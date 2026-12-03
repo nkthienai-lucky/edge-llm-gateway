@@ -246,7 +246,7 @@ export function resolveRoutingContext(
   };
 }
 
-function isProviderConfigured(provider: ProviderId, env: Env): boolean {
+export function isProviderConfigured(provider: ProviderId, env: Env): boolean {
   switch (provider) {
     case "groq":
       return nonEmpty(env.GROQ_API_KEY) !== null;
@@ -271,7 +271,7 @@ function isProviderConfigured(provider: ProviderId, env: Env): boolean {
   }
 }
 
-function defaultModelForProvider(
+export function defaultModelForProvider(
   provider: ProviderId,
   routeMode: RouteMode,
   env: Env,

@@ -1,5 +1,11 @@
 import { handleAdminKeys } from "./admin-keys";
 import { verifyAdminAuth, verifyVirtualKey } from "./auth";
+import {
+  handleAdminLogs,
+  handleAdminOverview,
+  handleChatCompletions,
+  handleListModels,
+} from "./chat";
 import { GatewayError, errorResponse } from "./errors";
 import type { Env } from "./types";
 
@@ -33,7 +39,7 @@ export default {
   async fetch(
     req: Request,
     env: Env,
-    _ctx: ExecutionContext,
+    ctx: ExecutionContext,
   ): Promise<Response> {
     const requestId = crypto.randomUUID();
 
@@ -74,6 +80,30 @@ export default {
           return withRequestId(res, requestId);
         }
 
+        if (pathname === "/admin/overview") {
+          if (req.method !== "GET") {
+            throw new GatewayError(
+              405,
+              "method_not_allowed",
+              `Method ${req.method} is not allowed on /admin/overview.`,
+            );
+          }
+          const res = await handleAdminOverview(req, env);
+          return withRequestId(res, requestId);
+        }
+
+        if (pathname === "/admin/logs") {
+          if (req.method !== "GET") {
+            throw new GatewayError(
+              405,
+              "method_not_allowed",
+              `Method ${req.method} is not allowed on /admin/logs.`,
+            );
+          }
+          const res = await handleAdminLogs(req, env, url);
+          return withRequestId(res, requestId);
+        }
+
         throw new GatewayError(404, "not_found", "Route not found.");
       }
 
@@ -87,7 +117,31 @@ export default {
         }
 
         // Enforce 401 before 404 on all /v1/* and /mcp routes.
-        await verifyVirtualKey(req, env);
+        const auth = await verifyVirtualKey(req, env);
+
+        if (pathname === "/v1/chat/completions") {
+          if (req.method !== "POST") {
+            throw new GatewayError(
+              405,
+              "method_not_allowed",
+              `Method ${req.method} is not allowed on /v1/chat/completions.`,
+            );
+          }
+          const res = await handleChatCompletions(req, env, ctx, auth, requestId);
+          return withRequestId(res, requestId);
+        }
+
+        if (pathname === "/v1/models") {
+          if (req.method !== "GET") {
+            throw new GatewayError(
+              405,
+              "method_not_allowed",
+              `Method ${req.method} is not allowed on /v1/models.`,
+            );
+          }
+          const res = await handleListModels(req, env, auth);
+          return withRequestId(res, requestId);
+        }
 
         throw new GatewayError(404, "not_found", "Route not found.");
       }

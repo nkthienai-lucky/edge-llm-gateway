@@ -1,0 +1,405 @@
+import { GatewayError } from "./errors";
+import type {
+  ChatCompletionRequest,
+  Env,
+  ProviderCandidate,
+  ProviderId,
+} from "./types";
+
+const OPENAI_CHAT_FIELDS = [
+  "messages",
+  "temperature",
+  "top_p",
+  "n",
+  "stream",
+  "stream_options",
+  "stop",
+  "max_tokens",
+  "max_completion_tokens",
+  "presence_penalty",
+  "frequency_penalty",
+  "logit_bias",
+  "logprobs",
+  "top_logprobs",
+  "user",
+  "seed",
+  "response_format",
+  "tools",
+  "tool_choice",
+  "parallel_tool_calls",
+  "reasoning_effort",
+] as const;
+
+const PROVIDER_ENDPOINTS: Partial<Record<ProviderId, string>> = {
+  groq: "https://api.groq.com/openai/v1/chat/completions",
+  gemini:
+    "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+  mistral: "https://api.mistral.ai/v1/chat/completions",
+  sambanova: "https://api.sambanova.ai/v1/chat/completions",
+  "nvidia-nim": "https://integrate.api.nvidia.com/v1/chat/completions",
+  openrouter: "https://openrouter.ai/api/v1/chat/completions",
+  "cerebras-opt": "https://api.cerebras.ai/v1/chat/completions",
+};
+
+function ssrfError(reason: string): GatewayError {
+  return new GatewayError(400, "invalid_request", reason);
+}
+
+function parseIPv4Octets(host: string): [number, number, number, number] | null {
+  const parts = host.split(".");
+  if (parts.length !== 4) {
+    return null;
+  }
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) {
+      return null;
+    }
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) {
+      return null;
+    }
+    octets.push(n);
+  }
+  return [octets[0], octets[1], octets[2], octets[3]];
+}
+
+function isBlockedIPv4(octets: [number, number, number, number]): boolean {
+  const [a, b] = octets;
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8 (RFC1918)
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC1918)
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC1918)
+  if (a >= 224) return true; // Multicast & reserved
+  return false;
+}
+
+function parseIPv6Hextets(host: string): number[] | null {
+  if (!host.includes(":") || host.includes("%")) {
+    return null;
+  }
+
+  let working = host;
+  let embeddedIpv4Groups: number[] | null = null;
+  const lastColon = working.lastIndexOf(":");
+  const tail = working.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    const octets = parseIPv4Octets(tail);
+    if (!octets) {
+      return null;
+    }
+    embeddedIpv4Groups = [
+      (octets[0] << 8) | octets[1],
+      (octets[2] << 8) | octets[3],
+    ];
+    working = working.slice(0, lastColon);
+    if (working.endsWith(":")) {
+      working += "0";
+    }
+  }
+
+  const doubleColonParts = working.split("::");
+  if (doubleColonParts.length > 2) {
+    return null;
+  }
+
+  const parseSegmentList = (segStr: string): number[] | null => {
+    if (segStr === "") {
+      return [];
+    }
+    const segments = segStr.split(":");
+    const out: number[] = [];
+    for (const seg of segments) {
+      if (!/^[0-9a-f]{1,4}$/i.test(seg)) {
+        return null;
+      }
+      out.push(Number.parseInt(seg, 16));
+    }
+    return out;
+  };
+
+  const head = parseSegmentList(doubleColonParts[0]);
+  if (!head) {
+    return null;
+  }
+  const tailGroups =
+    doubleColonParts.length === 2 ? parseSegmentList(doubleColonParts[1]) : [];
+  if (!tailGroups) {
+    return null;
+  }
+
+  const suffix = embeddedIpv4Groups ?? [];
+  const totalFixed = head.length + tailGroups.length + suffix.length;
+  if (doubleColonParts.length === 1) {
+    if (totalFixed !== 8) {
+      return null;
+    }
+    return [...head, ...suffix];
+  }
+
+  const missing = 8 - totalFixed;
+  if (missing < 1) {
+    return null;
+  }
+  return [...head, ...new Array<number>(missing).fill(0), ...tailGroups, ...suffix];
+}
+
+function isBlockedIPv6(groups: number[]): boolean {
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
+
+  // Unspecified :: and loopback ::1
+  if (
+    g0 === 0 &&
+    g1 === 0 &&
+    g2 === 0 &&
+    g3 === 0 &&
+    g4 === 0 &&
+    g5 === 0 &&
+    g6 === 0 &&
+    (g7 === 0 || g7 === 1)
+  ) {
+    return true;
+  }
+
+  // Unique local fc00::/7
+  if ((g0 & 0xfe00) === 0xfc00) return true;
+  // Link-local fe80::/10
+  if ((g0 & 0xffc0) === 0xfe80) return true;
+  // Multicast ff00::/8
+  if ((g0 & 0xff00) === 0xff00) return true;
+
+  // IPv4-mapped ::ffff:0:0/96 and IPv4-compatible ::/96
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0) {
+    if (g5 === 0xffff || g5 === 0) {
+      return true;
+    }
+  }
+
+  // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
+  if (g0 === 0x0064 && g1 === 0xff9b) {
+    if (
+      (g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) ||
+      g2 === 0x0001
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Validates an outbound upstream URL against SSRF rules:
+ * HTTPS on port 443 only, no credentials, and no localhost, private,
+ * link-local, CGNAT, ULA, IPv4-mapped, or NAT64 addresses.
+ */
+export function validateOutboundUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw ssrfError("Invalid upstream URL.");
+  }
+
+  if (parsed.protocol !== "https:") {
+    throw ssrfError("Upstream URL must use HTTPS.");
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw ssrfError("Upstream URL must not contain embedded credentials.");
+  }
+  if (parsed.port !== "" && parsed.port !== "443") {
+    throw ssrfError("Upstream URL must use port 443.");
+  }
+
+  let host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+
+  if (
+    host.length === 0 ||
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal")
+  ) {
+    throw ssrfError("Upstream URL points to a blocked local or internal host.");
+  }
+
+  const ipv4 = parseIPv4Octets(host);
+  if (ipv4 && isBlockedIPv4(ipv4)) {
+    throw ssrfError("Upstream URL points to a blocked IPv4 range.");
+  }
+
+  if (host.includes(":")) {
+    if (host.includes("%")) {
+      throw ssrfError("Upstream URL must not contain an IPv6 zone identifier.");
+    }
+    const ipv6 = parseIPv6Hextets(host);
+    if (!ipv6 || isBlockedIPv6(ipv6)) {
+      throw ssrfError("Upstream URL points to a blocked IPv6 range.");
+    }
+  }
+
+  return parsed;
+}
+
+export function isWorkersAiProvider(provider: ProviderId): boolean {
+  return provider === "workers-ai" || provider === "cf-byo-lora";
+}
+
+function sanitizeUpstreamBody(
+  body: ChatCompletionRequest,
+  model: string,
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = { model };
+  for (const field of OPENAI_CHAT_FIELDS) {
+    const val = body[field];
+    if (val !== undefined) {
+      payload[field] = val;
+    }
+  }
+  return payload;
+}
+
+function resolveModalEndpoint(rawBase: string | undefined): string {
+  const base = (rawBase ?? "").trim().replace(/\/+$/, "");
+  if (!base) {
+    throw new GatewayError(
+      502,
+      "provider_unconfigured",
+      "Modal vLLM upstream is not configured.",
+    );
+  }
+  if (base.endsWith("/chat/completions")) {
+    return base;
+  }
+  if (base.endsWith("/v1")) {
+    return `${base}/chat/completions`;
+  }
+  return `${base}/v1/chat/completions`;
+}
+
+function resolveApiKey(provider: ProviderId, env: Env): string | null {
+  switch (provider) {
+    case "groq":
+      return env.GROQ_API_KEY?.trim() || null;
+    case "gemini":
+      return env.GEMINI_API_KEY?.trim() || null;
+    case "mistral":
+      return env.MISTRAL_API_KEY?.trim() || null;
+    case "sambanova":
+      return env.SAMBANOVA_API_KEY?.trim() || null;
+    case "nvidia-nim":
+      return env.NVIDIA_NIM_API_KEY?.trim() || null;
+    case "openrouter":
+      return env.OPENROUTER_API_KEY?.trim() || null;
+    case "cerebras-opt":
+      return env.CEREBRAS_API_KEY?.trim() || null;
+    case "modal-vllm":
+      return env.MODAL_VLLM_AUTH_TOKEN?.trim() || null;
+    case "workers-ai":
+    case "cf-byo-lora":
+      return null;
+  }
+}
+
+/**
+ * Builds a sanitized OpenAI-compatible upstream fetch request with SSRF URL
+ * validation, gateway field stripping, and `redirect: "error"`.
+ */
+export function buildUpstreamRequest(
+  candidate: ProviderCandidate,
+  body: ChatCompletionRequest,
+  env: Env,
+): { url: string; init: RequestInit } {
+  if (isWorkersAiProvider(candidate.provider)) {
+    throw new GatewayError(
+      400,
+      "invalid_request",
+      `Provider '${candidate.provider}' uses Workers AI binding instead of HTTP fetch.`,
+    );
+  }
+
+  const rawUrl =
+    candidate.provider === "modal-vllm"
+      ? resolveModalEndpoint(env.MODAL_VLLM_BASE_URL)
+      : PROVIDER_ENDPOINTS[candidate.provider];
+
+  if (!rawUrl) {
+    throw new GatewayError(
+      502,
+      "provider_unconfigured",
+      `No endpoint configured for provider '${candidate.provider}'.`,
+    );
+  }
+
+  const validatedUrl = validateOutboundUrl(rawUrl).toString();
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: body.stream ? "text/event-stream" : "application/json",
+  };
+
+  const apiKey = resolveApiKey(candidate.provider, env);
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  } else if (candidate.provider !== "modal-vllm") {
+    throw new GatewayError(
+      502,
+      "provider_unconfigured",
+      `Missing credentials for provider '${candidate.provider}'.`,
+    );
+  }
+
+  const payload = sanitizeUpstreamBody(body, candidate.model);
+
+  return {
+    url: validatedUrl,
+    init: {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+      redirect: "error",
+    },
+  };
+}
+
+/**
+ * Executes an inference call via Cloudflare Workers AI (`env.AI.run`) for
+ * `workers-ai` or `cf-byo-lora`.
+ */
+export async function invokeWorkersAi(
+  candidate: ProviderCandidate,
+  body: ChatCompletionRequest,
+  env: Env,
+): Promise<unknown> {
+  if (!env.AI) {
+    throw new GatewayError(
+      502,
+      "provider_unconfigured",
+      "Workers AI binding is not configured.",
+    );
+  }
+
+  const inputs: Record<string, unknown> = {
+    messages: body.messages,
+    stream: Boolean(body.stream),
+  };
+  if (body.temperature !== undefined) {
+    inputs.temperature = body.temperature;
+  }
+  if (body.max_tokens !== undefined) {
+    inputs.max_tokens = body.max_tokens;
+  }
+  if (candidate.provider === "cf-byo-lora" && env.CF_BYO_LORA_ID?.trim()) {
+    inputs.lora = env.CF_BYO_LORA_ID.trim();
+  }
+
+  return env.AI.run(
+    candidate.model as keyof AiModels,
+    inputs as BaseAiTextGeneration["inputs"],
+  );
+}

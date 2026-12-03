@@ -158,9 +158,9 @@ pub async fn run_burst_test(config: &BurstConfig) -> Result<BurstSummary> {
         let route = config.route.clone();
         let method = config.method;
 
-        set.spawn(async move {
-            send_single_request(client, target_url, api_key, route, method).await
-        });
+        set.spawn(
+            async move { send_single_request(client, target_url, api_key, route, method).await },
+        );
     }
 
     let mut ok = 0usize;

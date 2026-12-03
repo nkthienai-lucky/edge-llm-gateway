@@ -62,7 +62,11 @@ async fn read_http_request(socket: &mut tokio::net::TcpStream) -> RecordedReques
 
 async fn spawn_mock_server(
     allowed_limit: usize,
-) -> (String, Arc<Mutex<Vec<RecordedRequest>>>, tokio::task::JoinHandle<()>) {
+) -> (
+    String,
+    Arc<Mutex<Vec<RecordedRequest>>>,
+    tokio::task::JoinHandle<()>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind loopback TcpListener");
@@ -125,7 +129,9 @@ async fn burst_test_passes_when_server_rate_limits_after_expected_allowed() {
     let reqs = recorded.lock().await;
     assert_eq!(reqs.len(), 15);
     assert!(
-        reqs[0].request_line.starts_with("POST /v1/chat/completions "),
+        reqs[0]
+            .request_line
+            .starts_with("POST /v1/chat/completions "),
         "unexpected request line: {}",
         reqs[0].request_line
     );
@@ -190,7 +196,10 @@ async fn burst_test_supports_get_method_for_models_endpoint() {
     .await
     .expect("run_burst_test GET should succeed");
 
-    assert!(summary.passed, "expected GET burst test to pass: {summary:?}");
+    assert!(
+        summary.passed,
+        "expected GET burst test to pass: {summary:?}"
+    );
     assert_eq!(summary.total, 8);
     assert_eq!(summary.ok, 3);
     assert_eq!(summary.rate_limited, 5);

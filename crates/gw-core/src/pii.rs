@@ -19,8 +19,7 @@ static RE_CARD: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid regex")
 });
 
-static RE_CCCD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b\d{12}\b").expect("valid regex"));
+static RE_CCCD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d{12}\b").expect("valid regex"));
 
 static RE_VN_PHONE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?P<pre>^|[^\w])(?:\+?84\s?|0)[35789](?:\d{8}|\d{2}[.\s-]\d{3}[.\s-]\d{3})\b")
@@ -34,10 +33,18 @@ pub fn scrub_pii(input: &str) -> String {
     let mut s: Cow<'_, str> = Cow::Borrowed(input);
 
     if RE_BEARER.is_match(&s) {
-        s = Cow::Owned(RE_BEARER.replace_all(&s, "Bearer [REDACTED_TOKEN]").into_owned());
+        s = Cow::Owned(
+            RE_BEARER
+                .replace_all(&s, "Bearer [REDACTED_TOKEN]")
+                .into_owned(),
+        );
     }
     if RE_API_KEY.is_match(&s) {
-        s = Cow::Owned(RE_API_KEY.replace_all(&s, "[REDACTED_API_KEY]").into_owned());
+        s = Cow::Owned(
+            RE_API_KEY
+                .replace_all(&s, "[REDACTED_API_KEY]")
+                .into_owned(),
+        );
     }
     if RE_EMAIL.is_match(&s) {
         s = Cow::Owned(RE_EMAIL.replace_all(&s, "[REDACTED_EMAIL]").into_owned());

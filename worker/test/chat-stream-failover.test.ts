@@ -716,6 +716,22 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
       expect(ids.some((id) => id.startsWith("mistral:"))).toBe(false);
     });
 
+    it("GET /v1/models enforces atomic RPM rate limits", async () => {
+      const burstKey = await createTestVirtualKey({ rpm_limit: 2, rpd_limit: 100 });
+      const reqFactory = () =>
+        callWorker(
+          new Request("http://gateway.local/v1/models", {
+            method: "GET",
+            headers: { Authorization: `Bearer ${burstKey.rawKey}` },
+          }),
+        );
+
+      const responses = await Promise.all([reqFactory(), reqFactory(), reqFactory(), reqFactory()]);
+      const statuses = responses.map((r) => r.status);
+      expect(statuses.filter((s) => s === 200)).toHaveLength(2);
+      expect(statuses.filter((s) => s === 429)).toHaveLength(2);
+    });
+
     it("GET /admin/overview & GET /admin/logs return 24h rollups, p50/p95 TTFT, provider health, and filtered logs", async () => {
       const nowSec = Math.floor(Date.now() / 1000);
       await env.DB.batch([

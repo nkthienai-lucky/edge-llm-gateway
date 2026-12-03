@@ -135,15 +135,29 @@ pub fn canonical_json(input: &CanonicalCacheInput) -> Result<String, CoreError> 
     );
     top.insert(
         "max_tokens".to_string(),
-        input.max_tokens.map_or(Value::Null, |n| Value::Number(Number::from(n))),
+        input
+            .max_tokens
+            .map_or(Value::Null, |n| Value::Number(Number::from(n))),
     );
     top.insert("messages".to_string(), messages_val);
-    top.insert("model_group".to_string(), opt_string_value(&input.model_group));
-    top.insert("prompt_ref".to_string(), opt_string_value(&input.prompt_ref));
+    top.insert(
+        "model_group".to_string(),
+        opt_string_value(&input.model_group),
+    );
+    top.insert(
+        "prompt_ref".to_string(),
+        opt_string_value(&input.prompt_ref),
+    );
     top.insert("response_format".to_string(), response_format_val);
-    top.insert("route_mode".to_string(), opt_string_value(&input.route_mode));
+    top.insert(
+        "route_mode".to_string(),
+        opt_string_value(&input.route_mode),
+    );
     top.insert("temperature".to_string(), temperature_val);
-    top.insert("tenant_scope".to_string(), opt_string_value(&input.tenant_scope));
+    top.insert(
+        "tenant_scope".to_string(),
+        opt_string_value(&input.tenant_scope),
+    );
     top.insert("tool_choice".to_string(), tool_choice_val);
     top.insert("tools".to_string(), tools_val);
 

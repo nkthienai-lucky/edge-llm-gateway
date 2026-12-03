@@ -245,8 +245,9 @@ export async function handleChatCompletions(
 }
 
 /**
- * Handles `GET /v1/models` returning virtual route models and configured
- * upstream/student models whose circuit is CLOSED or HALF_OPEN.
+ * Handles `GET /v1/models` with atomic rate-limit enforcement, returning
+ * virtual route models and configured upstream/student models whose circuit
+ * is CLOSED or HALF_OPEN.
  */
 export async function handleListModels(
   _req: Request,
@@ -254,6 +255,7 @@ export async function handleListModels(
   auth: AuthContext,
 ): Promise<Response> {
   const nowSec = Math.floor(Date.now() / 1000);
+  await checkAndIncrementRateLimit(env.DB, auth, 0, nowSec);
   const healthMap = await loadProviderHealth(env.DB, nowSec);
 
   const data: Array<{

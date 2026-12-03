@@ -69,3 +69,21 @@ Append-only log. Format mỗi mục: ngày, phân loại (`SUCCESS` / `WARNING` 
 - **What happened:** Kiểm chứng Hugging Face & Cloudflare catalog cho thấy `ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF` (`IQ3_S`, `3.50 bpw`, `10.50 GB` GPU + `0.93 GB` CPU RAM) đạt `99.2%` điểm base `26.07B` MoE và chạy hybrid được trên `RTX 5060 + 23 GiB RAM` với `llama-server b12611+` (`--n-cpu-moe 4 --spec-type draft-dspark`); còn `@cf/qwen/qwen3-embedding-0.6b` (`1024d`, `32k` ctx) chỉ tốn `~1,075 Neurons / 1M tokens` (~`9.3M` tokens/ngày free).
 - **Why:** Mixed-precision GSQ-RCO giữ attention/output ở bit cao còn MoE experts có thể offload sang RAM; `qwen3-embedding-0.6b` khớp chuẩn `1024` dims của Vectorize với chi phí Neuron cực thấp.
 - **Next time:** Đặt `@cf/qwen/qwen3-embedding-0.6b` làm embedding mặc định cho L2 Semantic Cache và `/v1/embeddings`, và dùng `Inkling-2-Mini-GSQ-RCO` / `Qwen3.6-35B-A3B` làm Private Zero-Quota Teacher trong pipeline distillation.
+
+## 2026-12-03 FAILURE: `GET /v1/models` bypassed `checkAndIncrementRateLimit` in M1 E2E burst test (Fixed)
+
+- **What happened:** During Task 8 live integration verification against `wrangler dev --config wrangler.test.jsonc --port 18787`, running `gw-cli burst-test --count 15 --expect-allowed 5 --path /v1/models --method GET` against a key with `rpm_limit=5` returned `ok=15, rate_limited(429)=0` (`exit code 1`) instead of `ok=5, rate_limited=10`.
+- **Why:** `handleChatCompletions` in `worker/src/chat.ts` invoked `checkAndIncrementRateLimit`, whereas `handleListModels` queried D1 `provider_health` without calling `checkAndIncrementRateLimit`.
+- **Next time:** Enforce `checkAndIncrementRateLimit(env.DB, auth, 0, nowSec)` uniformly across every `/v1/*` and `/mcp` data-plane endpoint, add a Vitest concurrency test per endpoint (`GET /v1/models enforces atomic RPM rate limits`), and keep the live `wrangler dev` + `gw-cli burst-test` gate in every milestone.
+
+## 2026-12-03 WARNING: `workerd` local test config must stay isolated from `fetch_redirect_error` and `ai`
+
+- **What happened:** While `worker/wrangler.jsonc` enables `compatibility_flags: ["fetch_redirect_error"]` and `"ai": { "binding": "AI" }` for staging/production, local `workerd` (`1.20260310.1`) rejects `fetch_redirect_error` and `ai` triggers remote session setup in `vitest-pool-workers` and `wrangler dev` offline runs.
+- **Why:** Local Miniflare/`workerd` runtime capabilities lag behind edge compatibility flags and Workers AI has no local GPU emulator.
+- **Next time:** Always run offline tests and local `wrangler dev` smoke checks with `worker/wrangler.test.jsonc` (omitting `ai` and `fetch_redirect_error`), and additionally run `npx wrangler deploy --dry-run --env staging --outdir dist` so full staging config and bundle limits are still validated.
+
+## 2026-12-03 SUCCESS: M1 Worker bundle stays at `21.35 KiB` gzipped with `51/51` TS + `14/14` Rust tests green
+
+- **What happened:** Full M1 verification passed after fixing `/v1/models` rate limiting: `vitest` (`6` files, `51` tests), `tsc --noEmit` (`0` errors), staging dry-run bundle (`90.51 KiB` raw / `21.35 KiB` gzip; `worker/dist/index.js` = `92,684` B raw / `21,808` B gzipped via `gzip -c`, <1% of Cloudflare Free `3 MiB` cap), `cargo fmt --check` + `cargo clippy -- -D warnings` + `cargo test --workspace` (`14` tests, zero `openssl-sys`/`native-tls`), and live `wrangler dev` + `gw-cli burst-test` (`total=15, ok=5, rate_limited(429)=10, other_errors=0`).
+- **Why:** Keeping the Cloudflare edge hot path in dependency-free TypeScript avoids WASM/bundle bloat while `crates/` handles canonical vector parity, PII scrubbing, and pure-`rustls` concurrent burst verification.
+- **Next time:** Re-measure `gzip -c worker/dist/index.js | wc -c` and re-run the live `wrangler dev` + `gw-cli burst-test` gate after M2/M3 feature additions so bundle size and atomic rate limiting never regress.

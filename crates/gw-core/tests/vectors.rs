@@ -18,8 +18,7 @@ struct TestVector {
 #[test]
 fn canonical_cache_vectors_match_expected_hashes() {
     let raw = include_str!("../../../test-vectors/canonical-cache-vectors.json");
-    let parsed: VectorFile =
-        serde_json::from_str(raw).expect("vector JSON should deserialize");
+    let parsed: VectorFile = serde_json::from_str(raw).expect("vector JSON should deserialize");
     assert!(
         parsed.vectors.len() >= 7,
         "expected at least 7 test vectors"
@@ -37,19 +36,21 @@ fn canonical_cache_vectors_match_expected_hashes() {
 
         let hash = canonical_cache_key(&vec.input)
             .unwrap_or_else(|e| panic!("canonical_cache_key failed for {}: {e}", vec.id));
-        assert_eq!(
-            hash, vec.expected_sha256,
-            "SHA-256 mismatch for {}",
-            vec.id
-        );
+        assert_eq!(hash, vec.expected_sha256, "SHA-256 mismatch for {}", vec.id);
         assert_eq!(hash.len(), 64);
-        assert!(hash.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(
+            hash.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
 
         hashes_by_id.insert(vec.id.clone(), hash);
     }
 
     // (b) NFD and NFC Vietnamese diacritics must produce the exact same hash
-    assert_eq!(hashes_by_id["vietnamese_nfd"], hashes_by_id["vietnamese_nfc"]);
+    assert_eq!(
+        hashes_by_id["vietnamese_nfd"],
+        hashes_by_id["vietnamese_nfc"]
+    );
 
     // (c) Different tenant_scope or experiment_variant must produce distinct hashes
     assert_ne!(
@@ -107,6 +108,7 @@ fn scrub_pii_redacts_sensitive_patterns_without_corrupting_vietnamese_text() {
     assert!(!scrubbed.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"));
 
     // Normal Vietnamese text and benign numbers remain intact
-    let clean_vn = "Xin chào Việt Nam! Đơn hàng #12345678 giá 150.000 VND ngày 03/12/2026 hoàn tất.";
+    let clean_vn =
+        "Xin chào Việt Nam! Đơn hàng #12345678 giá 150.000 VND ngày 03/12/2026 hoàn tất.";
     assert_eq!(scrub_pii(clean_vn), clean_vn);
 }

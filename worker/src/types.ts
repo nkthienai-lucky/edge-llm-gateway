@@ -1,0 +1,129 @@
+export type ProviderId =
+  | "groq"
+  | "gemini"
+  | "mistral"
+  | "sambanova"
+  | "nvidia-nim"
+  | "openrouter"
+  | "workers-ai"
+  | "cf-byo-lora"
+  | "modal-vllm"
+  | "cerebras-opt";
+
+export type RouteMode =
+  | "auto:fastest"
+  | "auto:smart"
+  | "auto:quota"
+  | "auto:distilled"
+  | "explicit";
+
+export type CircuitState = "CLOSED" | "OPEN" | "HALF_OPEN";
+export type PrivacyMode = "standard" | "strict";
+export type TenantPlan = "free" | "pro" | "internal";
+export type CacheStatus = "HIT-L1" | "HIT-L2" | "MISS" | "BYPASS";
+
+export interface Env {
+  DB: D1Database;
+  AI?: Ai;
+  VEC?: VectorizeIndex;
+
+  // Core secrets (fail-closed if ADMIN_TOKEN or KEY_PEPPER is unset/blank)
+  ADMIN_TOKEN?: string;
+  KEY_PEPPER?: string;
+  INTERNAL_TOKEN?: string;
+
+  // Gateway configuration
+  ENVIRONMENT?: string;
+  DEFAULT_ROUTE_MODE?: string;
+  ENABLE_SEMANTIC_CACHE?: string;
+  SEMANTIC_CACHE_THRESHOLD?: string;
+  MAX_REQUEST_BYTES?: string;
+  TTFT_TIMEOUT_MS?: string;
+  IDLE_CHUNK_TIMEOUT_MS?: string;
+  TELEMETRY_SAMPLE_RATE?: string;
+  DETAIL_LOG_SAMPLE_RATE?: string;
+  CF_EMBEDDING_MODEL?: string;
+  CF_WORKERS_AI_CHAT_MODEL?: string;
+  CF_BYO_LORA_MODEL?: string;
+  CF_BYO_LORA_ID?: string;
+
+  // Upstream provider secrets & model overrides
+  GROQ_API_KEY?: string;
+  GROQ_MODEL?: string;
+  GROQ_FAST_MODEL?: string;
+  GROQ_GUARD_MODEL?: string;
+  GEMINI_API_KEY?: string;
+  GEMINI_MODEL?: string;
+  MISTRAL_API_KEY?: string;
+  MISTRAL_MODEL?: string;
+  SAMBANOVA_API_KEY?: string;
+  SAMBANOVA_MODEL?: string;
+  OPENROUTER_API_KEY?: string;
+  NVIDIA_NIM_API_KEY?: string;
+  CEREBRAS_API_KEY?: string;
+  MODAL_VLLM_BASE_URL?: string;
+  MODAL_VLLM_AUTH_TOKEN?: string;
+}
+
+export interface AuthContext {
+  tenantId: string;
+  tenantPlan: TenantPlan;
+  privacyMode: PrivacyMode;
+  dailyBudgetUsd: number;
+  apiKeyId: string;
+  scopes: string[];
+  allowedRoutes: string[];
+  rpmLimit: number;
+  rpdLimit: number;
+  tpmLimit: number;
+  isInternal: boolean;
+}
+
+export interface ChatMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content: string | null | Array<Record<string, unknown>>;
+  name?: string;
+  tool_calls?: unknown[];
+  tool_call_id?: string;
+}
+
+export interface ChatCompletionRequest {
+  model?: string;
+  messages: ChatMessage[];
+  temperature?: number;
+  max_tokens?: number;
+  stream?: boolean;
+  response_format?: Record<string, unknown>;
+  tools?: unknown[];
+  tool_choice?: unknown;
+  [key: string]: unknown;
+}
+
+export interface RoutingContext {
+  routeMode: RouteMode;
+  explicitProvider?: ProviderId;
+  explicitModel?: string;
+  noFallback: boolean;
+  privacyMode: PrivacyMode;
+  commercialSafe: boolean;
+  estInputTokens: number;
+}
+
+export interface ProviderHealthRow {
+  provider: ProviderId;
+  circuit_state: CircuitState;
+  ewma_ttft_ms: number;
+  consecutive_failures: number;
+  cooldown_until: number;
+  daily_requests: number;
+  daily_tokens: number;
+  quota_day: string;
+  last_error_code: string | null;
+  updated_at: number;
+}
+
+export interface ProviderCandidate {
+  provider: ProviderId;
+  model: string;
+  score: number;
+}

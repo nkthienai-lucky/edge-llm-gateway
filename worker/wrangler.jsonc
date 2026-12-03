@@ -1,0 +1,104 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "edge-llm-gateway",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-03-10",
+  // Required for fetch(..., { redirect: "error" }) to block upstream 301/302 redirects
+  // from leaking provider API keys. Inherited by staging and production environments.
+  "compatibility_flags": ["fetch_redirect_error"],
+  // LOCAL DEV placeholders only; real deploys target `--env staging` or `--env production`.
+  "ai": { "binding": "AI" },
+  "vectorize": [{ "binding": "VEC", "index_name": "gw-semantic-cache" }],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "gw-local-db",
+      "database_id": "local-dev-database-id",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vars": {
+    "ENVIRONMENT": "development",
+    "DEFAULT_ROUTE_MODE": "auto:fastest",
+    "ENABLE_SEMANTIC_CACHE": "true",
+    "SEMANTIC_CACHE_THRESHOLD": "0.96",
+    "MAX_REQUEST_BYTES": "65536",
+    "TTFT_TIMEOUT_MS": "8000",
+    "IDLE_CHUNK_TIMEOUT_MS": "10000",
+    "TELEMETRY_SAMPLE_RATE": "1.0",
+    "DETAIL_LOG_SAMPLE_RATE": "1.0",
+    "CF_EMBEDDING_MODEL": "@cf/qwen/qwen3-embedding-0.6b",
+    "GROQ_MODEL": "qwen/qwen3.8-27b",
+    "GROQ_FAST_MODEL": "openai/gpt-oss-20b",
+    "GEMINI_MODEL": "gemini-3.5-flash-lite",
+    "MISTRAL_MODEL": "mistral-small-latest",
+    "SAMBANOVA_MODEL": "openai/gpt-oss-120b"
+  },
+  "env": {
+    "staging": {
+      "observability": { "enabled": true },
+      "placement": { "region": "gcp:asia-southeast1" },
+      "ai": { "binding": "AI" },
+      "vectorize": [{ "binding": "VEC", "index_name": "gw-semantic-cache-staging" }],
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "gw-staging-db",
+          "database_id": "staging-placeholder-database-id",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "triggers": { "crons": ["0 */6 * * *"] },
+      "vars": {
+        "ENVIRONMENT": "staging",
+        "DEFAULT_ROUTE_MODE": "auto:fastest",
+        "ENABLE_SEMANTIC_CACHE": "true",
+        "SEMANTIC_CACHE_THRESHOLD": "0.96",
+        "MAX_REQUEST_BYTES": "65536",
+        "TTFT_TIMEOUT_MS": "8000",
+        "IDLE_CHUNK_TIMEOUT_MS": "10000",
+        "TELEMETRY_SAMPLE_RATE": "1.0",
+        "DETAIL_LOG_SAMPLE_RATE": "1.0",
+        "CF_EMBEDDING_MODEL": "@cf/qwen/qwen3-embedding-0.6b",
+        "GROQ_MODEL": "qwen/qwen3.8-27b",
+        "GROQ_FAST_MODEL": "openai/gpt-oss-20b",
+        "GEMINI_MODEL": "gemini-3.5-flash-lite",
+        "MISTRAL_MODEL": "mistral-small-latest",
+        "SAMBANOVA_MODEL": "openai/gpt-oss-120b"
+      }
+    },
+    "production": {
+      "name": "edge-llm-gateway",
+      "observability": { "enabled": true },
+      "placement": { "region": "gcp:asia-southeast1" },
+      "ai": { "binding": "AI" },
+      "vectorize": [{ "binding": "VEC", "index_name": "gw-semantic-cache" }],
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "gw-prod-db",
+          "database_id": "production-placeholder-database-id",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "triggers": { "crons": ["0 */6 * * *"] },
+      "vars": {
+        "ENVIRONMENT": "production",
+        "DEFAULT_ROUTE_MODE": "auto:fastest",
+        "ENABLE_SEMANTIC_CACHE": "true",
+        "SEMANTIC_CACHE_THRESHOLD": "0.96",
+        "MAX_REQUEST_BYTES": "65536",
+        "TTFT_TIMEOUT_MS": "8000",
+        "IDLE_CHUNK_TIMEOUT_MS": "10000",
+        "TELEMETRY_SAMPLE_RATE": "1.0",
+        "DETAIL_LOG_SAMPLE_RATE": "1.0",
+        "CF_EMBEDDING_MODEL": "@cf/qwen/qwen3-embedding-0.6b",
+        "GROQ_MODEL": "qwen/qwen3.8-27b",
+        "GROQ_FAST_MODEL": "openai/gpt-oss-20b",
+        "GEMINI_MODEL": "gemini-3.5-flash-lite",
+        "MISTRAL_MODEL": "mistral-small-latest",
+        "SAMBANOVA_MODEL": "openai/gpt-oss-120b"
+      }
+    }
+  }
+}

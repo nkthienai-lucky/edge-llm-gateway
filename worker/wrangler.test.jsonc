@@ -1,0 +1,23 @@
+{
+  // Isolated offline test config for vitest-pool-workers.
+  // Deliberately omits `ai` (avoids remote Cloudflare dev session) and
+  // `fetch_redirect_error` (unsupported by local workerd 1.20260310.1).
+  "name": "edge-llm-gateway",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-03-10",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "gw-test-db",
+      "database_id": "local-test-database-id",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vars": {
+    "ENVIRONMENT": "test",
+    "DEFAULT_ROUTE_MODE": "auto:fastest",
+    "MAX_REQUEST_BYTES": "65536",
+    "TTFT_TIMEOUT_MS": "8000",
+    "IDLE_CHUNK_TIMEOUT_MS": "10000"
+  }
+}

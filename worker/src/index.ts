@@ -1,3 +1,5 @@
+import { handleAdminKeys } from "./admin-keys";
+import { verifyAdminAuth, verifyVirtualKey } from "./auth";
 import { GatewayError, errorResponse } from "./errors";
 import type { Env } from "./types";
 
@@ -9,14 +11,22 @@ function hasRequiredSecrets(env: Env): boolean {
   return hasAdminToken && hasKeyPepper;
 }
 
-function isProtectedPath(pathname: string): boolean {
-  return (
-    pathname === "/v1" ||
-    pathname.startsWith("/v1/") ||
-    pathname === "/admin" ||
-    pathname.startsWith("/admin/") ||
-    pathname === "/mcp"
-  );
+function isAdminPath(pathname: string): boolean {
+  return pathname === "/admin" || pathname.startsWith("/admin/");
+}
+
+function isDataOrMcpPath(pathname: string): boolean {
+  return pathname === "/v1" || pathname.startsWith("/v1/") || pathname === "/mcp";
+}
+
+function withRequestId(res: Response, requestId: string): Response {
+  const headers = new Headers(res.headers);
+  headers.set("X-GW-Request-Id", requestId);
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  });
 }
 
 export default {
@@ -47,7 +57,7 @@ export default {
         );
       }
 
-      if (isProtectedPath(pathname)) {
+      if (isAdminPath(pathname)) {
         if (!hasRequiredSecrets(env)) {
           throw new GatewayError(
             503,
@@ -56,12 +66,30 @@ export default {
           );
         }
 
-        // Enforce 401 before 404 on all protected routes; full key/token verification is wired in Task 2.
-        throw new GatewayError(
-          401,
-          "unauthorized",
-          "Missing or invalid authorization credentials.",
-        );
+        // Enforce 401 before 404 on all /admin/* routes.
+        await verifyAdminAuth(req, env);
+
+        if (pathname === "/admin/keys" || pathname.startsWith("/admin/keys/")) {
+          const res = await handleAdminKeys(req, env, url);
+          return withRequestId(res, requestId);
+        }
+
+        throw new GatewayError(404, "not_found", "Route not found.");
+      }
+
+      if (isDataOrMcpPath(pathname)) {
+        if (!hasRequiredSecrets(env)) {
+          throw new GatewayError(
+            503,
+            "service_misconfigured",
+            "Gateway is missing required security configuration.",
+          );
+        }
+
+        // Enforce 401 before 404 on all /v1/* and /mcp routes.
+        await verifyVirtualKey(req, env);
+
+        throw new GatewayError(404, "not_found", "Route not found.");
       }
 
       throw new GatewayError(404, "not_found", "Route not found.");

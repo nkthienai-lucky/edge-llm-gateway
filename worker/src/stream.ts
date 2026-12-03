@@ -15,6 +15,7 @@ import type {
 } from "./types";
 
 const MAX_ATTEMPTS = 3; // Initial attempt + up to 2 failovers
+const MAX_UPSTREAM_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB cap per upstream non-streaming payload
 
 export interface FailoverOptions {
   ttftTimeoutMs: number;
@@ -95,25 +96,8 @@ async function performFetch(
   url: string,
   init: RequestInit,
   signal: AbortSignal,
-  env: Env,
 ): Promise<Response> {
-  const requestInit: RequestInit = { ...init, signal };
-  try {
-    return await fetch(url, requestInit);
-  } catch (err) {
-    // Workerd 1.20260310.1 in offline test mode lacks fetch_redirect_error flag;
-    // keep redirect: "error" in buildUpstreamRequest and only fall back in test env.
-    if (
-      env.ENVIRONMENT === "test" &&
-      err instanceof TypeError &&
-      /redirect/i.test(err.message)
-    ) {
-      const fallbackInit: RequestInit = { ...requestInit };
-      delete fallbackInit.redirect;
-      return await fetch(url, fallbackInit);
-    }
-    throw err;
-  }
+  return await fetch(url, { ...init, signal });
 }
 
 async function readWithSignal(
@@ -185,7 +169,17 @@ async function readAllRestWithIdleTimeout(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   firstChunk: Uint8Array,
   idleChunkTimeoutMs: number,
+  maxBytes = MAX_UPSTREAM_RESPONSE_BYTES,
 ): Promise<Uint8Array> {
+  if (firstChunk.byteLength > maxBytes) {
+    await reader.cancel().catch(() => {});
+    throw new GatewayError(
+      502,
+      "upstream_response_too_large",
+      "Upstream response exceeded maximum allowed size.",
+    );
+  }
+
   const chunks: Uint8Array[] = [firstChunk];
   let totalBytes = firstChunk.byteLength;
 
@@ -199,8 +193,15 @@ async function readAllRestWithIdleTimeout(
         break;
       }
       if (value && value.byteLength > 0) {
-        chunks.push(value);
         totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          throw new GatewayError(
+            502,
+            "upstream_response_too_large",
+            "Upstream response exceeded maximum allowed size.",
+          );
+        }
+        chunks.push(value);
       }
     }
   } catch (err) {
@@ -250,6 +251,7 @@ function processSseFrame(
   model: string,
   createdSec: number,
   completionId: string,
+  isWorkersAi: boolean,
 ): { outFrame: string; isDone: boolean; usage: ParsedUsage | null } {
   const dataLines: string[] = [];
   for (const line of frame.split("\n")) {
@@ -272,30 +274,55 @@ function processSseFrame(
     const parsed = JSON.parse(joined) as Record<string, unknown>;
     const usage = extractUsage(parsed);
 
-    // Normalize Workers AI `{ response: "..." }` chunks into OpenAI SSE format.
-    if (
-      typeof parsed.response === "string" &&
-      !Array.isArray(parsed.choices)
-    ) {
-      const normalized = {
-        id: completionId,
-        object: "chat.completion.chunk",
-        created: createdSec,
-        model,
-        choices: [
-          {
-            index: 0,
-            delta: { content: parsed.response },
-            finish_reason: null,
-          },
-        ],
-        ...(parsed.usage ? { usage: parsed.usage } : {}),
-      };
-      return {
-        outFrame: `data: ${JSON.stringify(normalized)}\n\n`,
-        isDone: false,
-        usage,
-      };
+    if (isWorkersAi || (typeof parsed.response === "string" && !Array.isArray(parsed.choices))) {
+      // Unify live Workers AI hybrid frames (which include OpenAI `choices` alongside CF keys
+      // like `response`/`p`, plus a trailing usage-only frame) into strict OpenAI chunks.
+      if (Array.isArray(parsed.choices)) {
+        const normalized: Record<string, unknown> = {
+          id: completionId,
+          object: "chat.completion.chunk",
+          created: createdSec,
+          model,
+          choices: parsed.choices,
+        };
+        if (parsed.usage !== undefined) {
+          normalized.usage = parsed.usage;
+        }
+        return {
+          outFrame: `data: ${JSON.stringify(normalized)}\n\n`,
+          isDone: false,
+          usage,
+        };
+      }
+
+      if (typeof parsed.response === "string") {
+        // Trailing Workers AI usage summary carries empty `response` without `choices`.
+        const isTrailingUsageOnly =
+          parsed.response.length === 0 && parsed.usage !== undefined;
+        const normalized: Record<string, unknown> = {
+          id: completionId,
+          object: "chat.completion.chunk",
+          created: createdSec,
+          model,
+          choices: isTrailingUsageOnly
+            ? []
+            : [
+                {
+                  index: 0,
+                  delta: { content: parsed.response },
+                  finish_reason: null,
+                },
+              ],
+        };
+        if (parsed.usage !== undefined) {
+          normalized.usage = parsed.usage;
+        }
+        return {
+          outFrame: `data: ${JSON.stringify(normalized)}\n\n`,
+          isDone: false,
+          usage,
+        };
+      }
     }
 
     return { outFrame: `${frame}\n\n`, isDone: false, usage };
@@ -332,7 +359,19 @@ function normalizeWorkersAiJson(
     raw !== null &&
     Array.isArray((raw as { choices?: unknown }).choices)
   ) {
-    return raw as Record<string, unknown>;
+    const rawObj = raw as Record<string, unknown>;
+    return {
+      id: typeof rawObj.id === "string" ? rawObj.id : `chatcmpl-${requestId}`,
+      object: "chat.completion",
+      created: typeof rawObj.created === "number" ? rawObj.created : createdSec,
+      model,
+      choices: rawObj.choices,
+      usage: rawObj.usage ?? {
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        total_tokens: 0,
+      },
+    };
   }
 
   const obj =
@@ -397,7 +436,8 @@ export async function executeWithFailover(
   const ttftTimeoutMs = normalizeTimeoutMs(opts.ttftTimeoutMs, 8000);
   const idleChunkTimeoutMs = normalizeTimeoutMs(opts.idleChunkTimeoutMs, 10000);
   const isStream = Boolean(body.stream);
-  const createdAtSec = Math.floor(Date.now() / 1000);
+  const requestStartMs = Date.now();
+  const createdAtSec = Math.floor(requestStartMs / 1000);
 
   if (candidates.length === 0) {
     throw new GatewayFailoverError(
@@ -541,7 +581,7 @@ export async function executeWithFailover(
             promptRef,
             experimentRef,
             ttftMs,
-            attemptStartMs,
+            requestStartMs,
             createdAtSec,
             failedAttempts,
             onComplete: opts.onComplete,
@@ -571,7 +611,7 @@ export async function executeWithFailover(
 
       // HTTP OpenAI-compatible provider path
       const { url, init } = buildUpstreamRequest(candidate, body, env);
-      const upstreamRes = await performFetch(url, init, controller.signal, env);
+      const upstreamRes = await performFetch(url, init, controller.signal);
 
       if (!upstreamRes.ok) {
         clearTtftTimer();
@@ -638,6 +678,11 @@ export async function executeWithFailover(
         );
       } catch (err) {
         await reader.cancel().catch(() => {});
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore if already released
+        }
         throw err;
       } finally {
         clearTtftTimer();
@@ -685,7 +730,7 @@ export async function executeWithFailover(
           continue;
         }
 
-        const totalMs = Date.now() - attemptStartMs;
+        const totalMs = Date.now() - requestStartMs;
         const usage = extractUsage(parsed) ?? {
           promptTokens: 0,
           completionTokens: 0,
@@ -735,7 +780,7 @@ export async function executeWithFailover(
         promptRef,
         experimentRef,
         ttftMs,
-        attemptStartMs,
+        requestStartMs,
         createdAtSec,
         failedAttempts,
         onComplete: opts.onComplete,
@@ -810,7 +855,7 @@ interface SseStreamContext {
   promptRef: string | null;
   experimentRef: string | null;
   ttftMs: number;
-  attemptStartMs: number;
+  requestStartMs: number;
   createdAtSec: number;
   failedAttempts: FailedAttempt[];
   onComplete: (meta: TelemetryRecord) => void;
@@ -830,6 +875,8 @@ function createSseResponseStream(
   let completed = false;
   let cancelled = false;
 
+  const isWorkersAi = isWorkersAiProvider(ctx.candidate.provider);
+
   const finalize = (ok: boolean, errorCode: string | null) => {
     if (completed) {
       return;
@@ -846,7 +893,7 @@ function createSseResponseStream(
       statusCode: ok ? 200 : 504,
       errorCode,
       ttftMs: ctx.ttftMs,
-      totalMs: Date.now() - ctx.attemptStartMs,
+      totalMs: Date.now() - ctx.requestStartMs,
       promptTokens,
       completionTokens,
       estimatedCostUsd: 0,
@@ -868,6 +915,7 @@ function createSseResponseStream(
         ctx.candidate.model,
         ctx.createdAtSec,
         completionId,
+        isWorkersAi,
       );
       if (processed.usage) {
         promptTokens = processed.usage.promptTokens || promptTokens;

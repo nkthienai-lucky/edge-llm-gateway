@@ -133,6 +133,8 @@ fn scrub_pii_redacts_sensitive_patterns_without_corrupting_vietnamese_text() {
         "CCCD: 079095012345, thẻ: 4111-1111-1111-1111 hoặc 4111111111111111. ",
         "Keys: gw_live_0123456789abcdef0123456789abcdef, ",
         "sk-proj_AbCdEf1234567890, gsk_liveKey1234567890, ",
+        "AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz0123456, ",
+        "nvapi-AbCdEf1234567890abcd, hf_AbCdEf1234567890abcd, ",
         "Header: Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig."
     );
 
@@ -151,6 +153,9 @@ fn scrub_pii_redacts_sensitive_patterns_without_corrupting_vietnamese_text() {
     assert!(!scrubbed.contains("gw_live_0123456789abcdef0123456789abcdef"));
     assert!(!scrubbed.contains("sk-proj_AbCdEf1234567890"));
     assert!(!scrubbed.contains("gsk_liveKey1234567890"));
+    assert!(!scrubbed.contains("AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz0123456"));
+    assert!(!scrubbed.contains("nvapi-AbCdEf1234567890abcd"));
+    assert!(!scrubbed.contains("hf_AbCdEf1234567890abcd"));
     assert!(!scrubbed.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"));
 
     // Normal Vietnamese text and benign numbers remain intact

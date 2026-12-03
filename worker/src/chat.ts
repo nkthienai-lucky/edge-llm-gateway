@@ -375,7 +375,8 @@ export async function handleAdminOverview(
       `SELECT ttft_ms
        FROM request_logs
        WHERE created_at >= ?1 AND ttft_ms IS NOT NULL
-       ORDER BY ttft_ms ASC`,
+       ORDER BY created_at DESC
+       LIMIT 2000`,
     )
       .bind(sinceSec)
       .all<{ ttft_ms: number }>(),
@@ -392,7 +393,8 @@ export async function handleAdminOverview(
 
   const sortedTtfts = (ttftRows.results ?? [])
     .map((r) => Number(r.ttft_ms))
-    .filter((v) => Number.isFinite(v));
+    .filter((v) => Number.isFinite(v))
+    .sort((a, b) => a - b);
 
   return jsonResponse(
     {

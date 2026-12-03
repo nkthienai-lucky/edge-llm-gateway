@@ -166,14 +166,21 @@ function isBlockedIPv6(groups: number[]): boolean {
 
   // Unique local fc00::/7
   if ((g0 & 0xfe00) === 0xfc00) return true;
-  // Link-local fe80::/10
-  if ((g0 & 0xffc0) === 0xfe80) return true;
+  // Link-local fe80::/10 and deprecated site-local fec0::/10
+  if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xffc0) === 0xfec0) return true;
   // Multicast ff00::/8
   if ((g0 & 0xff00) === 0xff00) return true;
+  // 6to4 2002::/16 and Teredo 2001:0000::/32
+  if (g0 === 0x2002 || (g0 === 0x2001 && g1 === 0x0000)) return true;
+  // Discard-only 100::/64
+  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true;
 
-  // IPv4-mapped ::ffff:0:0/96 and IPv4-compatible ::/96
-  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0) {
-    if (g5 === 0xffff || g5 === 0) {
+  // IPv4-mapped ::ffff:0:0/96, IPv4-compatible ::/96, and IPv4-translated ::ffff:0:0:0/96
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0) {
+    if (g4 === 0 && (g5 === 0xffff || g5 === 0)) {
+      return true;
+    }
+    if (g4 === 0xffff && g5 === 0) {
       return true;
     }
   }

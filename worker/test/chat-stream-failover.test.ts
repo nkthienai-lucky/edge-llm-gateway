@@ -1143,5 +1143,97 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
       expect(upstreamCancelled).toBe(true);
       expect(telemetryCalls).toEqual([{ ok: true, errorCode: null }]);
     });
+
+    it("unifies live Workers AI hybrid SSE chunks and trailing usage-only frame into strict OpenAI chunks", async () => {
+      const encoder = new TextEncoder();
+      const candidates: ProviderCandidate[] = [
+        {
+          provider: "workers-ai",
+          model: "@cf/meta/llama-3.1-8b-instruct-fast",
+          score: 0.3,
+        },
+      ];
+
+      const aiStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              'data: {"id":"chatcmpl-upstream-id","object":"chat.completion.chunk","created":1796311155,"model":"@cf/meta/llama-3.1-8b-fast-v2","choices":[{"index":0,"delta":{"content":"2+2"},"finish_reason":null}],"response":"2+2","p":"abc123"}\n\n',
+            ),
+          );
+          controller.enqueue(
+            encoder.encode(
+              'data: {"id":"chatcmpl-upstream-id","object":"chat.completion.chunk","created":1796311155,"model":"@cf/meta/llama-3.1-8b-fast-v2","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+            ),
+          );
+          controller.enqueue(
+            encoder.encode(
+              'data: {"response":"","p":"tail","usage":{"prompt_tokens":54,"completion_tokens":8,"total_tokens":62}}\n\n',
+            ),
+          );
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          controller.close();
+        },
+      });
+
+      const recordedTelemetry: Array<{
+        ok: boolean;
+        promptTokens: number;
+        completionTokens: number;
+      }> = [];
+      const res = await executeWithFailover(
+        candidates,
+        {
+          model: "workers-ai:@cf/meta/llama-3.1-8b-instruct-fast",
+          messages: [{ role: "user", content: "2+2" }],
+          stream: true,
+        },
+        {
+          ...env,
+          ...TEST_ENV_OVERRIDES,
+          AI: {
+            run: vi.fn(async () => aiStream),
+          } as unknown as Ai,
+        },
+        {
+          requestId: "req-wai-hybrid-1",
+          ttftTimeoutMs: 500,
+          idleChunkTimeoutMs: 500,
+          onComplete: (meta) => recordedTelemetry.push(meta),
+        },
+      );
+
+      expect(res.status).toBe(200);
+      const rawText = await res.text();
+      const dataPayloads = rawText
+        .split("\n\n")
+        .map((line) => line.trim())
+        .filter((line) => line.startsWith("data:") && line !== "data: [DONE]")
+        .map((line) => JSON.parse(line.slice(5).trim()) as Record<string, unknown>);
+
+      expect(dataPayloads).toHaveLength(3);
+      for (const frame of dataPayloads) {
+        expect(frame.id).toBe("chatcmpl-req-wai-hybrid-1");
+        expect(frame.model).toBe("@cf/meta/llama-3.1-8b-instruct-fast");
+        expect(frame).not.toHaveProperty("response");
+        expect(frame).not.toHaveProperty("p");
+      }
+      expect(dataPayloads[1].choices).toEqual([
+        { index: 0, delta: {}, finish_reason: "stop" },
+      ]);
+      // Trailing usage chunk must have empty choices instead of emitting finish_reason: null after stop
+      expect(dataPayloads[2].choices).toEqual([]);
+      expect(dataPayloads[2].usage).toEqual({
+        prompt_tokens: 54,
+        completion_tokens: 8,
+        total_tokens: 62,
+      });
+      expect(rawText.endsWith("data: [DONE]\n\n")).toBe(true);
+      expect(recordedTelemetry[0]).toMatchObject({
+        ok: true,
+        promptTokens: 54,
+        completionTokens: 8,
+      });
+    });
   });
 });

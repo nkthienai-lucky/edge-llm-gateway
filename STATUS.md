@@ -1,27 +1,33 @@
 # STATUS — edge-llm-gateway
 
-Last updated: 2026-12-03 (M1 — Core Edge Gateway Complete & Post-Review Hardened; Local & Offline Verified)
+Last updated: 2026-12-03 (M1 — Live Cloudflare Staging Deployed & Verified; Post-Staging Adversarial Audit + Fix Wave Complete)
 
-## Current State: M1 Complete (Local & Offline Verified; Live Cloudflare Provisioning Pending)
+## Current State: M1 Live on Cloudflare Staging (`workers-ai` Active; Production & M2–M4 Pending)
 
-Core M1 edge gateway (`worker/`), shared parity vectors (`test-vectors/`), and Rust control-plane/CLI workspace (`crates/gw-core`, `crates/gw-cli`) are implemented and verified locally:
+Core M1 edge gateway (`worker/`), shared parity vectors (`test-vectors/`), and Rust control-plane/CLI workspace (`crates/gw-core`, `crates/gw-cli`) are implemented, audited, and live on Cloudflare Staging:
 
-- **Cloudflare Worker (`worker/`):** Pure-TypeScript gateway targeting `placement: { region: "gcp:asia-southeast1" }`, D1 migrations `0001`–`0004` (`11` tables, `ten_default` seeded), HMAC-SHA256 Virtual Key management (`/admin/keys`), atomic D1 `db.batch()` RPM/RPD/TPM/shadow-budget rate limiting, Late-2026 multi-LLM router (`auto:fastest`, `auto:smart`, `auto:quota`, `auto:distilled`, `explicit`) with D1 circuit breaker, zero-buffer SSE UTF-8/CRLF-safe pass-through & failover with SSRF/redirect/body-secret redaction, `ctx.waitUntil` telemetry (`request_logs`, `hourly_rollups`), `GET /v1/models`, `GET /admin/overview`, and `GET /admin/logs`.
+- **Cloudflare Staging Deployment (`--env staging`):**
+  - **Worker URL:** `https://edge-llm-gateway-staging.khackho01125.workers.dev` (Version ID `e81055b3-3fa1-4c30-b3cc-25e09f6d9cc8`, `placement: { "region": "gcp:asia-southeast1" }`, cron trigger `0 */6 * * *` -> `scheduled()`).
+  - **D1 Database:** `gw-staging-db` (`fd6a6184-0d24-474c-854c-f7a37d0f0388`, region `APAC`), remote migrations `0001`–`0004` applied (`11` tables, `ten_default` verified).
+  - **Vectorize Index:** `gw-semantic-cache-staging` (`1024` dimensions, `cosine`), 5 string metadata indexes created (`tenant_id`, `model_group`, `prompt_ref`, `schema_hash`, `experiment_variant`).
+  - **Secrets & Models:** `ADMIN_TOKEN` and `KEY_PEPPER` configured as Cloudflare staging secrets (local `.env.staging`, gitignored); default `CF_WORKERS_AI_CHAT_MODEL = "@cf/meta/llama-3.1-8b-instruct-fast"` active via `env.AI`.
+- **Cloudflare Worker (`worker/`):** Pure-TypeScript gateway enforcing fail-closed `503 service_misconfigured` & `401`-before-`404`/`405`, HMAC-SHA256 Virtual Keys (`/admin/keys`), atomic conditional D1 RPM/RPD/TPM/shadow-budget rate limiting (zero RPD burn on `429`), Late-2026 tiered router (`auto:fastest`, `auto:smart`, `auto:quota`, `auto:distilled`, `explicit`) with atomic SQL `provider_health` (`daily_requests`, `daily_tokens`, EWMA TTFT, monotonic `OPEN` cooldowns), OpenAI-normalized Workers AI JSON/SSE pass-through & failover with SSRF/`redirect: "error"`/4 MiB cap/secret redaction, `ctx.waitUntil` telemetry, `GET /v1/models`, `GET /admin/overview` (bounded TTFT percentile scan), `GET /admin/logs`, and bounded `scheduled()` cron retention + Vectorize L2 purge hook.
 - **Rust Workspace (`crates/`):**
-  - `gw-core`: NFC + deterministic JSON canonical cache key SHA-256 (`test-vectors/canonical-cache-vectors.json` parity with TypeScript `worker/src/canonical.ts`) and Vietnamese-safe PII scrubber.
+  - `gw-core`: NFC + deterministic JSON canonical cache key SHA-256 (`test-vectors/canonical-cache-vectors.json` parity with `worker/src/canonical.ts`) and Vietnamese-safe PII scrubber (incl. Gemini `AIza...`, NVIDIA NIM `nvapi-...`, Hugging Face `hf_...`, and 3-3-4/4-3-3 VN phones).
   - `gw-cli`: Pure-`rustls` CLI (`health`, `key create`, `burst-test`) with zero `openssl-sys` or `native-tls` dependencies in `Cargo.lock`.
 
 ## Verified Measurements & Test Results (Checked 2026-12-03)
 
 | Check | Result | Observed Details |
 |---|---|---|
-| **Worker Unit/Integration (`cd worker && npm test`)** | **PASS (`6` files, `57/57` tests)** | `canonical.test.ts` (3), `health-and-gate.test.ts` (5), `ratelimit.test.ts` (5), `auth-keys.test.ts` (6), `router-breaker.test.ts` (20), `chat-stream-failover.test.ts` (18) via `vitest-pool-workers` |
+| **Worker Unit/Integration (`cd worker && npm test`)** | **PASS (`6` files, `61/61` tests)** | `canonical.test.ts` (3), `health-and-gate.test.ts` (6), `ratelimit.test.ts` (5), `auth-keys.test.ts` (6), `router-breaker.test.ts` (22), `chat-stream-failover.test.ts` (19) via `vitest-pool-workers` |
 | **Worker Typecheck (`cd worker && npm run typecheck`)** | **PASS (`0` errors)** | `tsc --noEmit -p tsconfig.json` |
-| **Staging Dry-Run & Bundle (`npx wrangler deploy --dry-run --env staging --outdir dist`)** | **PASS** | Wrangler upload report: `91.41 KiB` raw / `21.53 KiB` gzip (`worker/dist/index.js`: `93,604` bytes raw, `21,989` bytes via `gzip -c`), well under Cloudflare Free `3 MiB` (`3,145,728` bytes) limit |
+| **Staging Dry-Run & Bundle (`npx wrangler deploy --dry-run --env staging --outdir dist`)** | **PASS** | Wrangler upload report: `97.97 KiB` raw / `22.74 KiB` gzip (`worker/dist/index.js`: `100,324` bytes raw, `23,226` bytes via `gzip -c`), `< 0.8%` of Cloudflare Free `3 MiB` (`3,145,728` bytes) limit |
 | **Rust Format & Lint (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`)** | **PASS (`0` warnings)** | `gw-core` and `gw-cli` clean |
 | **Rust Tests (`cargo test --workspace`)** | **PASS (`15/15` tests)** | `gw-cli` unit (`4` + `3`), `gw-cli` integration (`4`), `gw-core` vector/PII integration (`4`) |
 | **TLS Dependency Gate (`! grep -qE "openssl-sys\|native-tls" Cargo.lock`)** | **PASS (`0` matches)** | Pure `rustls` verified |
-| **Local E2E (`wrangler dev --config wrangler.test.jsonc --port 18787` + D1 `--local` + `gw-cli`)** | **PASS (exit `0`)** | `gw-cli health` -> `{"status":"ok","region":"asia-southeast1"}`; `gw-cli key create --rpm 5 --rpd 500` -> `201 Created`; `gw-cli burst-test --count 15 --expect-allowed 5 --path /v1/models --method GET` -> `total=15 ok=5 (expected=5) rate_limited(429)=10 other_errors=0 p50=1061.65ms p95=1062.16ms` |
+| **Live Cloudflare Staging (`https://edge-llm-gateway-staging.khackho01125.workers.dev`)** | **PASS (exit `0`)** | `gw-cli health` -> `200 {"status":"ok","region":"asia-southeast1"}`; `5/5` unauth & bad-key checks -> `401` before `404`; `gw-cli burst-test --count 15 --expect-allowed 5 --path /v1/models --method GET` -> `ok=5 rate_limited(429)=10 other_errors=0 p50=708.21ms p95=767.58ms`; Workers AI non-stream (`200`, `"Đáp án là 4."`, `total_tokens=62`) + SSE stream (`200`, `12` frames, uniform `id`/`model`, `cf_keys=[]`, `after_stop_choices=0`, `total_tokens=63`, `[DONE]`); `/admin/overview` -> `daily_requests=4`, `daily_tokens=125`, `ewma_ttft_ms=427.48`; smoke keys revoked (`200`) & re-checked (`401`) |
+| **Adversarial & Scoped Audit (`pro` + `flash`)** | **PASS (after Fix Wave)** | Initial `pro` live-staging audit (`7f42d003`): `0` Critical, `8` Important -> all `8` + `3` security minors fixed, re-deployed live (`e81055b3`), and verified `11/11 ADDRESSED, 0 Critical/Important breakage` by `flash` re-reviewer (`25a8b1d5`) |
 
 ## Verified Local Environment & Hardware (Checked 2026-12-03)
 
@@ -34,9 +40,9 @@ Core M1 edge gateway (`worker/`), shared parity vectors (`test-vectors/`), and R
 
 ## Open / Unverified
 
-- **Live Cloudflare Deployment & Secrets:** `worker/wrangler.jsonc` still holds placeholder `database_id` values (`staging-placeholder-database-id`, `production-placeholder-database-id`); D1 databases, Vectorize indexes, Workers AI BYO-LoRA, and `wrangler secret` provider API keys have not yet been provisioned or deployed to Cloudflare.
-- **Live Upstream & Edge CPU Telemetry:** M1 chat completions, streaming failover, and circuit breaker paths were verified against mocked `fetch` in `vitest-pool-workers`; real provider latency and Cloudflare PoP `asia-southeast1` CPU ms remain unmeasured until live staging deployment.
-- **M2–M4 Components:** L1/L2 cache, Prompt Registry + A/B split, Stateless `POST /mcp`, `crates/gw-local`, `ui/`, `training/`, and GitHub Actions Eval Gate are not yet implemented.
+- **Third-Party Teacher Secrets on Staging & Production Provisioning:** Third-party free-tier API keys (`GROQ_API_KEY`, `GEMINI_API_KEY`, `MISTRAL_API_KEY`, `SAMBANOVA_API_KEY`, `OPENROUTER_API_KEY`, optional `NVIDIA_NIM_API_KEY`) have not yet been added to `staging` via `wrangler secret put --env staging`, so cross-provider upstream failover has only been exercised offline against mocked `fetch`. `production` still holds `production-placeholder-database-id` in `worker/wrangler.jsonc`.
+- **Cloudflare Edge CPU ms & Cron Schedule Runtime:** Cloudflare PoP `asia-southeast1` per-request CPU ms and real 6-hour cron execution (`scheduled()`) await live Cloudflare Dashboard / `wrangler tail` observation under sustained multi-provider traffic (`scheduled()` itself was verified locally against D1 + mocked `VEC`).
+- **M2–M4 Components & M2 Audit Carryovers:** L1/L2 cache, Prompt Registry + A/B split, Stateless `POST /mcp`, `crates/gw-local`, `ui/`, `training/`, and GitHub Actions Eval Gate are not yet implemented; when wiring M2 Vectorize L2 cache, align `scheduled()` Vectorize `deleteByIds` limit (`500` -> chunked `5000` + LRU evictions) and Workers AI non-streaming failover `totalMs`/`releaseLock()`.
 
 ## How to Re-test & Dry-Run Locally
 

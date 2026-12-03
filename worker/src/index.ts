@@ -151,4 +151,69 @@ export default {
       return errorResponse(err, requestId);
     }
   },
+
+  async scheduled(
+    _controller: ScheduledController,
+    env: Env,
+    _ctx: ExecutionContext,
+  ): Promise<void> {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const retentionCutoffSec = nowSec - 7 * 86400;
+    const todayUtc = new Date(nowSec * 1000).toISOString().slice(0, 10);
+
+    // Purge expired L2 Vectorize entries before deleting expired exact_cache rows.
+    const expiredCache = await env.DB.prepare(
+      `SELECT cache_key, vector_id
+       FROM exact_cache
+       WHERE expires_at < ?1
+       LIMIT 500`,
+    )
+      .bind(nowSec)
+      .all<{ cache_key: string; vector_id: string | null }>();
+
+    const expiredRows = expiredCache.results ?? [];
+    const vectorIds = expiredRows
+      .map((row) => row.vector_id)
+      .filter((id): id is string => typeof id === "string" && id.length > 0);
+    if (env.VEC && vectorIds.length > 0) {
+      try {
+        await env.VEC.deleteByIds(vectorIds);
+      } catch {
+        // Best-effort Vectorize cleanup; D1 row expiry still proceeds cleanly.
+      }
+    }
+
+    await env.DB.batch([
+      env.DB.prepare(
+        `DELETE FROM rate_limit_windows
+         WHERE rowid IN (
+           SELECT rowid FROM rate_limit_windows WHERE expires_at < ?1 LIMIT 5000
+         )`,
+      ).bind(nowSec),
+      env.DB.prepare(
+        `DELETE FROM exact_cache
+         WHERE rowid IN (
+           SELECT rowid FROM exact_cache WHERE expires_at < ?1 LIMIT 5000
+         )`,
+      ).bind(nowSec),
+      env.DB.prepare(
+        `DELETE FROM exact_cache
+         WHERE cache_key IN (
+           SELECT cache_key
+           FROM exact_cache
+           ORDER BY hit_count ASC, created_at ASC
+           LIMIT MIN(5000, MAX(0, (SELECT COUNT(*) FROM exact_cache) - 50000))
+         )`,
+      ),
+      env.DB.prepare(
+        `DELETE FROM request_logs
+         WHERE rowid IN (
+           SELECT rowid FROM request_logs WHERE created_at < ?1 LIMIT 5000
+         )`,
+      ).bind(retentionCutoffSec),
+      env.DB.prepare(
+        "UPDATE provider_health SET daily_requests = 0, daily_tokens = 0, quota_day = ?1, updated_at = ?2 WHERE quota_day < ?1",
+      ).bind(todayUtc, nowSec),
+    ]);
+  },
 };

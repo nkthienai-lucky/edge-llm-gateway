@@ -913,5 +913,70 @@ describe("Task 4: Smart Router, Precedence Matrix, Filters & Circuit Breaker", (
         t0 + 300 + 300,
       );
     });
+
+    it("atomically increments daily_requests + daily_tokens concurrently and prevents day1 stragglers from regressing day2", async () => {
+      const day1Late = Math.floor(Date.parse("2026-12-03T23:59:59Z") / 1000);
+      const day2Early = Math.floor(Date.parse("2026-12-04T00:00:02Z") / 1000);
+
+      // Concurrent successes on day2 atomically sum all requests and tokens
+      await Promise.all([
+        recordProviderOutcome(env.DB, "mistral", true, 120, null, null, day2Early, 30),
+        recordProviderOutcome(env.DB, "mistral", true, 140, null, null, day2Early, 45),
+        recordProviderOutcome(env.DB, "mistral", true, 160, null, null, day2Early, 25),
+      ]);
+
+      // In-flight straggler from 23:59:59Z finishes after day2 row exists -> must NOT reset day2 counters
+      await recordProviderOutcome(env.DB, "mistral", true, 200, null, null, day1Late, 500);
+
+      const mistralRow = await env.DB.prepare(
+        "SELECT daily_requests, daily_tokens, quota_day FROM provider_health WHERE provider = 'mistral'",
+      ).first<{ daily_requests: number; daily_tokens: number; quota_day: string }>();
+
+      expect(mistralRow).toEqual({
+        daily_requests: 3,
+        daily_tokens: 100,
+        quota_day: "2026-12-04",
+      });
+    });
+
+    it("keeps Tier-1 fallback providers below untouched Tier-0 primary teachers and rejects non-string body.model with 400", () => {
+      const nowSec = 1796300000;
+      const fullEnv = makeEnv();
+      const health = makeHealthMap(
+        {
+          "workers-ai": { ewma_ttft_ms: 200, daily_requests: 2 },
+          sambanova: { ewma_ttft_ms: 150, daily_requests: 1 },
+        },
+        nowSec,
+      );
+
+      const fastest = selectCandidates(
+        resolveRoutingContext(
+          new Request("https://gw.test/v1/chat/completions", { method: "POST" }),
+          makeBody({ model: "auto:fastest" }),
+          makeAuth(),
+          fullEnv,
+        ),
+        health,
+        fullEnv,
+        nowSec,
+      );
+      const groqIdx = fastest.findIndex((c) => c.provider === "groq");
+      const workersAiIdx = fastest.findIndex((c) => c.provider === "workers-ai");
+      expect(groqIdx).toBe(0);
+      expect(workersAiIdx).toBeGreaterThan(groqIdx);
+
+      try {
+        resolveRoutingContext(
+          new Request("https://gw.test/v1/chat/completions", { method: "POST" }),
+          makeBody({ model: 123 as unknown as string }),
+          makeAuth(),
+          fullEnv,
+        );
+        expect.unreachable("Expected 400 invalid_request for numeric body.model");
+      } catch (err) {
+        expect(err).toMatchObject({ status: 400, code: "invalid_request" });
+      }
+    });
   });
 });

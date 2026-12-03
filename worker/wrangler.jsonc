@@ -28,6 +28,7 @@
     "TELEMETRY_SAMPLE_RATE": "1.0",
     "DETAIL_LOG_SAMPLE_RATE": "1.0",
     "CF_EMBEDDING_MODEL": "@cf/qwen/qwen3-embedding-0.6b",
+    "CF_WORKERS_AI_CHAT_MODEL": "@cf/meta/llama-3.1-8b-instruct-fast",
     "GROQ_MODEL": "qwen/qwen3.8-27b",
     "GROQ_FAST_MODEL": "openai/gpt-oss-20b",
     "GEMINI_MODEL": "gemini-3.5-flash-lite",
@@ -44,7 +45,7 @@
         {
           "binding": "DB",
           "database_name": "gw-staging-db",
-          "database_id": "staging-placeholder-database-id",
+          "database_id": "fd6a6184-0d24-474c-854c-f7a37d0f0388",
           "migrations_dir": "migrations"
         }
       ],
@@ -60,6 +61,7 @@
         "TELEMETRY_SAMPLE_RATE": "1.0",
         "DETAIL_LOG_SAMPLE_RATE": "1.0",
         "CF_EMBEDDING_MODEL": "@cf/qwen/qwen3-embedding-0.6b",
+        "CF_WORKERS_AI_CHAT_MODEL": "@cf/meta/llama-3.1-8b-instruct-fast",
         "GROQ_MODEL": "qwen/qwen3.8-27b",
         "GROQ_FAST_MODEL": "openai/gpt-oss-20b",
         "GEMINI_MODEL": "gemini-3.5-flash-lite",
@@ -93,6 +95,7 @@
         "TELEMETRY_SAMPLE_RATE": "1.0",
         "DETAIL_LOG_SAMPLE_RATE": "1.0",
         "CF_EMBEDDING_MODEL": "@cf/qwen/qwen3-embedding-0.6b",
+        "CF_WORKERS_AI_CHAT_MODEL": "@cf/meta/llama-3.1-8b-instruct-fast",
         "GROQ_MODEL": "qwen/qwen3.8-27b",
         "GROQ_FAST_MODEL": "openai/gpt-oss-20b",
         "GEMINI_MODEL": "gemini-3.5-flash-lite",

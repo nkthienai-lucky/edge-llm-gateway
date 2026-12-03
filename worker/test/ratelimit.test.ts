@@ -61,6 +61,14 @@ describe("Task 3: Atomic D1 Rate Limiting (rpm, rpd, tpm, daily_budget_usd)", ()
       expect(err.retryAfterSec).toBe(22);
     }
 
+    // Verify 12-way RPM burst (rpmLimit=5) does not increment RPD beyond 5
+    const rpdAfterBurst = await env.DB.prepare(
+      "SELECT count FROM rate_limit_windows WHERE scope_key = ?1 AND window_type = 'rpd'",
+    )
+      .bind("rpd:key_burst_1:20261203")
+      .first<{ count: number }>();
+    expect(rpdAfterBurst?.count).toBe(5);
+
     // Verify minute boundary Retry-After is bounded to 1..60 (60 at :00, 1 at :59)
     const boundaryAuth = makeAuth({
       apiKeyId: "key_burst_boundary",
@@ -109,7 +117,7 @@ describe("Task 3: Atomic D1 Rate Limiting (rpm, rpd, tpm, daily_budget_usd)", ()
     )
       .bind("rpd:key_rpd_boundary:20261203")
       .first<{ count: number }>();
-    expect(oldDayRow?.count).toBe(4);
+    expect(oldDayRow?.count).toBe(3);
 
     // Cross UTC midnight to 2026-12-04T00:00:00Z -> fresh RPD window
     const atMidnight = beforeMidnight + 10;

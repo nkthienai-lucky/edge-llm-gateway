@@ -61,6 +61,7 @@ function buildAtomicCounterIncrement(
   scopeKey: string,
   windowType: "rpm" | "rpd",
   expiresAt: number,
+  limit: number,
 ): D1PreparedStatement {
   return db
     .prepare(
@@ -68,9 +69,10 @@ function buildAtomicCounterIncrement(
        VALUES (?1, ?2, 1, ?3)
        ON CONFLICT(scope_key, window_type) DO UPDATE SET
          count = count + 1
+       WHERE rate_limit_windows.count < ?4
        RETURNING count`,
     )
-    .bind(scopeKey, windowType, expiresAt);
+    .bind(scopeKey, windowType, expiresAt, limit);
 }
 
 /**
@@ -112,9 +114,50 @@ export async function checkAndIncrementRateLimit(
 ): Promise<void> {
   const win = getWindowContext(auth.apiKeyId, nowSec);
 
+  if (auth.rpmLimit <= 0) {
+    throw new GatewayError(
+      429,
+      "rate_limit_exceeded",
+      `Virtual key RPM limit exceeded. Retry after ${win.minuteRetryAfterSec}s.`,
+      win.minuteRetryAfterSec,
+    );
+  }
+
+  // Enforce RPM before touching RPD so 429 RPM bursts do not burn daily RPD or extra D1 writes.
+  const rpmRow = await buildAtomicCounterIncrement(
+    db,
+    win.minuteScopeRpm,
+    "rpm",
+    win.minuteExpiresAt,
+    auth.rpmLimit,
+  ).first<{ count?: number }>();
+
+  if (!rpmRow || typeof rpmRow.count !== "number") {
+    throw new GatewayError(
+      429,
+      "rate_limit_exceeded",
+      `Virtual key RPM limit exceeded. Retry after ${win.minuteRetryAfterSec}s.`,
+      win.minuteRetryAfterSec,
+    );
+  }
+
+  if (auth.rpdLimit <= 0) {
+    throw new GatewayError(
+      429,
+      "rate_limit_exceeded",
+      `Virtual key RPD limit exceeded. Retry after ${win.dayRetryAfterSec}s.`,
+      win.dayRetryAfterSec,
+    );
+  }
+
   const statements: D1PreparedStatement[] = [
-    buildAtomicCounterIncrement(db, win.minuteScopeRpm, "rpm", win.minuteExpiresAt),
-    buildAtomicCounterIncrement(db, win.dayScopeRpd, "rpd", win.rpdExpiresAt),
+    buildAtomicCounterIncrement(
+      db,
+      win.dayScopeRpd,
+      "rpd",
+      win.rpdExpiresAt,
+      auth.rpdLimit,
+    ),
   ];
 
   let tpmResultIndex = -1;
@@ -148,22 +191,8 @@ export async function checkAndIncrementRateLimit(
 
   const results = await db.batch(statements);
 
-  const rpmCount = Number(
-    (results[0]?.results?.[0] as { count?: number } | undefined)?.count ?? 0,
-  );
-  if (rpmCount > auth.rpmLimit) {
-    throw new GatewayError(
-      429,
-      "rate_limit_exceeded",
-      `Virtual key RPM limit exceeded. Retry after ${win.minuteRetryAfterSec}s.`,
-      win.minuteRetryAfterSec,
-    );
-  }
-
-  const rpdCount = Number(
-    (results[1]?.results?.[0] as { count?: number } | undefined)?.count ?? 0,
-  );
-  if (rpdCount > auth.rpdLimit) {
+  const rpdRows = results[0]?.results ?? [];
+  if (rpdRows.length === 0) {
     throw new GatewayError(
       429,
       "rate_limit_exceeded",

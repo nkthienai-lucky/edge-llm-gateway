@@ -47,12 +47,21 @@ export const SOFT_DAILY_CAPS: Record<ProviderId, number> = {
   mistral: 800,
   "nvidia-nim": 500,
   "cerebras-opt": 500,
-  "workers-ai": 500,
+  "workers-ai": 150,
   "cf-byo-lora": 300,
   "modal-vllm": 200,
   openrouter: 45,
   sambanova: 18,
 };
+
+// Keep fallback / low-RPD / shared-Neuron-pool providers in Tier 1 so fast EWMA
+// samples never cause them to jump ahead of Tier-0 primary free teachers.
+const FALLBACK_TIER_PROVIDERS: ReadonlySet<ProviderId> = new Set<ProviderId>([
+  "nvidia-nim",
+  "sambanova",
+  "openrouter",
+  "workers-ai",
+]);
 
 const FASTEST_CHAIN: readonly ProviderId[] = [
   "groq",
@@ -172,6 +181,14 @@ export function resolveRoutingContext(
   auth: AuthContext,
   env: Env,
 ): RoutingContext {
+  if (body.model !== undefined && typeof body.model !== "string") {
+    throw new GatewayError(
+      400,
+      "invalid_request",
+      "Field 'model' must be a string when provided.",
+    );
+  }
+
   const headerRoute = nonEmpty(req.headers.get("x-gw-route"));
   const bodyModel = nonEmpty(body.model);
 
@@ -347,6 +364,7 @@ function isProviderEligible(
 interface ScoredCandidate {
   candidate: ProviderCandidate;
   quotaRatio: number;
+  tier: number;
   tieIndex: number;
 }
 
@@ -356,6 +374,7 @@ function scoreProvider(
   tieIndex: number,
   healthMap: Map<ProviderId, ProviderHealthRow>,
   today: string,
+  ctx?: RoutingContext,
 ): ScoredCandidate {
   const row = healthMap.get(provider);
   const ewma = row?.ewma_ttft_ms ?? DEFAULT_EWMA_TTFT_MS;
@@ -363,10 +382,17 @@ function scoreProvider(
     row && row.quota_day === today ? row.daily_requests : 0;
   const quotaRatio = dailyRequests / SOFT_DAILY_CAPS[provider];
   const score = 0.65 * (ewma / 1000) + 0.35 * quotaRatio;
+  const isLongSmartSamba =
+    provider === "sambanova" &&
+    ctx?.routeMode === "auto:smart" &&
+    ctx.estInputTokens > SMART_LONG_CONTEXT_THRESHOLD;
+  const tier =
+    FALLBACK_TIER_PROVIDERS.has(provider) && !isLongSmartSamba ? 1 : 0;
 
   return {
     candidate: { provider, model, score },
     quotaRatio,
+    tier,
     tieIndex,
   };
 }
@@ -390,11 +416,14 @@ function rankChainByScore(
       continue;
     }
     const model = defaultModelForProvider(provider, ctx.routeMode, env);
-    scored.push(scoreProvider(provider, model, i, healthMap, today));
+    scored.push(scoreProvider(provider, model, i, healthMap, today, ctx));
   }
 
   scored.sort(
-    (a, b) => a.candidate.score - b.candidate.score || a.tieIndex - b.tieIndex,
+    (a, b) =>
+      a.tier - b.tier ||
+      a.candidate.score - b.candidate.score ||
+      a.tieIndex - b.tieIndex,
   );
   return scored.map((entry) => entry.candidate);
 }

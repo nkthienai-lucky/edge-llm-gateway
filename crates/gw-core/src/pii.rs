@@ -6,8 +6,10 @@ static RE_BEARER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=:-]{6,}").expect("valid regex"));
 
 static RE_API_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:gw_live_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,})\b")
-        .expect("valid regex")
+    Regex::new(
+        r"\b(?:gw_live_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{12,}|gsk_[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{35}|nvapi-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{16,})\b",
+    )
+    .expect("valid regex")
 });
 
 static RE_EMAIL: LazyLock<Regex> = LazyLock::new(|| {

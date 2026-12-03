@@ -151,6 +151,8 @@ export async function writeTelemetryNow(
     );
   }
 
+  const totalTokens = Math.max(0, record.promptTokens + record.completionTokens);
+
   if (record.ok && record.provider !== "none") {
     tasks.push(
       recordProviderOutcome(
@@ -161,11 +163,11 @@ export async function writeTelemetryNow(
         null,
         null,
         record.createdAtSec,
+        totalTokens,
       ),
     );
   }
 
-  const totalTokens = record.promptTokens + record.completionTokens;
   if (totalTokens > 0) {
     tasks.push(
       recordActualTokens(

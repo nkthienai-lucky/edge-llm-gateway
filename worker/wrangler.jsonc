@@ -88,7 +88,7 @@
         {
           "binding": "DB",
           "database_name": "gw-prod-db",
-          "database_id": "production-placeholder-database-id",
+          "database_id": "aa3bb650-4f30-49a0-b33f-8283566c762c",
           "migrations_dir": "migrations"
         }
       ],
@@ -109,7 +109,9 @@
         "GROQ_FAST_MODEL": "openai/gpt-oss-20b",
         "GEMINI_MODEL": "gemini-3.5-flash-lite",
         "MISTRAL_MODEL": "mistral-small-latest",
-        "SAMBANOVA_MODEL": "openai/gpt-oss-120b"
+        "SAMBANOVA_MODEL": "openai/gpt-oss-120b",
+        "CUSTOM_OPENAI_BASE_URL": "https://api.vilao.ai/v1",
+        "CUSTOM_OPENAI_MODEL": "jpt/gpt-5.6-luna"
       }
     }
   }

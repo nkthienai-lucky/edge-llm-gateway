@@ -1,0 +1,289 @@
+"""Track A: Local RTX 5060 (8 GB Blackwell) 4-bit QLoRA SFT trainer.
+
+Enforces strict 8 GB VRAM safety bounds (`max_seq_length <= 2048`,
+`per_device_train_batch_size == 1`, `gradient_accumulation_steps >= 16`,
+`lora_r <= 16`, `lora_alpha == 32`, `optim == "paged_adamw_8bit"`) and applies
+`filter_training_leakage` against `eval/held_out.jsonl` before any training step.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+from gw_train.common import (
+    DEFAULT_SIMILARITY_THRESHOLD,
+    filter_training_leakage,
+    load_jsonl,
+    sha256_file,
+)
+
+DEFAULT_MODEL = "Qwen/Qwen3.5-4B"
+MAX_SEQ_LENGTH = 2048
+REQUIRED_BATCH_SIZE = 1
+MIN_GRAD_ACCUM_STEPS = 16
+DEFAULT_LORA_R = 16
+DEFAULT_LORA_ALPHA = 32
+REQUIRED_OPTIM = "paged_adamw_8bit"
+
+
+@dataclass(frozen=True)
+class QLoRALocalConfig:
+    """Validated configuration for Track A 4-bit QLoRA on RTX 5060 8 GB."""
+
+    model_name: str = DEFAULT_MODEL
+    dataset_path: str = "eval/dev.jsonl"
+    held_out_path: str = "eval/held_out.jsonl"
+    output_dir: str = "training/artifacts/qwen35-4b-qlora"
+    max_seq_length: int = MAX_SEQ_LENGTH
+    per_device_train_batch_size: int = REQUIRED_BATCH_SIZE
+    gradient_accumulation_steps: int = MIN_GRAD_ACCUM_STEPS
+    lora_r: int = DEFAULT_LORA_R
+    lora_alpha: int = DEFAULT_LORA_ALPHA
+    lora_dropout: float = 0.05
+    learning_rate: float = 2e-4
+    num_train_epochs: int = 3
+    optim: str = REQUIRED_OPTIM
+    similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD
+
+
+def validate_rtx5060_config(cfg: QLoRALocalConfig) -> None:
+    """Reject VRAM-unsafe hyperparameters for RTX 5060 8 GB QLoRA training."""
+    if not cfg.model_name.strip():
+        raise ValueError("model_name must not be empty")
+    if not (1 <= cfg.max_seq_length <= MAX_SEQ_LENGTH):
+        raise ValueError(
+            f"max_seq_length ({cfg.max_seq_length}) exceeds RTX 5060 safe bound (1..={MAX_SEQ_LENGTH})"
+        )
+    if cfg.per_device_train_batch_size != REQUIRED_BATCH_SIZE:
+        raise ValueError(
+            f"per_device_train_batch_size ({cfg.per_device_train_batch_size}) must equal "
+            f"{REQUIRED_BATCH_SIZE} for RTX 5060 8 GB VRAM safety"
+        )
+    if cfg.gradient_accumulation_steps < MIN_GRAD_ACCUM_STEPS:
+        raise ValueError(
+            f"gradient_accumulation_steps ({cfg.gradient_accumulation_steps}) must be >= "
+            f"{MIN_GRAD_ACCUM_STEPS} to preserve effective batch size"
+        )
+    if not (1 <= cfg.lora_r <= DEFAULT_LORA_R):
+        raise ValueError(
+            f"lora_r ({cfg.lora_r}) must be within 1..={DEFAULT_LORA_R} for Track A QLoRA"
+        )
+    if cfg.lora_alpha != DEFAULT_LORA_ALPHA:
+        raise ValueError(
+            f"lora_alpha ({cfg.lora_alpha}) must equal {DEFAULT_LORA_ALPHA} for Track A QLoRA"
+        )
+    if cfg.optim != REQUIRED_OPTIM:
+        raise ValueError(
+            f"optim ({cfg.optim!r}) must be {REQUIRED_OPTIM!r} to keep optimizer states off 8 GB VRAM"
+        )
+    if cfg.learning_rate <= 0:
+        raise ValueError("learning_rate must be positive")
+    if cfg.num_train_epochs < 1:
+        raise ValueError("num_train_epochs must be >= 1")
+
+
+def prepare_qlora_dataset(
+    dataset_path: Path | str,
+    held_out_path: Path | str,
+    *,
+    similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
+) -> tuple[list[dict[str, Any]], dict[str, int], str, str]:
+    """Load training JSONL, enforce held_out anti-leakage guard, and compute checksums."""
+    raw_rows = load_jsonl(dataset_path)
+    stats: dict[str, int] = {}
+    clean_rows = filter_training_leakage(
+        raw_rows,
+        held_out_path,
+        similarity_threshold=similarity_threshold,
+        stats_out=stats,
+    )
+    if not clean_rows:
+        raise ValueError(
+            f"Dataset {dataset_path} has 0 remaining samples after held_out leakage filtering"
+        )
+    return clean_rows, stats, sha256_file(dataset_path), sha256_file(held_out_path)
+
+
+def _run_gpu_qlora_training(
+    cfg: QLoRALocalConfig,
+    clean_rows: list[dict[str, Any]],
+) -> None:
+    """Execute 4-bit NF4 QLoRA SFT using lazy ML library imports."""
+    import torch
+    from datasets import Dataset
+    from peft import LoraConfig, prepare_model_for_kbit_training
+    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+    from trl import SFTConfig, SFTTrainer
+
+    bnb_config = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_use_double_quant=True,
+        bnb_4bit_compute_dtype=torch.bfloat16,
+    )
+
+    tokenizer = AutoTokenizer.from_pretrained(cfg.model_name, trust_remote_code=False)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    model = AutoModelForCausalLM.from_pretrained(
+        cfg.model_name,
+        quantization_config=bnb_config,
+        device_map="auto",
+        torch_dtype=torch.bfloat16,
+        trust_remote_code=False,
+    )
+    model.config.use_cache = False
+    model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
+
+    lora_config = LoraConfig(
+        r=cfg.lora_r,
+        lora_alpha=cfg.lora_alpha,
+        lora_dropout=cfg.lora_dropout,
+        bias="none",
+        task_type="CAUSAL_LM",
+        target_modules=[
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "gate_proj",
+            "up_proj",
+            "down_proj",
+        ],
+    )
+
+    formatted_rows = []
+    for row in clean_rows:
+        messages = row.get("messages") or []
+        formatted_rows.append(
+            {
+                "text": tokenizer.apply_chat_template(
+                    messages, tokenize=False, add_generation_prompt=False
+                )
+            }
+        )
+    dataset = Dataset.from_list(formatted_rows)
+
+    training_args = SFTConfig(
+        output_dir=cfg.output_dir,
+        max_seq_length=cfg.max_seq_length,
+        per_device_train_batch_size=cfg.per_device_train_batch_size,
+        gradient_accumulation_steps=cfg.gradient_accumulation_steps,
+        learning_rate=cfg.learning_rate,
+        num_train_epochs=cfg.num_train_epochs,
+        optim=cfg.optim,
+        bf16=True,
+        gradient_checkpointing=True,
+        logging_steps=10,
+        save_strategy="epoch",
+        report_to="none",
+    )
+
+    trainer = SFTTrainer(
+        model=model,
+        processing_class=tokenizer,
+        train_dataset=dataset,
+        peft_config=lora_config,
+        args=training_args,
+    )
+    trainer.train()
+    Path(cfg.output_dir).mkdir(parents=True, exist_ok=True)
+    trainer.model.save_pretrained(cfg.output_dir)
+    tokenizer.save_pretrained(cfg.output_dir)
+
+
+def run_local_qlora(
+    cfg: QLoRALocalConfig,
+    *,
+    dry_run: bool = False,
+    out_config_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Validate config & dataset leakage guard, then run or dry-run Track A QLoRA."""
+    validate_rtx5060_config(cfg)
+    clean_rows, stats, raw_sha, held_out_sha = prepare_qlora_dataset(
+        cfg.dataset_path,
+        cfg.held_out_path,
+        similarity_threshold=cfg.similarity_threshold,
+    )
+
+    canonical_filtered = "\n".join(
+        json.dumps(row, ensure_ascii=False, sort_keys=True) for row in clean_rows
+    ).encode("utf-8")
+    filtered_sha = hashlib.sha256(canonical_filtered).hexdigest()
+
+    summary: dict[str, Any] = {
+        "track": "track_a_rtx5060_qlora",
+        "dry_run": dry_run,
+        "config": asdict(cfg),
+        "dataset_sha256": raw_sha,
+        "filtered_dataset_sha256": filtered_sha,
+        "held_out_sha256": held_out_sha,
+        "sample_count": len(clean_rows),
+        "leakage_stats": stats,
+    }
+
+    if out_config_path is not None:
+        target = Path(out_config_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    if not dry_run:
+        _run_gpu_qlora_training(cfg, clean_rows)
+
+    return summary
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Track A: RTX 5060 8 GB 4-bit QLoRA SFT pipeline."
+    )
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--dataset", default="eval/dev.jsonl")
+    parser.add_argument("--held-out", default="eval/held_out.jsonl")
+    parser.add_argument("--output-dir", default="training/artifacts/qwen35-4b-qlora")
+    parser.add_argument("--max-seq-length", type=int, default=MAX_SEQ_LENGTH)
+    parser.add_argument("--batch-size", type=int, default=REQUIRED_BATCH_SIZE)
+    parser.add_argument("--grad-accum", type=int, default=MIN_GRAD_ACCUM_STEPS)
+    parser.add_argument("--lora-r", type=int, default=DEFAULT_LORA_R)
+    parser.add_argument("--lora-alpha", type=int, default=DEFAULT_LORA_ALPHA)
+    parser.add_argument("--optim", default=REQUIRED_OPTIM)
+    parser.add_argument("--epochs", type=int, default=3)
+    parser.add_argument("--lr", type=float, default=2e-4)
+    parser.add_argument("--similarity-threshold", type=float, default=DEFAULT_SIMILARITY_THRESHOLD)
+    parser.add_argument("--out-config", default=None)
+    parser.add_argument("--dry-run", action="store_true")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _build_arg_parser().parse_args(argv)
+    cfg = QLoRALocalConfig(
+        model_name=args.model,
+        dataset_path=args.dataset,
+        held_out_path=args.held_out,
+        output_dir=args.output_dir,
+        max_seq_length=args.max_seq_length,
+        per_device_train_batch_size=args.batch_size,
+        gradient_accumulation_steps=args.grad_accum,
+        lora_r=args.lora_r,
+        lora_alpha=args.lora_alpha,
+        learning_rate=args.lr,
+        num_train_epochs=args.epochs,
+        optim=args.optim,
+        similarity_threshold=args.similarity_threshold,
+    )
+    summary = run_local_qlora(cfg, dry_run=args.dry_run, out_config_path=args.out_config)
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

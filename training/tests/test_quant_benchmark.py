@@ -425,7 +425,7 @@ class QuantBenchmarkTests(unittest.TestCase):
             self.assertIn(payload["quantization"], VALID_QUANTIZATIONS)
             self.assertIn(payload["serving_target"], VALID_SERVING_TARGETS)
             self.assertTrue(payload["artifact_uri"].strip())
-            self.assertTrue(payload["artifact_sha256"].strip())
+            self.assertRegex(payload["artifact_sha256"], r"^[0-9a-f]{64}$")
             self.assertEqual(payload["eval_dataset_sha256"], expected_eval_sha)
             self.assertGreaterEqual(payload["schema_pass_rate"], 0.0)
             self.assertLessEqual(payload["schema_pass_rate"], 1.0)
@@ -522,6 +522,139 @@ class QuantBenchmarkTests(unittest.TestCase):
             self.assertEqual(report["eval_dataset_sha256"], sha256_file(HELD_OUT_PATH))
             self.assertEqual(len(report["variants"]), 6)
             self.assertEqual(len(report["model_versions"]), 6)
+
+    def test_edge_cases_missing_fp16_bool_nan_negatives_and_http_errors(self) -> None:
+        from gw_train.quant_benchmark import (
+            BenchmarkVariantTarget,
+            build_model_version_payload,
+            eval_variant_http,
+            eval_variant_predictions,
+            evaluate_quantization_gate,
+            run_quantization_benchmark,
+        )
+
+        # 1. Missing FP16 baseline fails gate & CLI returns exit code 1
+        no_fp16 = run_quantization_benchmark(
+            held_out_path=HELD_OUT_PATH,
+            targets=[BenchmarkVariantTarget(variant="nvfp4")],
+            baseline_path=BASELINE_PATH,
+            dry_run=True,
+        )
+        self.assertFalse(no_fp16["gate_passed"])
+        self.assertIsNone(no_fp16["variants"][0]["delta_f1_vs_fp16"])
+        self.assertEqual(no_fp16["failed_variants"], ["nvfp4"])
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(REPO_ROOT / "training" / "src")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "gw_train.quant_benchmark",
+                "--dry-run",
+                "--held-out",
+                str(HELD_OUT_PATH),
+                "--variants",
+                "nvfp4",
+            ],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1)
+
+        # 2. NaN / Inf / bool / negative values rejected loudly
+        for bad in (float("nan"), float("inf"), float("-inf"), True, False):
+            with self.assertRaises(ValueError):
+                evaluate_quantization_gate(
+                    variant="nvfp4",
+                    quantization="nvfp4",
+                    schema_pass_rate=bad,  # type: ignore[arg-type]
+                    delta_f1_vs_fp16=0.0,
+                )
+            with self.assertRaises(ValueError):
+                evaluate_quantization_gate(
+                    variant="nvfp4",
+                    quantization="nvfp4",
+                    schema_pass_rate=1.0,
+                    delta_f1_vs_fp16=bad,  # type: ignore[arg-type]
+                )
+
+        rows = load_jsonl(HELD_OUT_PATH)[:2]
+        with self.assertRaises(ValueError):
+            eval_variant_predictions([], [])
+        with self.assertRaises(ValueError):
+            eval_variant_predictions(rows, [_oracle_openai_response(r) for r in rows], latencies_ms=[-1.0, 5.0])
+        with self.assertRaises(ValueError):
+            eval_variant_predictions(rows, [_oracle_openai_response(r) for r in rows], p95_ttft_ms=-5.0)
+        with self.assertRaises(ValueError):
+            eval_variant_predictions(rows, [_oracle_openai_response(r) for r in rows], tokens_per_sec=True)  # type: ignore[arg-type]
+
+        valid_sha = "a" * 64
+        with self.assertRaises(ValueError):
+            build_model_version_payload(
+                model_id="bad\nid",
+                base_model="Qwen/Qwen3.5-4B",
+                method="bf16_lora_sft",
+                quantization="nvfp4",
+                serving_target="local-llama-server",
+                artifact_uri="r2://m/a",
+                artifact_sha256=valid_sha,
+                eval_dataset_sha256=valid_sha,
+                schema_pass_rate=1.0,
+                field_f1=0.95,
+                abstention_accuracy=1.0,
+                p95_ttft_ms=-10,
+                teacher_field_f1=0.9,
+            )
+        with self.assertRaises(ValueError):
+            build_model_version_payload(
+                model_id="mv-ok-nvfp4",
+                base_model="Qwen/Qwen3.5-4B",
+                method="bf16_lora_sft",
+                quantization="nvfp4",
+                serving_target="local-llama-server",
+                artifact_uri=" ",
+                artifact_sha256=valid_sha,
+                eval_dataset_sha256="short",
+                schema_pass_rate=1.5,
+                field_f1=0.95,
+                abstention_accuracy=1.0,
+                p95_ttft_ms=100,
+                teacher_field_f1=0.9,
+            )
+
+        # 3. HTTP error + invalid predicted_ms + http_errors field surfaced in report
+        class _BadHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                self.send_response(500)
+                self.end_headers()
+                self.wfile.write(b"not-json")
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _BadHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+            err_report = run_quantization_benchmark(
+                held_out_path=HELD_OUT_PATH,
+                targets=[BenchmarkVariantTarget(variant="nvfp4", endpoint_url=url)],
+                fp16_field_f1_override=0.95,
+                limit=2,
+            )
+            self.assertFalse(err_report["gate_passed"])
+            self.assertEqual(err_report["variants"][0]["http_errors"], 2)
+            with self.assertRaises(ValueError):
+                eval_variant_http([], url, model="test")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

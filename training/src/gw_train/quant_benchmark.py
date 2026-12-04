@@ -12,6 +12,7 @@ and ``gw-cli model register``.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import math
 import re
@@ -45,7 +46,27 @@ VALID_QUANTIZATIONS = frozenset(
 VALID_SERVING_TARGETS = frozenset({"cf-byo-lora", "modal-vllm", "local-llama-server"})
 VALID_MODEL_STATUSES = frozenset({"candidate", "canary", "active", "archived"})
 MODEL_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,128}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SCHEMA_NAME_RE = re.compile(r"[^a-zA-Z0-9_-]")
+
+
+def _require_finite_float(
+    value: Any,
+    name: str,
+    *,
+    min_val: float | None = None,
+    max_val: float | None = None,
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if min_val is not None and num < min_val:
+        raise ValueError(f"{name} ({num}) must be >= {min_val}")
+    if max_val is not None and num > max_val:
+        raise ValueError(f"{name} ({num}) must be <= {max_val}")
+    return num
 
 
 @dataclass(frozen=True)
@@ -329,21 +350,31 @@ def eval_variant_predictions(
     disk_gb: float | None = None,
 ) -> dict[str, Any]:
     """Score pre-collected predictions against eval rows and summarize latency/throughput."""
+    if not rows:
+        raise ValueError("rows must not be empty")
+    sorted_lat = sorted(_require_finite_float(v, "latencies_ms", min_val=0.0) for v in latencies_ms)
+    validated_tps = _require_finite_float(tokens_per_sec, "tokens_per_sec", min_val=0.0)
+    validated_p50 = (
+        _require_finite_float(p50_ttft_ms, "p50_ttft_ms", min_val=0.0)
+        if p50_ttft_ms is not None
+        else _percentile(sorted_lat, 0.50)
+    )
+    validated_p95 = (
+        _require_finite_float(p95_ttft_ms, "p95_ttft_ms", min_val=0.0)
+        if p95_ttft_ms is not None
+        else _percentile(sorted_lat, 0.95)
+    )
+    validated_vram = None if vram_mb is None else _require_finite_float(vram_mb, "vram_mb", min_val=0.0)
+    validated_disk = None if disk_gb is None else _require_finite_float(disk_gb, "disk_gb", min_val=0.0)
+
     scores = evaluate_predictions(rows, predictions)
-    sorted_lat = sorted(float(v) for v in latencies_ms)
-    computed_p50 = (
-        round(_percentile(sorted_lat, 0.50), 2) if p50_ttft_ms is None else round(float(p50_ttft_ms), 2)
-    )
-    computed_p95 = (
-        round(_percentile(sorted_lat, 0.95), 2) if p95_ttft_ms is None else round(float(p95_ttft_ms), 2)
-    )
     return {
         **scores,
-        "p50_ttft_ms": computed_p50,
-        "p95_ttft_ms": computed_p95,
-        "tokens_per_sec": round(float(tokens_per_sec), 2),
-        "vram_mb": None if vram_mb is None else round(float(vram_mb), 1),
-        "disk_gb": None if disk_gb is None else round(float(disk_gb), 2),
+        "p50_ttft_ms": round(validated_p50, 2),
+        "p95_ttft_ms": round(validated_p95, 2),
+        "tokens_per_sec": round(validated_tps, 2),
+        "vram_mb": None if validated_vram is None else round(validated_vram, 1),
+        "disk_gb": None if validated_disk is None else round(validated_disk, 2),
     }
 
 
@@ -388,7 +419,14 @@ def eval_variant_http(
                 resp_obj = parsed
             else:
                 http_errors += 1
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+        except (
+            urllib.error.HTTPError,
+            urllib.error.URLError,
+            TimeoutError,
+            json.JSONDecodeError,
+            http.client.HTTPException,
+            UnicodeDecodeError,
+        ):
             http_errors += 1
 
         elapsed_ms = (time.perf_counter() - started) * 1000.0
@@ -398,8 +436,14 @@ def eval_variant_http(
         if resp_obj is not None:
             total_tokens += _extract_completion_tokens(resp_obj)
             timings = resp_obj.get("timings")
-            if isinstance(timings, Mapping) and isinstance(timings.get("predicted_ms"), (int, float)):
-                total_gen_ms += float(timings["predicted_ms"])
+            raw_pred_ms = timings.get("predicted_ms") if isinstance(timings, Mapping) else None
+            if (
+                not isinstance(raw_pred_ms, bool)
+                and isinstance(raw_pred_ms, (int, float))
+                and math.isfinite(float(raw_pred_ms))
+                and float(raw_pred_ms) >= 0.0
+            ):
+                total_gen_ms += float(raw_pred_ms)
             else:
                 total_gen_ms += elapsed_ms
 
@@ -490,19 +534,34 @@ def evaluate_quantization_gate(
     delta_f1_vs_fp16: float | None,
 ) -> tuple[bool, list[str]]:
     """Enforce docs/06 §3 hard regression gate for quantized variants (!= 'fp16')."""
+    checked_schema = _require_finite_float(
+        schema_pass_rate,
+        "schema_pass_rate",
+        min_val=0.0,
+        max_val=1.0,
+    )
+    checked_delta: float | None = None
+    if delta_f1_vs_fp16 is not None:
+        checked_delta = _require_finite_float(
+            delta_f1_vs_fp16,
+            "delta_f1_vs_fp16",
+            min_val=-1.0,
+            max_val=1.0,
+        )
+
     if quantization == "fp16" or variant == "fp16":
         return True, []
 
     reasons: list[str] = []
-    if schema_pass_rate + 1e-12 < MIN_SCHEMA_PASS_RATE:
+    if checked_schema + 1e-12 < MIN_SCHEMA_PASS_RATE:
         reasons.append(
-            f"schema_pass_rate ({schema_pass_rate:.4f}) < {MIN_SCHEMA_PASS_RATE:.2f}"
+            f"schema_pass_rate ({checked_schema:.4f}) < {MIN_SCHEMA_PASS_RATE:.2f}"
         )
-    if delta_f1_vs_fp16 is None:
+    if checked_delta is None:
         reasons.append("missing FP16 reference field_f1 to compute delta_f1_vs_fp16")
-    elif delta_f1_vs_fp16 > MAX_QUANTIZATION_F1_DROP + 1e-12:
+    elif checked_delta > MAX_QUANTIZATION_F1_DROP + 1e-12:
         reasons.append(
-            f"delta_f1_vs_fp16 ({delta_f1_vs_fp16:.4f}) > {MAX_QUANTIZATION_F1_DROP:.2f}"
+            f"delta_f1_vs_fp16 ({checked_delta:.4f}) > {MAX_QUANTIZATION_F1_DROP:.2f}"
         )
     return len(reasons) == 0, reasons
 
@@ -510,7 +569,7 @@ def evaluate_quantization_gate(
 def _sanitize_model_id(base_model: str, variant: str, explicit_id: str | None) -> str:
     if explicit_id is not None:
         cleaned = explicit_id.strip()
-        if not MODEL_ID_RE.match(cleaned):
+        if not MODEL_ID_RE.fullmatch(cleaned):
             raise ValueError(
                 f"Invalid model id {explicit_id!r}: must match {MODEL_ID_RE.pattern}"
             )
@@ -552,9 +611,11 @@ def build_model_version_payload(
     status: str = "candidate",
 ) -> dict[str, Any]:
     """Build and validate a `POST /admin/models` registration payload."""
-    if not MODEL_ID_RE.match(model_id):
+    clean_id = model_id.strip()
+    if not MODEL_ID_RE.fullmatch(clean_id):
         raise ValueError(f"Invalid model_versions id {model_id!r}")
-    if not base_model.strip():
+    clean_base = base_model.strip()
+    if not clean_base:
         raise ValueError("base_model must be non-empty")
     if method not in VALID_MODEL_METHODS:
         raise ValueError(f"Unsupported method {method!r}; expected one of {sorted(VALID_MODEL_METHODS)}")
@@ -569,21 +630,41 @@ def build_model_version_payload(
     if status not in VALID_MODEL_STATUSES:
         raise ValueError(f"Unsupported status {status!r}")
 
-    p95_int = max(0, int(round(float(p95_ttft_ms))))
+    clean_uri = artifact_uri.strip()
+    if not clean_uri:
+        raise ValueError("artifact_uri must be non-empty")
+    clean_art_sha = artifact_sha256.strip().lower()
+    if not _SHA256_HEX_RE.fullmatch(clean_art_sha):
+        raise ValueError("artifact_sha256 must be a 64-char hex SHA-256 digest")
+    clean_eval_sha = eval_dataset_sha256.strip().lower()
+    if not _SHA256_HEX_RE.fullmatch(clean_eval_sha):
+        raise ValueError("eval_dataset_sha256 must be a 64-char hex SHA-256 digest")
+
+    checked_schema = _require_finite_float(schema_pass_rate, "schema_pass_rate", min_val=0.0, max_val=1.0)
+    checked_f1 = _require_finite_float(field_f1, "field_f1", min_val=0.0, max_val=1.0)
+    checked_abstain = _require_finite_float(abstention_accuracy, "abstention_accuracy", min_val=0.0, max_val=1.0)
+    checked_p95 = _require_finite_float(p95_ttft_ms, "p95_ttft_ms", min_val=0.0)
+    checked_teacher_f1 = (
+        None
+        if teacher_field_f1 is None
+        else _require_finite_float(teacher_field_f1, "teacher_field_f1", min_val=0.0, max_val=1.0)
+    )
+
+    p95_int = int(round(checked_p95))
     return {
-        "id": model_id,
-        "base_model": base_model.strip(),
+        "id": clean_id,
+        "base_model": clean_base,
         "method": method,
         "quantization": quantization,
         "serving_target": serving_target,
-        "artifact_uri": artifact_uri.strip(),
-        "artifact_sha256": artifact_sha256.strip(),
-        "eval_dataset_sha256": eval_dataset_sha256.strip(),
-        "schema_pass_rate": round(float(schema_pass_rate), 4),
-        "field_f1": round(float(field_f1), 4),
-        "abstention_accuracy": round(float(abstention_accuracy), 4),
+        "artifact_uri": clean_uri,
+        "artifact_sha256": clean_art_sha,
+        "eval_dataset_sha256": clean_eval_sha,
+        "schema_pass_rate": round(checked_schema, 4),
+        "field_f1": round(checked_f1, 4),
+        "abstention_accuracy": round(checked_abstain, 4),
         "p95_ttft_ms": p95_int,
-        "teacher_field_f1": None if teacher_field_f1 is None else round(float(teacher_field_f1), 4),
+        "teacher_field_f1": None if checked_teacher_f1 is None else round(checked_teacher_f1, 4),
         "status": status,
     }
 
@@ -622,15 +703,15 @@ def _load_teacher_field_f1(
     override: float | None,
 ) -> float | None:
     if override is not None:
-        return float(override)
+        return _require_finite_float(override, "teacher_field_f1", min_val=0.0, max_val=1.0)
     if baseline_path is None:
         return None
     path = Path(baseline_path)
     if not path.is_file():
         return None
     data = json.loads(path.read_text(encoding="utf-8"))
-    if isinstance(data, Mapping) and isinstance(data.get("teacher_field_f1"), (int, float)):
-        return float(data["teacher_field_f1"])
+    if isinstance(data, Mapping) and data.get("teacher_field_f1") is not None:
+        return _require_finite_float(data["teacher_field_f1"], "teacher_field_f1", min_val=0.0, max_val=1.0)
     return None
 
 
@@ -683,16 +764,17 @@ def run_quantization_benchmark(
     raw_results: list[tuple[VariantSpec, BenchmarkVariantTarget, dict[str, Any]]] = []
     for target in effective_targets:
         spec = resolve_variant_spec(target.variant)
-        if dry_run or target.endpoint_url is None:
-            if not dry_run and target.endpoint_url is None:
+        endpoint = (target.endpoint_url or "").strip()
+        if dry_run or not endpoint:
+            if not dry_run and not endpoint:
                 raise ValueError(
-                    f"Variant {target.variant!r} requires endpoint_url unless --dry-run is enabled"
+                    f"Variant {target.variant!r} requires non-empty endpoint_url unless --dry-run is enabled"
                 )
             metrics = _eval_variant_dry_run(rows, target)
         else:
             metrics = eval_variant_http(
                 rows,
-                target.endpoint_url,
+                endpoint,
                 model=target.model or spec.default_base_model,
                 api_key=target.api_key,
                 timeout_s=timeout_s,
@@ -702,10 +784,15 @@ def run_quantization_benchmark(
             )
         raw_results.append((spec, target, metrics))
 
-    fp16_f1: float | None = fp16_field_f1_override
-    for spec, _, metrics in raw_results:
-        if spec.quantization == "fp16" or spec.variant == "fp16":
-            fp16_f1 = float(metrics["field_f1"])
+    fp16_f1: float | None = (
+        None
+        if fp16_field_f1_override is None
+        else _require_finite_float(fp16_field_f1_override, "fp16_field_f1_override", min_val=0.0, max_val=1.0)
+    )
+    for spec, target, metrics in raw_results:
+        effective_quant = target.quantization or spec.quantization
+        if effective_quant == "fp16" or spec.variant == "fp16":
+            fp16_f1 = _require_finite_float(metrics["field_f1"], "fp16 field_f1", min_val=0.0, max_val=1.0)
             break
 
     variant_reports: list[dict[str, Any]] = []
@@ -779,6 +866,7 @@ def run_quantization_benchmark(
             "p95_ttft_ms": float(metrics["p95_ttft_ms"]),
             "tokens_per_sec": float(metrics["tokens_per_sec"]),
             "errors": int(metrics["errors"]),
+            "http_errors": int(metrics.get("http_errors", 0)),
             "vram_mb": metrics["vram_mb"],
             "disk_gb": metrics["disk_gb"],
             "gate_passed": gate_ok,

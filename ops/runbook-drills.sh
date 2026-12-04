@@ -41,7 +41,7 @@ Automates repeatable Runbook drills (RB-01, RB-03, RB-04, RB-05) against staging
 Never prints API keys or admin tokens. Emits machine-readable JSON summary to stdout (and --out).
 
 Options:
-  --target staging|local     Target environment (default: staging)
+  --target staging|local     Target environment (default: staging; local targets wrangler dev on 127.0.0.1:8787 since gw-local omits /admin/experiments)
   --url <URL>                Override gateway base URL
   --admin-token <TOKEN>      Admin bearer token (fallback: GATEWAY_ADMIN_TOKEN / ADMIN_TOKEN)
   --dry-run                  Print planned drill steps and emit dry-run JSON without network calls
@@ -232,8 +232,8 @@ conn.close()
 PY
       elif [[ "$TARGET" == "staging" && -d "$REPO_ROOT/worker" ]]; then
         (
-          cd "$REPO_ROOT/worker" && npx --no-install wrangler d1 execute gw-staging-db --remote --env staging \
-            --command "DELETE FROM experiments WHERE name LIKE 'm4-drill-%'; DELETE FROM prompts WHERE slug = 'm4-drill-prompt'; DELETE FROM api_keys WHERE name LIKE 'm4-drill-%';"
+          cd "$REPO_ROOT/worker" && npx --no-install wrangler d1 execute gw-staging-db --remote --env staging --yes \
+            --command "DELETE FROM experiments WHERE name LIKE 'm4-drill-%'; DELETE FROM prompts WHERE slug = 'm4-drill-prompt'; DELETE FROM api_keys WHERE name LIKE 'm4-drill-%';" < /dev/null
         ) >/dev/null 2>&1 || true
       fi
     fi
@@ -323,13 +323,16 @@ DRILL_RAW_KEY="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))
 rm -f "$KEY_CREATE_JSON"
 CREATED_KEY_IDS+=("$DRILL_KEY_ID")
 
+BURST_OK="0"
+BURST_429="0"
+BURST_ERR="0"
 BURST_OUT="$TMP_DIR/burst.txt"
 GATEWAY_URL="$GATEWAY_URL" GATEWAY_API_KEY="$DRILL_RAW_KEY" \
   "${GW_CLI_CMD[@]}" burst-test \
     --count 25 \
     --expect-allowed 10 \
     --path /v1/models \
-    --method GET > "$BURST_OUT"
+    --method GET > "$BURST_OUT" 2>/dev/null || true
 
 read -r BURST_OK BURST_429 BURST_ERR < <(python3 - "$BURST_OUT" <<'PY'
 import re, sys
@@ -338,8 +341,9 @@ m_ok = re.search(r'\bok=(\d+)\b', text)
 m_429 = re.search(r'rate_limited\(429\)=(\d+)', text)
 m_err = re.search(r'\bother_errors=(\d+)\b', text)
 if not (m_ok and m_429 and m_err):
-    raise SystemExit("Failed to parse burst-test summary")
-print(m_ok.group(1), m_429.group(1), m_err.group(1))
+    print("0 0 1")
+else:
+    print(m_ok.group(1), m_429.group(1), m_err.group(1))
 PY
 )
 
@@ -444,48 +448,55 @@ else
 
   START_MS="$(python3 -c 'import time; print(int(time.time() * 1000))')"
 
+  RB04_STEP_OK="true"
   if "${GW_CLI_CMD[@]}" experiment rollback --help >/dev/null 2>&1; then
     GATEWAY_URL="$GATEWAY_URL" GATEWAY_ADMIN_TOKEN="$ADMIN_TOKEN" \
-      "${GW_CLI_CMD[@]}" experiment rollback "$EXP_ID" >/dev/null
+      "${GW_CLI_CMD[@]}" experiment rollback "$EXP_ID" >/dev/null 2>&1 || RB04_STEP_OK="false"
   else
-    curl_admin "PATCH" "/admin/experiments/${EXP_ID}" '{"status":"rolled_back","traffic_pct":0}' "$TMP_DIR/exp_rb.json" >/dev/null
+    EXP_RB_HTTP="$(curl_admin "PATCH" "/admin/experiments/${EXP_ID}" '{"status":"rolled_back","traffic_pct":0}' "$TMP_DIR/exp_rb.json")"
+    [[ "$EXP_RB_HTTP" == "200" ]] || RB04_STEP_OK="false"
   fi
 
   if "${GW_CLI_CMD[@]}" prompt rollback --help >/dev/null 2>&1; then
     GATEWAY_URL="$GATEWAY_URL" GATEWAY_ADMIN_TOKEN="$ADMIN_TOKEN" \
-      "${GW_CLI_CMD[@]}" prompt rollback m4-drill-prompt --to v1 >/dev/null
+      "${GW_CLI_CMD[@]}" prompt rollback m4-drill-prompt --to v1 >/dev/null 2>&1 || RB04_STEP_OK="false"
   else
-    curl_admin "PATCH" "/admin/prompts/${V2_PROMPT_ID}" '{"is_active":false}' "$TMP_DIR/v2_deact.json" >/dev/null
-    curl_admin "PATCH" "/admin/prompts/${V1_PROMPT_ID}" '{"is_active":true}' "$TMP_DIR/v1_react.json" >/dev/null
+    V2_DEACT_HTTP="$(curl_admin "PATCH" "/admin/prompts/${V2_PROMPT_ID}" '{"is_active":false}' "$TMP_DIR/v2_deact.json")"
+    V1_REACT_HTTP="$(curl_admin "PATCH" "/admin/prompts/${V1_PROMPT_ID}" '{"is_active":true}' "$TMP_DIR/v1_react.json")"
+    [[ "$V2_DEACT_HTTP" == "200" && "$V1_REACT_HTTP" == "200" ]] || RB04_STEP_OK="false"
   fi
 
   END_MS="$(python3 -c 'import time; print(int(time.time() * 1000))')"
   ELAPSED_MS=$((END_MS - START_MS))
 
   PROMPT_VERIFY_JSON="$TMP_DIR/prompt_verify.json"
-  GATEWAY_URL="$GATEWAY_URL" GATEWAY_ADMIN_TOKEN="$ADMIN_TOKEN" \
-    "${GW_CLI_CMD[@]}" prompt list --slug m4-drill-prompt --include-inactive > "$PROMPT_VERIFY_JSON"
-
-  read -r V1_ACTIVE V2_ACTIVE < <(python3 - "$PROMPT_VERIFY_JSON" <<'PY'
+  V1_ACTIVE="false"
+  V2_ACTIVE="true"
+  if GATEWAY_URL="$GATEWAY_URL" GATEWAY_ADMIN_TOKEN="$ADMIN_TOKEN" \
+    "${GW_CLI_CMD[@]}" prompt list --slug m4-drill-prompt --include-inactive > "$PROMPT_VERIFY_JSON" 2>/dev/null; then
+    read -r V1_ACTIVE V2_ACTIVE < <(python3 - "$PROMPT_VERIFY_JSON" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1], encoding="utf-8"))
 v1 = False
 v2 = True
 for item in data.get("prompts", []):
     if item.get("version") == 1:
-        v1 = bool(item.get("is_active"))
+        v1 = bool(item.get("is_active") is True or item.get("is_active") == 1)
     elif item.get("version") == 2:
-        v2 = bool(item.get("is_active"))
+        v2 = bool(item.get("is_active") is True or item.get("is_active") == 1)
 print(f"{str(v1).lower()} {str(v2).lower()}")
 PY
 )
+  else
+    RB04_STEP_OK="false"
+  fi
 
   WITHIN_30S="false"
-  if [[ "$ELAPSED_MS" -lt 30000 ]]; then
+  if [[ "$RB04_STEP_OK" == "true" && "$ELAPSED_MS" -lt 30000 ]]; then
     WITHIN_30S="true"
   fi
 
-  if [[ "$WITHIN_30S" == "true" && "$V1_ACTIVE" == "true" && "$V2_ACTIVE" == "false" ]]; then
+  if [[ "$RB04_STEP_OK" == "true" && "$WITHIN_30S" == "true" && "$V1_ACTIVE" == "true" && "$V2_ACTIVE" == "false" ]]; then
     RB04_JSON="$(printf '{"status":"pass","elapsed_ms":%s,"within_30s":true,"v1_active":true,"v2_active":false}' "$ELAPSED_MS")"
   else
     OVERALL_PASSED="false"

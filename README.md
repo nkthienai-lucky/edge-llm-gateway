@@ -47,9 +47,9 @@ flowchart LR
 
 ---
 
-## Cấu trúc Repository (M1–M3 Implemented; M4 Planned)
+## Cấu trúc Repository (M1–M4 Implemented)
 
-> **Trạng thái hiện tại:** **M1 — Core Edge Gateway**, **M2 — 2-Tier Cache, Prompt Registry/A-B, Stateless MCP & Local `gw-local`**, và **M3 — Data Flywheel, QLoRA/BF16-LoRA/DPO, Quantization, Dual Serving, Eval Gate & LLMOps UI** đã hoàn tất (`worker/`, `crates/`, `eval/`, `training/`, `serving/`, `ui/`, `ops/grafana-dashboard.json`). M4 (`.github/workflows/`, k6/load test hardening & Cloudflare production provisioning) đang ở trạng thái planned.
+> **Trạng thái hiện tại:** Toàn bộ **M1 — Core Edge Gateway**, **M2 — 2-Tier Cache, Prompt Registry/A-B, Stateless MCP & Local `gw-local`**, **M3 — Data Flywheel, QLoRA/BF16-LoRA/DPO, Quantization, Dual Serving, Eval Gate & LLMOps UI**, và **M4 — CI/CD Eval Gate, k6/Rust Load Testing, Grafana Alerts, Production Provisioning & Runbook Drills** đã hoàn tất (`worker/`, `crates/`, `eval/`, `training/`, `serving/`, `ui/`, `ops/`, `.github/workflows/`); live Cloudflare Staging đã deploy & diễn tập, còn provision tài nguyên `production` dùng `ops/provision-prod.sh --apply`.
 
 ```text
 edge-llm-gateway/
@@ -58,7 +58,7 @@ edge-llm-gateway/
 ├── LESSONS.md
 ├── .env.example
 ├── .gitignore
-├── Cargo.toml                           # [M1-M3] Rust workspace (gw-core, gw-cli, gw-local)
+├── Cargo.toml                           # [M1-M4] Rust workspace (gw-core, gw-cli, gw-local)
 ├── docs/                                # Tài liệu chuẩn production (Phase 0)
 │   ├── 01-PRD-AND-SCOPE.md
 │   ├── 02-ARCHITECTURE.md
@@ -71,7 +71,7 @@ edge-llm-gateway/
 │   ├── 09-MODEL-AND-HARDWARE-RESEARCH.md
 │   └── adr/                             # Architecture Decision Records (ADR-001..006)
 ├── test-vectors/                        # [M1] Shared cross-language canonical SHA-256 vectors
-├── worker/                              # [M1-M3] Edge Hot Path (TypeScript / Cloudflare Workers + [assets])
+├── worker/                              # [M1-M4] Edge Hot Path (TypeScript / Cloudflare Workers + [assets])
 │   ├── migrations/                      #   D1 SQLite migrations (0001..0005)
 │   └── src/
 │       ├── index.ts                     #   Entrypoint, fail-closed auth gates, scheduled() cron, SPA asset routing
@@ -102,7 +102,7 @@ edge-llm-gateway/
 └── .github/workflows/                   # [M4] CI/CD (`ci.yml`, `deploy.yml` with Eval Regression & Burst Gate)
 ```
 
-### API Endpoints & `gw-cli` Commands (M1–M3)
+### API Endpoints & `gw-cli` Commands (M1–M4)
 
 - **Admin Console SPA (`/` & client routes):** Served từ `ui/dist` qua Cloudflare Wrangler `[assets]` (`not_found_handling: "single-page-application"`, `run_worker_first` cho `/v1`, `/v1/*`, `/mcp`, `/mcp/`, `/sse`, `/sse/`, `/admin`, `/admin/*`, `/health`, `/health/`).
 - **Data Plane (`/v1/*` & `/mcp`, yêu cầu Virtual Key + atomic rate limit):**

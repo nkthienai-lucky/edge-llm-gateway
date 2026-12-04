@@ -9,7 +9,7 @@
 - **Triệu chứng:** Alert Grafana báo `failover_rate > 30%` hoặc `/v1/chat/completions` trả `502 all_providers_failed`.
 - **Kiểm tra nhanh:**
   ```bash
-  curl -s -H "Authorization: Bearer $ADMIN_TOKEN" "$GATEWAY_URL/admin/overview" | jq '.providers'
+  curl -s -H "Authorization: Bearer $GATEWAY_ADMIN_TOKEN" "$GATEWAY_URL/admin/overview" | jq '.providers'
   ```
 - **Xử lý:**
   1. Xác nhận Circuit Breaker đã chuyển provider bị bão sang `OPEN` (nếu chưa, tạm thời mở thủ công hoặc ép `DEFAULT_ROUTE_MODE=auto:quota`).
@@ -43,7 +43,7 @@
      ```bash
      gw-cli cache purge --vectorize
      # Hoặc gọi trực tiếp Admin API (chỉ truyền tenant_id / cache_key / reset_circuit_breakers khi cần thu hẹp phạm vi):
-     curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
+     curl -X POST -H "Authorization: Bearer $GATEWAY_ADMIN_TOKEN" \
        -H "Content-Type: application/json" \
        -d '{"purge_vectorize":true}' \
        "$GATEWAY_URL/admin/cache/purge"

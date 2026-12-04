@@ -129,7 +129,7 @@ fi
 cd "$WORKER_DIR"
 
 echo "=== 1. Creating Production D1 Database: gw-prod-db ==="
-D1_OUTPUT="$(npx wrangler d1 create gw-prod-db 2>&1)" || {
+D1_OUTPUT="$(npx wrangler d1 create gw-prod-db --update-config=false < /dev/null 2>&1)" || {
   echo "$D1_OUTPUT" >&2
   exit 1
 }
@@ -144,7 +144,7 @@ fi
 
 echo ""
 echo "=== 2. Creating Production Vectorize Index: gw-semantic-cache ==="
-npx wrangler vectorize create gw-semantic-cache --dimensions=1024 --metric=cosine
+npx wrangler vectorize create gw-semantic-cache --dimensions=1024 --metric=cosine < /dev/null
 
 for field in "${VECTORIZE_METADATA_FIELDS[@]}"; do
   echo "Creating Vectorize metadata index: ${field} (string)"

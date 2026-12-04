@@ -287,6 +287,20 @@ async fn load_test_detects_error_1102_and_high_error_rate_and_p95_and_auth_failu
         .route(
             "/unauth/v1/models",
             get(|| async { (StatusCode::FORBIDDEN, "forbidden").into_response() }),
+        )
+        .route(
+            "/partial_unauth/health",
+            get(|| async {
+                (StatusCode::OK, axum::Json(json!({ "status": "ok" }))).into_response()
+            }),
+        )
+        .route(
+            "/partial_unauth/v1/models",
+            get(|| async { (StatusCode::UNAUTHORIZED, "bad key").into_response() }),
+        )
+        .route(
+            "/all429/v1/chat/completions",
+            post(|| async { (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response() }),
         );
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -377,6 +391,51 @@ async fn load_test_detects_error_1102_and_high_error_rate_and_p95_and_auth_failu
     .unwrap();
     assert!(!unauth_out.success);
     assert!(unauth_out.stderr.contains("401/403"));
+
+    // 5. Partial 401/403 (e.g., health-models where /health=200 and /v1/models=401) must ALSO fail
+    let partial_unauth = execute_load_test(&LoadTestConfig {
+        url: format!("{base}/partial_unauth"),
+        api_key: "gw_live_bad_key_abcdef123456".to_string(),
+        vus: 2,
+        requests: 6,
+        mode: LoadTestMode::HealthModels,
+        route: "auto:fastest".to_string(),
+        timeout_secs: 10.0,
+        max_error_rate: 0.02,
+        max_p95_ms: None,
+        fail_on_1102: true,
+    })
+    .await
+    .unwrap();
+    assert!(!partial_unauth.passed);
+    assert_eq!(partial_unauth.ok_2xx, 3);
+    assert_eq!(partial_unauth.auth_failures_401_403, 3);
+    assert!(
+        partial_unauth
+            .failures
+            .iter()
+            .any(|f| f.contains("401/403"))
+    );
+
+    // 6. 100% 429 rate-limited (zero 2xx) must fail
+    let all_429 = execute_load_test(&LoadTestConfig {
+        url: format!("{base}/all429"),
+        api_key: "gw_live_secret_key_abcdef123456".to_string(),
+        vus: 2,
+        requests: 4,
+        mode: LoadTestMode::CacheOnly,
+        route: "auto:fastest".to_string(),
+        timeout_secs: 10.0,
+        max_error_rate: 0.02,
+        max_p95_ms: None,
+        fail_on_1102: true,
+    })
+    .await
+    .unwrap();
+    assert!(!all_429.passed);
+    assert_eq!(all_429.ok_2xx, 0);
+    assert_eq!(all_429.rate_limited_429, 4);
+    assert!(all_429.failures.iter().any(|f| f.contains("zero 2xx")));
 }
 
 #[tokio::test]

@@ -437,13 +437,15 @@ pub async fn execute_load_test(cfg: &LoadTestConfig) -> Result<LoadTestSummary> 
     {
         failures.push(format!("p95_ms ({p95_ms:.2}) > max_p95_ms ({max_p95:.2})"));
     }
-    if auth_failures_401_403 == cfg.requests {
+    if auth_failures_401_403 > 0 {
         failures.push(format!(
-            "all {auth_failures_401_403} requests failed authentication (401/403)"
+            "{auth_failures_401_403} requests failed authentication (401/403)"
         ));
-    } else if ok_2xx == 0 && errors_other_status > 0 && failures.is_empty() {
+    }
+    if ok_2xx == 0 && failures.is_empty() {
         failures.push(format!(
-            "zero 2xx responses; received {errors_other_status} non-2xx responses"
+            "zero 2xx responses across {} requests (rate_limited_429={rate_limited_429}, other_errors={errors_other_status})",
+            cfg.requests
         ));
     }
 

@@ -59,11 +59,7 @@ function getHeaderIgnoreCase(headers, targetName) {
 
 function recordGatewayMetrics(res) {
   const bodyText = typeof res.body === 'string' ? res.body : '';
-  if (
-    res.status === 500 ||
-    res.status === 503 ||
-    /1102|exceededCpu/i.test(bodyText)
-  ) {
+  if (res.status >= 400 && /1102|exceededCpu/i.test(bodyText)) {
     gwError1102Total.add(1);
   }
 
@@ -179,6 +175,9 @@ export function setup() {
         tags: { endpoint: 'warmup_cache' },
       },
     );
+    if (warmupRes.status === 401 || warmupRes.status === 403) {
+      throw new Error(`Warmup auth failed in setup(): HTTP ${warmupRes.status}`);
+    }
     recordGatewayMetrics(warmupRes);
   }
 

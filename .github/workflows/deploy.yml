@@ -97,7 +97,7 @@ jobs:
 
           ./target/release/gw-cli key create \
             --name "ci-eval-gate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
-            --rpm 60 \
+            --rpm 120 \
             --rpd 500 \
             --allowed-routes "auto:fastest,auto:quota,explicit" | python3 -c '
           import json, os, sys
@@ -131,7 +131,8 @@ jobs:
       - name: Gate 2 — Eval regression check
         env:
           GATEWAY_API_KEY: ${{ env.EVAL_RAW_KEY }}
-        run: ./target/release/gw-cli eval --dataset eval/dev.jsonl --limit "$EVAL_LIMIT" --route auto:quota --baseline eval/baseline.json
+        # Non-streaming HTTP eval includes full completion + US->SG->upstream RTT (~2.5s vs 1.2s streaming TTFT).
+        run: ./target/release/gw-cli eval --dataset eval/dev.jsonl --limit "$EVAL_LIMIT" --route auto:quota --baseline eval/baseline.json --max-p95-multiplier 2.5
 
       - name: Gate 3 — Concurrent burst rate-limit check
         env:
@@ -155,9 +156,8 @@ jobs:
           if [ -n "${GATEWAY_URL:-}" ] && [ -n "${GATEWAY_ADMIN_TOKEN:-}" ]; then
             for key_id in "${EVAL_KEY_ID:-}" "${BURST_KEY_ID:-}"; do
               if [ -n "$key_id" ]; then
-                curl -fsS -X DELETE \
-                  -H "Authorization: Bearer $GATEWAY_ADMIN_TOKEN" \
-                  "${GATEWAY_URL%/}/admin/keys/${key_id}" >/dev/null || true
+                curl -fsS -K <(printf 'header = "Authorization: Bearer %s"\n' "$GATEWAY_ADMIN_TOKEN") \
+                  -X DELETE "${GATEWAY_URL%/}/admin/keys/${key_id}" >/dev/null || true
               fi
             done
             if [ -x ./target/release/gw-cli ]; then

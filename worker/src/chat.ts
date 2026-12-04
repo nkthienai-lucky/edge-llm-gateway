@@ -540,7 +540,9 @@ export async function executeChatPipeline(
     const effectiveHealthMap =
       healthMap ?? (await loadProviderHealth(env.DB, nowSec));
     if (
-      routingCtx.routeMode !== "explicit" &&
+      (routingCtx.routeMode === "auto:distilled" ||
+        routingCtx.routeMode === "auto:quota") &&
+      effectiveHealthMap.get("modal-vllm")?.circuit_state !== "OPEN" &&
       isModalPrewarmEnabled(env) &&
       !isModalWarm(env)
     ) {

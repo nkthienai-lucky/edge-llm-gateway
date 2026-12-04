@@ -13,7 +13,7 @@ import {
   resolveRoutingContext,
   selectCandidates,
 } from "../src/router";
-import type { Env } from "../src/types";
+import type { AuthContext, Env, ProviderHealthRow, ProviderId } from "../src/types";
 
 const BASE_TEST_ENV: Partial<Env> = {
   GROQ_API_KEY: "gsk_test_prewarm",
@@ -25,6 +25,22 @@ const BASE_TEST_ENV: Partial<Env> = {
   TTFT_TIMEOUT_MS: "500",
   IDLE_CHUNK_TIMEOUT_MS: "500",
 };
+
+function makeAuth(): AuthContext {
+  return {
+    tenantId: "ten_1",
+    tenantPlan: "free",
+    privacyMode: "standard",
+    dailyBudgetUsd: 0,
+    apiKeyId: "key_1",
+    scopes: ["chat"],
+    allowedRoutes: [],
+    rpmLimit: 60,
+    rpdLimit: 1000,
+    tpmLimit: 100000,
+    isInternal: false,
+  };
+}
 
 async function createTestKey(): Promise<string> {
   const ctx = createExecutionContext();
@@ -38,7 +54,7 @@ async function createTestKey(): Promise<string> {
       body: JSON.stringify({
         name: "modal-prewarm-test-key",
         scopes: ["chat"],
-        allowed_routes: ["auto:fastest", "auto:distilled", "explicit"],
+        allowed_routes: ["auto:fastest", "auto:smart", "auto:quota", "auto:distilled", "explicit"],
         rpm_limit: 100,
         rpd_limit: 1000,
         tpm_limit: 200000,
@@ -352,19 +368,7 @@ describe("Task 6: Edge MODAL_HEALTH_PREWARM non-blocking prewarm & cold-skip", (
     const ctx = resolveRoutingContext(
       req,
       { model: "auto:distilled", messages: [{ role: "user", content: "hi" }] },
-      {
-        tenantId: "ten_1",
-        tenantPlan: "free",
-        privacyMode: "standard",
-        dailyBudgetUsd: 0,
-        apiKeyId: "key_1",
-        scopes: ["chat"],
-        allowedRoutes: [],
-        rpmLimit: 60,
-        rpdLimit: 1000,
-        tpmLimit: 100000,
-        isInternal: false,
-      },
+      makeAuth(),
       modalOnlyEnv,
     );
     const candidates = selectCandidates(
@@ -374,5 +378,194 @@ describe("Task 6: Edge MODAL_HEALTH_PREWARM non-blocking prewarm & cold-skip", (
       1796300000,
     );
     expect(candidates.map((c) => c.provider)).toEqual(["modal-vllm"]);
+  });
+
+  it("does not trigger prewarm for auto:fastest, auto:smart, MODAL_HEALTH_PREWARM=false, or OPEN modal-vllm breaker", async () => {
+    const apiKey = await createTestKey();
+    const fetchUrls: string[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        fetchUrls.push(url);
+        return new Response(
+          JSON.stringify({
+            id: "groq-1",
+            object: "chat.completion",
+            choices: [
+              {
+                index: 0,
+                message: { role: "assistant", content: "Groq ok" },
+                finish_reason: "stop",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }),
+    );
+
+    // 1. auto:fastest and auto:smart do NOT wake Modal
+    for (const mode of ["auto:fastest", "auto:smart"] as const) {
+      const ctx = createExecutionContext();
+      const res = await worker.fetch(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            "Content-Type": "application/json",
+            "Cache-Control": "no-store",
+          },
+          body: JSON.stringify({
+            model: mode,
+            messages: [{ role: "user", content: `Test ${mode}` }],
+          }),
+        }),
+        { ...env, ...BASE_TEST_ENV },
+        ctx,
+      );
+      await waitOnExecutionContext(ctx);
+      expect(res.status).toBe(200);
+    }
+    expect(fetchUrls.some((u) => u.endsWith("/health"))).toBe(false);
+
+    // 2. MODAL_HEALTH_PREWARM="false" disables prewarm and returns false
+    const disabledEnv = { ...env, ...BASE_TEST_ENV, MODAL_HEALTH_PREWARM: "false" } as Env;
+    expect(isModalPrewarmEnabled(disabledEnv)).toBe(false);
+    await expect(prewarmModalHealthWaitUntil(disabledEnv)).resolves.toBe(false);
+
+    // 3. OPEN modal-vllm breaker skips prewarm even on auto:distilled
+    const futureCooldown = Math.floor(Date.now() / 1000) + 120;
+    await env.DB.prepare(
+      `INSERT INTO provider_health (
+        provider, circuit_state, ewma_ttft_ms, consecutive_failures,
+        cooldown_until, daily_requests, daily_tokens, quota_day, last_error_code, updated_at
+      ) VALUES ('modal-vllm', 'OPEN', 500, 3, ?1, 0, 0, '2026-12-04', '503', ?2)`,
+    )
+      .bind(futureCooldown, Math.floor(Date.now() / 1000))
+      .run();
+    clearHealthCacheForTest();
+
+    const ctxOpen = createExecutionContext();
+    const resOpen = await worker.fetch(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+        },
+        body: JSON.stringify({
+          model: "auto:distilled",
+          messages: [{ role: "user", content: "Open breaker test" }],
+        }),
+      }),
+      { ...env, ...BASE_TEST_ENV },
+      ctxOpen,
+    );
+    await waitOnExecutionContext(ctxOpen);
+    expect(resOpen.status).toBe(200);
+    expect(fetchUrls.some((u) => u.endsWith("/health"))).toBe(false);
+  });
+
+  it("normalizes /v1 and /v1/chat/completions suffixes for /health prewarm, deduplicates concurrent probes, and skips cold modal in auto:quota", async () => {
+    const healthUrls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        healthUrls.push(String(input));
+        return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
+      }),
+    );
+
+    const v1Env = {
+      ...env,
+      ...BASE_TEST_ENV,
+      MODAL_VLLM_BASE_URL: "https://my-app--vllm.modal.run/v1/",
+    } as Env;
+
+    // Concurrent prewarms for same base URL deduplicate into 1 fetch
+    const [r1, r2] = await Promise.all([
+      prewarmModalHealthWaitUntil(v1Env),
+      prewarmModalHealthWaitUntil(v1Env),
+    ]);
+    expect(r1).toBe(true);
+    expect(r2).toBe(true);
+    expect(healthUrls).toEqual(["https://my-app--vllm.modal.run/health"]);
+
+    // Subsequent cold check with /v1/chat/completions suffix after cache clear hits /health
+    clearModalWarmCacheForTest();
+    const fullPathEnv = {
+      ...env,
+      ...BASE_TEST_ENV,
+      MODAL_VLLM_BASE_URL: "https://my-app--vllm.modal.run/v1/chat/completions",
+    } as Env;
+    await expect(prewarmModalHealthWaitUntil(fullPathEnv)).resolves.toBe(true);
+    expect(healthUrls).toEqual([
+      "https://my-app--vllm.modal.run/health",
+      "https://my-app--vllm.modal.run/health",
+    ]);
+
+    // auto:quota skips cold modal-vllm when other candidates exist, and includes it when warm
+    clearModalWarmCacheForTest();
+    const quotaEnv: Env = {
+      ...env,
+      ...BASE_TEST_ENV,
+      GEMINI_API_KEY: "",
+      MISTRAL_API_KEY: "",
+      SAMBANOVA_API_KEY: "",
+      NVIDIA_NIM_API_KEY: "",
+      OPENROUTER_API_KEY: "",
+      CF_WORKERS_AI_CHAT_MODEL: "",
+      GROQ_API_KEY: "gsk_quota",
+    };
+    const nowSec = 1796300000;
+    const quotaDay = new Date(nowSec * 1000).toISOString().slice(0, 10);
+    const healthMap = new Map<ProviderId, ProviderHealthRow>([
+      [
+        "groq",
+        {
+          provider: "groq",
+          circuit_state: "CLOSED",
+          ewma_ttft_ms: 400,
+          consecutive_failures: 0,
+          cooldown_until: 0,
+          daily_requests: 100, // 100/900 > 0
+          daily_tokens: 0,
+          quota_day: quotaDay,
+          last_error_code: null,
+          updated_at: nowSec,
+        },
+      ],
+      [
+        "modal-vllm",
+        {
+          provider: "modal-vllm",
+          circuit_state: "CLOSED",
+          ewma_ttft_ms: 400,
+          consecutive_failures: 0,
+          cooldown_until: 0,
+          daily_requests: 0, // 0/200 = 0 (would sort first if not cold-skipped!)
+          daily_tokens: 0,
+          quota_day: quotaDay,
+          last_error_code: null,
+          updated_at: nowSec,
+        },
+      ],
+    ]);
+
+    const quotaCtx = resolveRoutingContext(
+      new Request("http://gateway.local/v1/chat/completions", { method: "POST" }),
+      { model: "auto:quota", messages: [{ role: "user", content: "hi" }] },
+      makeAuth(),
+      quotaEnv,
+    );
+    const coldQuota = selectCandidates(quotaCtx, healthMap, quotaEnv, nowSec);
+    expect(coldQuota.map((c) => c.provider)).toEqual(["groq"]);
+
+    await expect(prewarmModalHealthWaitUntil(quotaEnv)).resolves.toBe(true);
+    const warmQuota = selectCandidates(quotaCtx, healthMap, quotaEnv, nowSec);
+    expect(warmQuota.map((c) => c.provider)).toEqual(["modal-vllm", "groq"]);
   });
 });

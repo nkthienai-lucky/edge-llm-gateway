@@ -45,9 +45,11 @@ export const MODAL_WARM_CACHE_TTL_MS = 30_000;
 const MODAL_HEALTH_PREWARM_TIMEOUT_MS = 1_500;
 
 let modalWarmCache: { warmUntilMs: number; url: string } | null = null;
+const inFlightModalPrewarms = new Map<string, Promise<boolean>>();
 
 export function clearModalWarmCacheForTest(): void {
   modalWarmCache = null;
+  inFlightModalPrewarms.clear();
 }
 
 export const SOFT_DAILY_CAPS: Record<ProviderId, number> = {
@@ -144,8 +146,18 @@ function nonEmpty(value: string | undefined | null): string | null {
 }
 
 function normalizeModalBaseUrl(env: Env): string | null {
-  const base = nonEmpty(env.MODAL_VLLM_BASE_URL);
-  return base ? base.replace(/\/+$/, "") : null;
+  const raw = nonEmpty(env.MODAL_VLLM_BASE_URL);
+  if (!raw) {
+    return null;
+  }
+  let base = raw.replace(/\/+$/, "");
+  if (base.endsWith("/v1/chat/completions")) {
+    base = base.slice(0, -"/v1/chat/completions".length);
+  } else if (base.endsWith("/v1")) {
+    base = base.slice(0, -"/v1".length);
+  }
+  base = base.replace(/\/+$/, "");
+  return base.length > 0 ? base : null;
 }
 
 export function isModalPrewarmEnabled(env: Env): boolean {
@@ -163,9 +175,23 @@ export function isModalWarm(env: Env, nowMs = Date.now()): boolean {
   return modalWarmCache.url === baseUrl && nowMs < modalWarmCache.warmUntilMs;
 }
 
+function excludeColdModalWhenUnwarm(
+  candidates: ProviderCandidate[],
+  env: Env,
+): ProviderCandidate[] {
+  if (!isModalPrewarmEnabled(env) || isModalWarm(env)) {
+    return candidates;
+  }
+  const withoutModal = candidates.filter(
+    (candidate) => candidate.provider !== "modal-vllm",
+  );
+  return withoutModal.length > 0 ? withoutModal : candidates;
+}
+
 /**
  * Non-blocking Modal `/health` prewarm intended for `ctx.waitUntil(...)`.
- * Validates `${baseUrl}/health` with `validateOutboundUrl`, attaches optional
+ * Deduplicates concurrent in-flight probes per normalized base URL, validates
+ * `${baseUrl}/health` with `validateOutboundUrl`, attaches optional
  * `Authorization: Bearer ${env.MODAL_VLLM_AUTH_TOKEN}`, passes `redirect: "error"`,
  * enforces a 1500ms timeout, cancels the body cleanly, and caches warm state for 30s on HTTP 200.
  */
@@ -181,47 +207,59 @@ export async function prewarmModalHealthWaitUntil(env: Env): Promise<boolean> {
     return true;
   }
 
-  let healthUrl: string;
-  try {
-    healthUrl = validateOutboundUrl(`${baseUrl}/health`).toString();
-  } catch {
-    return false;
+  const existing = inFlightModalPrewarms.get(baseUrl);
+  if (existing) {
+    return existing;
   }
 
-  const headers: Record<string, string> = {};
-  const token = nonEmpty(env.MODAL_VLLM_AUTH_TOKEN);
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
-  }
+  const task = (async (): Promise<boolean> => {
+    let healthUrl: string;
+    try {
+      healthUrl = validateOutboundUrl(`${baseUrl}/health`).toString();
+    } catch {
+      return false;
+    }
 
-  const controller = new AbortController();
-  const timer = setTimeout(
-    () => controller.abort(),
-    MODAL_HEALTH_PREWARM_TIMEOUT_MS,
-  );
-  try {
-    const res = await fetch(healthUrl, {
-      method: "GET",
-      headers,
-      redirect: "error",
-      signal: controller.signal,
-    });
-    if (res.body) {
-      await res.body.cancel().catch(() => {});
+    const headers: Record<string, string> = {};
+    const token = nonEmpty(env.MODAL_VLLM_AUTH_TOKEN);
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
     }
-    if (res.status === 200) {
-      modalWarmCache = {
-        warmUntilMs: Date.now() + MODAL_WARM_CACHE_TTL_MS,
-        url: baseUrl,
-      };
-      return true;
+
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(),
+      MODAL_HEALTH_PREWARM_TIMEOUT_MS,
+    );
+    try {
+      const res = await fetch(healthUrl, {
+        method: "GET",
+        headers,
+        redirect: "error",
+        signal: controller.signal,
+      });
+      if (res.body) {
+        await res.body.cancel().catch(() => {});
+      }
+      if (res.status === 200) {
+        modalWarmCache = {
+          warmUntilMs: Date.now() + MODAL_WARM_CACHE_TTL_MS,
+          url: baseUrl,
+        };
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
     }
-    return false;
-  } catch {
-    return false;
-  } finally {
-    clearTimeout(timer);
-  }
+  })().finally(() => {
+    inFlightModalPrewarms.delete(baseUrl);
+  });
+
+  inFlightModalPrewarms.set(baseUrl, task);
+  return task;
 }
 
 export const prewarmModalHealth = prewarmModalHealthWaitUntil;
@@ -619,7 +657,10 @@ export function selectCandidates(
           a.candidate.score - b.candidate.score ||
           a.tieIndex - b.tieIndex,
       );
-      return scored.map((entry) => entry.candidate);
+      return excludeColdModalWhenUnwarm(
+        scored.map((entry) => entry.candidate),
+        env,
+      );
     }
 
     case "auto:distilled": {
@@ -639,16 +680,7 @@ export function selectCandidates(
         ts,
         today,
       );
-      const combined = students.concat(fallbacks);
-      if (isModalPrewarmEnabled(env) && !isModalWarm(env)) {
-        const withoutModal = combined.filter(
-          (candidate) => candidate.provider !== "modal-vllm",
-        );
-        if (withoutModal.length > 0) {
-          return withoutModal;
-        }
-      }
-      return combined;
+      return excludeColdModalWhenUnwarm(students.concat(fallbacks), env);
     }
   }
 }

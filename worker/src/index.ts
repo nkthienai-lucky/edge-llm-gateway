@@ -16,6 +16,7 @@ import {
 } from "./chat";
 import { handleEmbeddings } from "./embeddings";
 import { GatewayError, errorResponse } from "./errors";
+import { handleMcpRequest } from "./mcp";
 import type { Env } from "./types";
 
 function hasRequiredSecrets(env: Env): boolean {
@@ -31,7 +32,12 @@ function isAdminPath(pathname: string): boolean {
 }
 
 function isDataOrMcpPath(pathname: string): boolean {
-  return pathname === "/v1" || pathname.startsWith("/v1/") || pathname === "/mcp";
+  return (
+    pathname === "/v1" ||
+    pathname.startsWith("/v1/") ||
+    pathname === "/mcp" ||
+    pathname === "/sse"
+  );
 }
 
 function withRequestId(res: Response, requestId: string): Response {
@@ -187,6 +193,26 @@ export default {
           }
           const res = await handleListModels(req, env, auth);
           return withRequestId(res, requestId);
+        }
+
+        if (pathname === "/mcp") {
+          if (req.method !== "POST") {
+            throw new GatewayError(
+              405,
+              "method_not_allowed",
+              "Method not allowed; use POST /mcp for Stateless Streamable HTTP.",
+            );
+          }
+          const res = await handleMcpRequest(req, env, ctx, auth, requestId);
+          return withRequestId(res, requestId);
+        }
+
+        if (pathname === "/sse") {
+          throw new GatewayError(
+            410,
+            "gone",
+            "Legacy GET /sse endpoint is removed; use POST /mcp for Stateless Streamable HTTP.",
+          );
         }
 
         throw new GatewayError(404, "not_found", "Route not found.");

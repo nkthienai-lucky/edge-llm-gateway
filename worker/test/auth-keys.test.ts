@@ -426,7 +426,8 @@ describe("Task 2: HMAC-SHA256 virtual key auth & /admin/keys control plane", () 
     );
     expect(futureCtx.isInternal).toBe(false);
 
-    // /mcp unauthenticated -> 401; authenticated via X-Internal-Token -> 404 (401 before 404)
+    // /mcp unauthenticated -> 401; authenticated via X-Internal-Token -> passes auth (200 JSON-RPC -32600);
+    // unknown /v1/nonexistent authenticated via X-Internal-Token -> 404 (401 before 404)
     const mcpNoAuth = await callWorker(
       new Request("http://gateway.local/mcp", { method: "POST", body: "{}" }),
       { INTERNAL_TOKEN: "svc-token-xyz" },
@@ -441,7 +442,20 @@ describe("Task 2: HMAC-SHA256 virtual key auth & /admin/keys control plane", () 
       }),
       { INTERNAL_TOKEN: "svc-token-xyz" },
     );
-    expect(mcpInternalAuth.status).toBe(404);
+    expect(mcpInternalAuth.status).toBe(200);
+    const mcpInternalBody = (await mcpInternalAuth.json()) as {
+      error: { code: number };
+    };
+    expect(mcpInternalBody.error.code).toBe(-32600);
+
+    const v1InternalNotFound = await callWorker(
+      new Request("http://gateway.local/v1/nonexistent", {
+        method: "GET",
+        headers: { "X-Internal-Token": "svc-token-xyz" },
+      }),
+      { INTERNAL_TOKEN: "svc-token-xyz" },
+    );
+    expect(v1InternalNotFound.status).toBe(404);
 
     // Pepper sensitivity check
     const hashA = await hmacKeyHash("pepper-1", futureCreated.raw_key);

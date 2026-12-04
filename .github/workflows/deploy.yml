@@ -32,14 +32,15 @@ jobs:
   deploy-staging:
     name: Deploy Staging
     needs: ci
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: staging
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
@@ -62,8 +63,8 @@ jobs:
           set -euo pipefail
           cd worker
           npm ci
-          npx wrangler d1 migrations apply DB --remote --env staging
-          npx wrangler deploy --env staging
+          npx --no-install wrangler d1 migrations apply DB --remote --env staging --force
+          npx --no-install wrangler deploy --env staging
 
   staging-eval-and-burst-gate:
     name: Staging Eval & Burst Gate
@@ -72,22 +73,24 @@ jobs:
     environment: staging
     env:
       GATEWAY_URL: ${{ vars.STAGING_GATEWAY_URL }}
-      GATEWAY_ADMIN_TOKEN: ${{ secrets.STAGING_ADMIN_TOKEN }}
-      EVAL_LIMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.full_eval && '64' || '20' }}
+      EVAL_LIMIT: ${{ github.event_name == 'workflow_dispatch' && (inputs.full_eval || inputs.deploy_production) && '64' || '20' }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build gw-cli
         run: cargo build --release -p gw-cli
 
       - name: Create temporary CI virtual keys
+        id: ci_keys
+        env:
+          GATEWAY_ADMIN_TOKEN: ${{ secrets.STAGING_ADMIN_TOKEN }}
         run: |
           set -euo pipefail
           if [ -z "${GATEWAY_URL:-}" ] || [ -z "${GATEWAY_ADMIN_TOKEN:-}" ]; then
@@ -99,15 +102,16 @@ jobs:
             --name "ci-eval-gate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             --rpm 120 \
             --rpd 500 \
+            --tpm 200000 \
             --allowed-routes "auto:fastest,auto:quota,explicit" | python3 -c '
           import json, os, sys
           data = json.load(sys.stdin)
           raw_key = data["raw_key"]
           key_id = data["id"]
           print(f"::add-mask::{raw_key}")
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
-              fh.write(f"EVAL_KEY_ID={key_id}\n")
-              fh.write(f"EVAL_RAW_KEY={raw_key}\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"eval_key_id={key_id}\n")
+              fh.write(f"eval_raw_key={raw_key}\n")
           '
 
           ./target/release/gw-cli key create \
@@ -120,9 +124,9 @@ jobs:
           raw_key = data["raw_key"]
           key_id = data["id"]
           print(f"::add-mask::{raw_key}")
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
-              fh.write(f"BURST_KEY_ID={key_id}\n")
-              fh.write(f"BURST_RAW_KEY={raw_key}\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"burst_key_id={key_id}\n")
+              fh.write(f"burst_raw_key={raw_key}\n")
           '
 
       - name: Gate 1 — Health check
@@ -130,39 +134,56 @@ jobs:
 
       - name: Gate 2 — Eval regression check
         env:
-          GATEWAY_API_KEY: ${{ env.EVAL_RAW_KEY }}
+          GATEWAY_API_KEY: ${{ steps.ci_keys.outputs.eval_raw_key }}
         # Non-streaming HTTP eval includes full completion + US->SG->upstream RTT (~2.5s vs 1.2s streaming TTFT).
         run: ./target/release/gw-cli eval --dataset eval/dev.jsonl --limit "$EVAL_LIMIT" --route auto:quota --baseline eval/baseline.json --max-p95-multiplier 2.5
 
       - name: Gate 3 — Concurrent burst rate-limit check
         env:
-          GATEWAY_API_KEY: ${{ env.BURST_RAW_KEY }}
+          GATEWAY_API_KEY: ${{ steps.ci_keys.outputs.burst_raw_key }}
         run: ./target/release/gw-cli burst-test --count 25 --expect-allowed 10 --path /v1/models --method GET
 
       - name: Gate 4 — MCP Streamable HTTP smoke check
         env:
-          GATEWAY_API_KEY: ${{ env.EVAL_RAW_KEY }}
+          GATEWAY_API_KEY: ${{ steps.ci_keys.outputs.eval_raw_key }}
         run: ./target/release/gw-cli mcp-smoke
 
       - name: Gate 5 — Load-test smoke check
         env:
-          GATEWAY_API_KEY: ${{ env.EVAL_RAW_KEY }}
+          GATEWAY_API_KEY: ${{ steps.ci_keys.outputs.eval_raw_key }}
         run: ./target/release/gw-cli load-test --mode health-models --vus 10 --requests 40
 
       - name: Cleanup temporary keys and purge cache
         if: always()
+        env:
+          GATEWAY_ADMIN_TOKEN: ${{ secrets.STAGING_ADMIN_TOKEN }}
+          EVAL_KEY_ID: ${{ steps.ci_keys.outputs.eval_key_id }}
+          BURST_KEY_ID: ${{ steps.ci_keys.outputs.burst_key_id }}
         run: |
           set -euo pipefail
-          if [ -n "${GATEWAY_URL:-}" ] && [ -n "${GATEWAY_ADMIN_TOKEN:-}" ]; then
-            for key_id in "${EVAL_KEY_ID:-}" "${BURST_KEY_ID:-}"; do
-              if [ -n "$key_id" ]; then
-                curl -fsS -K <(printf 'header = "Authorization: Bearer %s"\n' "$GATEWAY_ADMIN_TOKEN") \
-                  -X DELETE "${GATEWAY_URL%/}/admin/keys/${key_id}" >/dev/null || true
+          cleanup_failed=0
+          if [ -z "${GATEWAY_URL:-}" ] || [ -z "${GATEWAY_ADMIN_TOKEN:-}" ]; then
+            echo "::error::GATEWAY_URL and GATEWAY_ADMIN_TOKEN are required for cleanup."
+            exit 1
+          fi
+          if [ ! -x ./target/release/gw-cli ]; then
+            echo "::error::./target/release/gw-cli is missing or not executable during cleanup."
+            exit 1
+          fi
+          for key_id in "${EVAL_KEY_ID:-}" "${BURST_KEY_ID:-}"; do
+            if [ -n "$key_id" ]; then
+              if ! ./target/release/gw-cli key revoke "$key_id"; then
+                echo "::error::Failed to revoke temporary CI key ${key_id}"
+                cleanup_failed=1
               fi
-            done
-            if [ -x ./target/release/gw-cli ]; then
-              ./target/release/gw-cli cache purge --vectorize >/dev/null || true
             fi
+          done
+          if ! ./target/release/gw-cli cache purge --vectorize; then
+            echo "::error::Failed to purge staging vectorize cache during cleanup"
+            cleanup_failed=1
+          fi
+          if [ "$cleanup_failed" -ne 0 ]; then
+            exit 1
           fi
 
   promote-production:
@@ -170,21 +191,92 @@ jobs:
     needs: staging-eval-and-burst-gate
     runs-on: ubuntu-latest
     environment: production
-    if: github.event_name == 'workflow_dispatch' && inputs.deploy_production == true
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy_production == true && github.ref == 'refs/heads/main'
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Fail fast if production D1 database ID is unprovisioned
+      - name: Fail fast if production D1/Vectorize bindings are unprovisioned or invalid
         run: |
           set -euo pipefail
-          if grep -q "production-placeholder-database-id" worker/wrangler.jsonc; then
-            echo "::error::worker/wrangler.jsonc still contains 'production-placeholder-database-id'. Provision production bindings first."
-            exit 1
-          fi
+          python3 - <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          raw = Path("worker/wrangler.jsonc").read_text(encoding="utf-8")
+
+          def strip_jsonc_comments(text: str) -> str:
+              out = []
+              in_string = False
+              escaped = False
+              i = 0
+              n = len(text)
+              while i < n:
+                  ch = text[i]
+                  if in_string:
+                      out.append(ch)
+                      if escaped:
+                          escaped = False
+                      elif ch == "\\":
+                          escaped = True
+                      elif ch == '"':
+                          in_string = False
+                      i += 1
+                      continue
+                  if ch == '"':
+                      in_string = True
+                      out.append(ch)
+                      i += 1
+                      continue
+                  if ch == "/" and i + 1 < n and text[i + 1] == "/":
+                      i += 2
+                      while i < n and text[i] not in ("\r", "\n"):
+                          i += 1
+                      continue
+                  if ch == "/" and i + 1 < n and text[i + 1] == "*":
+                      i += 2
+                      while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                          i += 1
+                      i += 2
+                      continue
+                  out.append(ch)
+                  i += 1
+              return "".join(out)
+
+          cfg = json.loads(strip_jsonc_comments(raw))
+          envs = cfg.get("env", {})
+          prod = envs.get("production", {})
+          staging = envs.get("staging", {})
+
+          prod_d1 = (prod.get("d1_databases") or [{}])[0].get("database_id", "")
+          staging_d1 = (staging.get("d1_databases") or [{}])[0].get("database_id", "")
+          uuid_re = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+
+          if not uuid_re.match(prod_d1) or prod_d1 == "local-dev-database-id" or prod_d1 == staging_d1:
+              print(
+                  f"::error::Invalid env.production.d1_databases[0].database_id ({prod_d1!r}); "
+                  f"expected a provisioned UUID distinct from staging ({staging_d1!r}).",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          prod_vec = (prod.get("vectorize") or [{}])[0].get("index_name", "")
+          staging_vec = (staging.get("vectorize") or [{}])[0].get("index_name", "")
+          if not prod_vec or prod_vec == staging_vec:
+              print(
+                  f"::error::Invalid env.production.vectorize[0].index_name ({prod_vec!r}); "
+                  f"expected a non-empty name distinct from staging ({staging_vec!r}).",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          print(f"Verified production bindings: d1={prod_d1}, vectorize={prod_vec}")
+          PY
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
@@ -207,8 +299,8 @@ jobs:
           set -euo pipefail
           cd worker
           npm ci
-          npx wrangler d1 migrations apply DB --remote --env production
-          npx wrangler deploy --env production
+          npx --no-install wrangler d1 migrations apply DB --remote --env production --force
+          npx --no-install wrangler deploy --env production
 
       - name: Verify production /health returns 200
         env:
@@ -221,4 +313,12 @@ jobs:
           fi
           status=$(curl -sS -o /tmp/prod-health.json -w '%{http_code}' --retry 3 --retry-delay 2 "${PRODUCTION_GATEWAY_URL%/}/health")
           test "$status" = "200"
-          cat /tmp/prod-health.json
+          python3 - <<'PY'
+          import json, sys
+          with open("/tmp/prod-health.json", encoding="utf-8") as fh:
+              data = json.load(fh)
+          if data.get("status") != "ok":
+              print(f"::error::Production /health returned unexpected payload: {data}", file=sys.stderr)
+              sys.exit(1)
+          print(json.dumps(data))
+          PY

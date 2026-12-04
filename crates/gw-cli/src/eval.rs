@@ -193,8 +193,26 @@ fn write_jsonl_lines(path: &Path, lines: &[String]) -> Result<()> {
 fn read_baseline_file(path: &Path) -> Result<BaselineMetrics> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read baseline file {}", path.display()))?;
-    serde_json::from_str(&raw)
-        .with_context(|| format!("failed to parse baseline JSON {}", path.display()))
+    let baseline: BaselineMetrics = serde_json::from_str(&raw)
+        .with_context(|| format!("failed to parse baseline JSON {}", path.display()))?;
+    if !baseline.p95_ttft_ms.is_finite() || baseline.p95_ttft_ms <= 0.0 {
+        bail!(
+            "baseline file {} has invalid p95_ttft_ms ({}); expected finite value > 0",
+            path.display(),
+            baseline.p95_ttft_ms
+        );
+    }
+    if !baseline.teacher_field_f1.is_finite()
+        || baseline.teacher_field_f1 <= 0.0
+        || baseline.teacher_field_f1 > 1.0
+    {
+        bail!(
+            "baseline file {} has invalid teacher_field_f1 ({}); expected finite value in (0.0, 1.0]",
+            path.display(),
+            baseline.teacher_field_f1
+        );
+    }
+    Ok(baseline)
 }
 
 fn scrub_json_field(obj: &mut Map<String, Value>, key: &str) -> Result<()> {
@@ -1435,5 +1453,45 @@ mod tests {
             sanitize_url_for_error("http://user:pass@[bad/path?tok=1#f"),
             "http://[bad/path"
         );
+    }
+
+    #[test]
+    fn read_baseline_file_validates_bounds() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("gw_eval_baseline_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let valid_path = dir.join("valid.json");
+        std::fs::write(
+            &valid_path,
+            r#"{"teacher_field_f1": 0.92, "p95_ttft_ms": 420.5}"#,
+        )
+        .unwrap();
+        let parsed = read_baseline_file(&valid_path).expect("valid baseline");
+        assert_eq!(parsed.teacher_field_f1, 0.92);
+        assert_eq!(parsed.p95_ttft_ms, 420.5);
+
+        for (idx, payload) in [
+            r#"{"teacher_field_f1": 0.9, "p95_ttft_ms": 0.0}"#,
+            r#"{"teacher_field_f1": 0.9, "p95_ttft_ms": -10.0}"#,
+            r#"{"teacher_field_f1": 0.0, "p95_ttft_ms": 100.0}"#,
+            r#"{"teacher_field_f1": -0.2, "p95_ttft_ms": 100.0}"#,
+            r#"{"teacher_field_f1": 1.05, "p95_ttft_ms": 100.0}"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bad_path = dir.join(format!("bad_{idx}.json"));
+            std::fs::write(&bad_path, payload).unwrap();
+            assert!(
+                read_baseline_file(&bad_path).is_err(),
+                "expected '{payload}' to fail validation"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

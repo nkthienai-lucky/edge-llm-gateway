@@ -29,18 +29,25 @@ const MIXED_SLEEP_MS = parseNonNegativeInt(__ENV.MIXED_SLEEP_MS, 0);
 
 export const gwTtftMs = new Trend('gw_ttft_ms', true);
 export const gwCacheHitTtftMs = new Trend('gw_cache_hit_ttft_ms', true);
+export const gwMissTtftMs = new Trend('gw_miss_ttft_ms', true);
 export const gwCacheHitsTotal = new Counter('gw_cache_hits_total');
 export const gwError1102Total = new Counter('gw_error_1102_total');
+
+const thresholds = {
+  http_req_failed: ['rate<0.02'],
+  gw_error_1102_total: ['count==0'],
+  gw_ttft_ms: [`p(95)<${MAX_P95_MS}`],
+};
+if (MODE === 'mixed') {
+  thresholds.gw_cache_hit_ttft_ms = ['p(95)<80'];
+  thresholds.gw_cache_hits_total = ['count>0'];
+  thresholds.gw_miss_ttft_ms = [`p(95)<${MAX_P95_MS}`];
+}
 
 export const options = {
   vus: VUS,
   duration: DURATION,
-  thresholds: {
-    http_req_failed: ['rate<0.02'],
-    gw_error_1102_total: ['count==0'],
-    gw_cache_hit_ttft_ms: ['p(95)<80'],
-    gw_ttft_ms: [`p(95)<${MAX_P95_MS}`],
-  },
+  thresholds,
 };
 
 function getHeaderIgnoreCase(headers, targetName) {
@@ -57,9 +64,19 @@ function getHeaderIgnoreCase(headers, targetName) {
   return '';
 }
 
-function recordGatewayMetrics(res) {
+function isError1102(status, bodyText) {
+  if (status < 400 || typeof bodyText !== 'string' || bodyText.length === 0) {
+    return false;
+  }
+  const bounded = bodyText.slice(0, 8192).replace(/"request_id"\s*:\s*"[^"]*"/g, '');
+  return /(?:error\s*code:\s*1102|\bexceededCpu\b|worker\s+exceeded\s+cpu|"code"\s*:\s*1102)/i.test(
+    bounded,
+  );
+}
+
+function recordGatewayMetrics(res, isChatCompletion = false) {
   const bodyText = typeof res.body === 'string' ? res.body : '';
-  if (res.status >= 400 && /1102|exceededCpu/i.test(bodyText)) {
+  if (isError1102(res.status, bodyText)) {
     gwError1102Total.add(1);
   }
 
@@ -82,6 +99,11 @@ function recordGatewayMetrics(res) {
   if (cacheStatus === 'HIT-L1' || cacheStatus === 'HIT-L2') {
     gwCacheHitsTotal.add(1);
     gwCacheHitTtftMs.add(ttftMs);
+  } else if (
+    isChatCompletion &&
+    (cacheStatus === 'MISS' || cacheStatus === 'BYPASS')
+  ) {
+    gwMissTtftMs.add(ttftMs);
   }
 }
 
@@ -165,6 +187,20 @@ export function setup() {
     throw new Error(`Gateway /health check failed in setup(): HTTP ${healthRes.status}`);
   }
 
+  if (MODE === 'health-models') {
+    const modelsProbeRes = http.get(`${GATEWAY_URL}/v1/models`, {
+      headers: {
+        Authorization: `Bearer ${GATEWAY_API_KEY}`,
+      },
+      tags: { endpoint: 'models_setup' },
+    });
+    if (modelsProbeRes.status !== 200) {
+      throw new Error(
+        `Gateway /v1/models probe failed in setup(): HTTP ${modelsProbeRes.status}`,
+      );
+    }
+  }
+
   // Prime L1 exact cache once before VUs start so 40% cache-hit slice measures HIT-L1/HIT-L2.
   if (MODE === 'mixed') {
     const warmupRes = http.post(
@@ -178,7 +214,13 @@ export function setup() {
     if (warmupRes.status === 401 || warmupRes.status === 403) {
       throw new Error(`Warmup auth failed in setup(): HTTP ${warmupRes.status}`);
     }
-    recordGatewayMetrics(warmupRes);
+    if (warmupRes.status !== 200) {
+      console.warn(
+        `[k6] Cache warmup returned HTTP ${warmupRes.status}; skipping warmup metrics`,
+      );
+    } else {
+      recordGatewayMetrics(warmupRes, true);
+    }
   }
 
   return {
@@ -239,9 +281,11 @@ function runMixedTraffic() {
         tags: { slice: 'cache_hit' },
       },
     );
-    recordGatewayMetrics(res);
+    recordGatewayMetrics(res, true);
     check(res, {
       'cache-hit chat returns 200': (r) => r.status === 200,
+      'cache-hit chat includes X-GW-Cache-Status': (r) =>
+        getHeaderIgnoreCase(r.headers, 'x-gw-cache-status').trim() !== '',
     });
   } else if (roll < 0.90) {
     // 50%: Streaming SSE chat completion
@@ -261,7 +305,7 @@ function runMixedTraffic() {
       headers: buildAuthHeaders(GATEWAY_API_KEY, { 'X-GW-Cache': 'bypass' }),
       tags: { slice: 'sse_chat' },
     });
-    recordGatewayMetrics(res);
+    recordGatewayMetrics(res, true);
     check(res, {
       'sse chat returns 200': (r) => r.status === 200,
       'sse chat contains stream frames': (r) =>
@@ -277,9 +321,17 @@ function runMixedTraffic() {
         tags: { slice: 'structured_json' },
       },
     );
-    recordGatewayMetrics(res);
+    recordGatewayMetrics(res, true);
     check(res, {
       'structured json_schema returns 200': (r) => r.status === 200,
+      'structured json_schema returns valid choices JSON': (r) => {
+        try {
+          const parsed = JSON.parse(r.body);
+          return Boolean(parsed && Array.isArray(parsed.choices));
+        } catch (_err) {
+          return false;
+        }
+      },
     });
   }
 }

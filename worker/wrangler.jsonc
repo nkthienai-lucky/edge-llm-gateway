@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "edge-llm-gateway",
+  "name": "edge-llm-gateway-dev",
   "main": "src/index.ts",
   "compatibility_date": "2026-03-10",
   // Required for fetch(..., { redirect: "error" }) to block upstream 301/302 redirects
@@ -14,7 +14,7 @@
     "not_found_handling": "single-page-application"
   },
   "ai": { "binding": "AI" },
-  "vectorize": [{ "binding": "VEC", "index_name": "gw-semantic-cache" }],
+  "vectorize": [{ "binding": "VEC", "index_name": "gw-semantic-cache-dev" }],
   "d1_databases": [
     {
       "binding": "DB",
@@ -43,6 +43,7 @@
   },
   "env": {
     "staging": {
+      "name": "edge-llm-gateway-staging",
       "observability": { "enabled": true },
       "placement": { "region": "gcp:asia-southeast1" },
       "ai": { "binding": "AI" },

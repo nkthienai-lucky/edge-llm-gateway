@@ -1,13 +1,19 @@
 # Grafana Unified Alerting provisioning rules for Edge LLM Gateway.
 # Prometheus/Loki metric & label names match worker/src/llmops.ts and ops/grafana-dashboard.json:
 #   Metrics: gw_requests_total, gw_ttft_ms, gw_cache_hits_total,
-#            gw_provider_failovers_total, gw_rate_limit_429_total
-#   Labels:  gw_route, gw_provider, gw_cache_status, http_status_code
+#            gw_provider_failovers_total, gw_rate_limit_429_total,
+#            gw_canary_attempts_total
+#   Labels:  gw_route, gw_provider, gw_cache_status, gw_outcome, http_status_code
+#
+# Provisioning & OTLP temporality notes:
+#   - Set GRAFANA_PROMETHEUS_UID in Grafana's environment when provisioning ($__env{GRAFANA_PROMETHEUS_UID}).
+#   - Stateless Workers emit OTLP DELTA monotonic sums (aggregationTemporality: 1); route OTLP
+#     through Grafana Alloy / OTel Collector (`deltatocumulative` processor) before Grafana Cloud Mimir.
 #
 # Edge Worker CPU Time Alert (docs/07 §1 & §2.2):
 #   Configured directly in Cloudflare Workers Observability (not emitted by worker/src/llmops.ts):
 #   - Trigger: Cloudflare Worker CPU time P90 >= 8ms over 5m, or any outcome == "exceededCpu" (Error 1102)
-#   - Runbook: docs/08-RUNBOOKS-AND-INCIDENTS.md#rb-02
+#   - Runbook: docs/08-RUNBOOKS-AND-INCIDENTS.md#rb-02-cloudflare-workers-free-chạm-trần-10-ms-cpu-error-1102
 
 apiVersion: 1
 
@@ -25,7 +31,7 @@ groups:
             relativeTimeRange:
               from: 300
               to: 0
-            datasourceUid: ${DS_PROMETHEUS}
+            datasourceUid: $__env{GRAFANA_PROMETHEUS_UID}
             model:
               expr: 'sum(rate(gw_requests_total{http_status_code=~"5.."}[5m])) / clamp_min(sum(rate(gw_requests_total[5m])), 1e-9)'
               instant: true
@@ -55,11 +61,11 @@ groups:
                     type: gt
               refId: C
         noDataState: OK
-        execErrState: Alerting
+        execErrState: Error
         for: 5m
         annotations:
           summary: "Edge LLM Gateway 5xx error rate exceeded 2% over 5m"
-          runbook: "docs/08-RUNBOOKS-AND-INCIDENTS.md#rb-01"
+          runbook: "docs/08-RUNBOOKS-AND-INCIDENTS.md#rb-01-bão-429-too-many-requests--chạm-8000-tpm-từ-groq--gemini--mistral"
         labels:
           severity: critical
           service: edge-llm-gateway
@@ -73,9 +79,9 @@ groups:
             relativeTimeRange:
               from: 600
               to: 0
-            datasourceUid: ${DS_PROMETHEUS}
+            datasourceUid: $__env{GRAFANA_PROMETHEUS_UID}
             model:
-              expr: 'max by (gw_provider) (quantile_over_time(0.95, gw_ttft_ms{gw_cache_status=~"MISS|BYPASS"}[10m]))'
+              expr: 'max by (gw_provider) (quantile_over_time(0.95, gw_ttft_ms{gw_cache_status="MISS",gw_route="auto:fastest"}[10m]))'
               instant: true
               refId: A
           - refId: B
@@ -103,11 +109,11 @@ groups:
                     type: gt
               refId: C
         noDataState: OK
-        execErrState: Alerting
+        execErrState: Error
         for: 10m
         annotations:
-          summary: "Upstream TTFT P95 exceeded 2500ms for 10m (gw_ttft_ms MISS|BYPASS)"
-          runbook: "docs/08-RUNBOOKS-AND-INCIDENTS.md#rb-01"
+          summary: "Upstream TTFT P95 exceeded 2500ms for 10m (auto:fastest MISS)"
+          runbook: "docs/08-RUNBOOKS-AND-INCIDENTS.md#rb-02-cloudflare-workers-free-chạm-trần-10-ms-cpu-error-1102"
         labels:
           severity: warning
           service: edge-llm-gateway
@@ -121,7 +127,7 @@ groups:
             relativeTimeRange:
               from: 300
               to: 0
-            datasourceUid: ${DS_PROMETHEUS}
+            datasourceUid: $__env{GRAFANA_PROMETHEUS_UID}
             model:
               expr: 'max by (gw_cache_status) (quantile_over_time(0.95, gw_ttft_ms{gw_cache_status=~"HIT-L1|HIT-L2"}[5m]))'
               instant: true
@@ -151,11 +157,11 @@ groups:
                     type: gt
               refId: C
         noDataState: OK
-        execErrState: Alerting
+        execErrState: Error
         for: 5m
         annotations:
           summary: "L1/L2 cache hit P95 latency exceeded 200ms over 5m"
-          runbook: "docs/08-RUNBOOKS-AND-INCIDENTS.md#rb-03"
+          runbook: "docs/08-RUNBOOKS-AND-INCIDENTS.md#rb-03-nhiễm-độc-cache-cache-poisoning--trả-sai-câu-trả-lời-cũ"
         labels:
           severity: warning
           service: edge-llm-gateway
@@ -169,9 +175,9 @@ groups:
             relativeTimeRange:
               from: 900
               to: 0
-            datasourceUid: ${DS_PROMETHEUS}
+            datasourceUid: $__env{GRAFANA_PROMETHEUS_UID}
             model:
-              expr: 'sum by (gw_provider) (rate(gw_requests_total{gw_route=~"auto:distilled|explicit",http_status_code="200"}[15m])) / clamp_min(sum by (gw_provider) (rate(gw_requests_total{gw_route=~"auto:distilled|explicit"}[15m])), 1e-9) or (0 * sum by (gw_provider) (rate(gw_requests_total{gw_route=~"auto:distilled|explicit"}[15m])))'
+              expr: 'sum by (gw_provider) (rate(gw_canary_attempts_total{gw_outcome="ok"}[15m])) / clamp_min(sum by (gw_provider) (rate(gw_canary_attempts_total[15m])), 1e-9) or (0 * sum by (gw_provider) (rate(gw_canary_attempts_total[15m])))'
               instant: true
               refId: A
           - refId: B
@@ -199,11 +205,11 @@ groups:
                     type: lt
               refId: C
         noDataState: OK
-        execErrState: Alerting
+        execErrState: Error
         for: 15m
         annotations:
-          summary: "Canary / distilled route HTTP 200 availability fell below 92% over 15m; trigger canary rollback"
-          runbook: "docs/08-RUNBOOKS-AND-INCIDENTS.md#rb-04"
+          summary: "Canary / distilled attempt availability (ok vs schema_invalid/error) fell below 92% over 15m; trigger canary rollback"
+          runbook: "docs/08-RUNBOOKS-AND-INCIDENTS.md#rb-04-tụt-chất-lượng-sau-khi-đổi-prompt-hoặc-promote-student-lora-rollback"
         labels:
           severity: critical
           service: edge-llm-gateway
@@ -217,7 +223,7 @@ groups:
             relativeTimeRange:
               from: 300
               to: 0
-            datasourceUid: ${DS_PROMETHEUS}
+            datasourceUid: $__env{GRAFANA_PROMETHEUS_UID}
             model:
               expr: 'sum(rate(gw_provider_failovers_total[5m])) / clamp_min(sum(rate(gw_requests_total[5m])), 1e-9)'
               instant: true
@@ -247,11 +253,11 @@ groups:
                     type: gt
               refId: C
         noDataState: OK
-        execErrState: Alerting
+        execErrState: Error
         for: 5m
         annotations:
           summary: "Provider failover ratio exceeded 30% of requests over 5m"
-          runbook: "docs/08-RUNBOOKS-AND-INCIDENTS.md#rb-01"
+          runbook: "docs/08-RUNBOOKS-AND-INCIDENTS.md#rb-01-bão-429-too-many-requests--chạm-8000-tpm-từ-groq--gemini--mistral"
         labels:
           severity: warning
           service: edge-llm-gateway
@@ -265,7 +271,7 @@ groups:
             relativeTimeRange:
               from: 300
               to: 0
-            datasourceUid: ${DS_PROMETHEUS}
+            datasourceUid: $__env{GRAFANA_PROMETHEUS_UID}
             model:
               expr: 'sum by (gw_route) (increase(gw_rate_limit_429_total[5m]))'
               instant: true
@@ -295,11 +301,11 @@ groups:
                     type: gt
               refId: C
         noDataState: OK
-        execErrState: Alerting
+        execErrState: Error
         for: 2m
         annotations:
           summary: "Burst of HTTP 429 rate-limit rejections (> 50 in 5m)"
-          runbook: "docs/08-RUNBOOKS-AND-INCIDENTS.md#rb-01"
+          runbook: "docs/08-RUNBOOKS-AND-INCIDENTS.md#rb-01-bão-429-too-many-requests--chạm-8000-tpm-từ-groq--gemini--mistral"
         labels:
           severity: warning
           service: edge-llm-gateway

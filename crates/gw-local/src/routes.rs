@@ -1187,6 +1187,122 @@ async fn handle_create_prompt(
     ))
 }
 
+pub async fn route_admin_prompt_by_id(
+    State(state): State<Arc<AppState>>,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    Path(prompt_id): Path<String>,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let res = if method == Method::PATCH {
+        handle_patch_prompt(&state, &prompt_id, &headers, body).await
+    } else {
+        Err(GatewayError::method_not_allowed(format!(
+            "Method {method} is not allowed on /admin/prompts/:id."
+        )))
+    };
+    respond(res, &request_id)
+}
+
+async fn handle_patch_prompt(
+    state: &AppState,
+    prompt_id: &str,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<Response, GatewayError> {
+    let raw = read_bounded_json(headers, body, state.config.max_request_bytes).await?;
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| GatewayError::bad_request("Request body must be a JSON object."))?;
+
+    if obj.is_empty() {
+        return Err(GatewayError::bad_request(
+            "PATCH requires field 'is_active'.",
+        ));
+    }
+    let unknown_keys: Vec<String> = obj
+        .keys()
+        .filter(|key| key.as_str() != "is_active")
+        .cloned()
+        .collect();
+    if !unknown_keys.is_empty() {
+        return Err(GatewayError::bad_request(format!(
+            "Unsupported mutable field(s) on /admin/prompts/:id: {}. Only 'is_active' may be updated.",
+            unknown_keys.join(", ")
+        )));
+    }
+
+    let is_active = obj
+        .get("is_active")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| GatewayError::bad_request("Field 'is_active' must be a boolean."))?;
+
+    struct PromptRow {
+        id: String,
+        slug: String,
+        version: i64,
+        system_template: String,
+        raw_schema: Option<String>,
+        default_route: String,
+        created_at: i64,
+    }
+
+    let updated = state.db.with_conn_gw(|conn| {
+        let existing: Option<PromptRow> = conn
+            .query_row(
+                "SELECT id, slug, version, system_template, json_schema, default_route, created_at
+                 FROM prompts
+                 WHERE id = ?1
+                 LIMIT 1",
+                params![prompt_id],
+                |r| {
+                    Ok(PromptRow {
+                        id: r.get(0)?,
+                        slug: r.get(1)?,
+                        version: r.get(2)?,
+                        system_template: r.get(3)?,
+                        raw_schema: r.get(4)?,
+                        default_route: r.get(5)?,
+                        created_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|_| GatewayError::internal("Failed to query prompt."))?;
+
+        let Some(row) = existing else {
+            return Err(GatewayError::not_found("Prompt not found."));
+        };
+
+        conn.execute(
+            "UPDATE prompts SET is_active = ?1 WHERE id = ?2",
+            params![if is_active { 1 } else { 0 }, prompt_id],
+        )
+        .map_err(|_| GatewayError::internal("Failed to update prompt."))?;
+
+        let parsed_schema = row
+            .raw_schema
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(|v| v.is_object());
+
+        Ok(json!({
+            "id": row.id,
+            "slug": row.slug,
+            "version": row.version,
+            "prompt_ref": format!("{}@v{}", row.slug, row.version),
+            "system_template": row.system_template,
+            "json_schema": parsed_schema,
+            "default_route": row.default_route,
+            "is_active": is_active,
+            "created_at": row.created_at,
+        }))
+    })?;
+
+    Ok(json_ok(StatusCode::OK, updated))
+}
+
 pub async fn route_v1_models(
     State(state): State<Arc<AppState>>,
     Extension(RequestId(request_id)): Extension<RequestId>,

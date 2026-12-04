@@ -6,13 +6,14 @@ use axum::Router;
 use axum::extract::{Path, Query};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect};
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use clap::Parser;
 use gw_cli::control::{
     CacheCommands, CachePurgeConfig, Cli, Commands, ExperimentAction, ExperimentRollbackConfig,
     FlywheelCommands, KeyCommands, ModelCommands, PromptCommands, PromptListConfig,
     PromptPushConfig, PromptRollbackConfig, execute_command, parse_prompt_version, run_cache_purge,
-    run_experiment_rollback, run_mcp_smoke, run_prompt_list, run_prompt_push, run_prompt_rollback,
+    run_experiment_rollback, run_key_create, run_key_revoke, run_mcp_smoke, run_prompt_list,
+    run_prompt_push, run_prompt_rollback,
 };
 use gw_cli::eval::ModelTargetStatus;
 use gw_cli::load_test::LoadTestMode;
@@ -1174,6 +1175,7 @@ fn parses_m4_subcommands_and_version_parser() {
             route,
             timeout_secs,
             max_error_rate,
+            max_429_rate,
             max_p95_ms,
             fail_on_1102,
         } => {
@@ -1185,6 +1187,7 @@ fn parses_m4_subcommands_and_version_parser() {
             assert_eq!(route, "auto:fastest");
             assert!((timeout_secs - 30.0).abs() < 1e-9);
             assert!((max_error_rate - 0.02).abs() < 1e-9);
+            assert!((max_429_rate - 0.0).abs() < 1e-9);
             assert_eq!(max_p95_ms, None);
             assert!(fail_on_1102);
         }
@@ -1200,6 +1203,8 @@ fn parses_m4_subcommands_and_version_parser() {
         "4",
         "--requests",
         "20",
+        "--max-429-rate",
+        "0.25",
         "--max-p95-ms",
         "250.5",
         "--fail-on-1102",
@@ -1211,6 +1216,7 @@ fn parses_m4_subcommands_and_version_parser() {
             mode,
             vus,
             requests,
+            max_429_rate,
             max_p95_ms,
             fail_on_1102,
             ..
@@ -1218,6 +1224,7 @@ fn parses_m4_subcommands_and_version_parser() {
             assert_eq!(mode, LoadTestMode::HealthModels);
             assert_eq!(vus, 4);
             assert_eq!(requests, 20);
+            assert!((max_429_rate - 0.25).abs() < 1e-9);
             assert_eq!(max_p95_ms, Some(250.5));
             assert!(!fail_on_1102);
         }
@@ -1386,19 +1393,69 @@ async fn prompt_rollback_activates_target_before_deactivating_others_and_is_idem
 async fn prompt_rollback_works_listing_against_gw_local_and_rejects_unknown_version() {
     let (base_url, db_path) = spawn_local_gateway("prompt_rb_gw_local").await;
     let client = reqwest::Client::new();
-    let create_res = client
+    let v1_res = client
         .post(format!("{base_url}/admin/prompts"))
         .bearer_auth(ADMIN_TOKEN)
         .json(&json!({
             "slug": "rb-local",
             "system_template": "hello v1",
             "version": 1,
+            "is_active": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v1_res.status(), StatusCode::CREATED);
+    let v1_json: Value = v1_res.json().await.unwrap();
+    let v1_id = v1_json["id"].as_str().unwrap().to_string();
+
+    let v2_res = client
+        .post(format!("{base_url}/admin/prompts"))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "slug": "rb-local",
+            "system_template": "hello v2",
+            "version": 2,
             "is_active": true
         }))
         .send()
         .await
         .unwrap();
-    assert_eq!(create_res.status(), StatusCode::CREATED);
+    assert_eq!(v2_res.status(), StatusCode::CREATED);
+    let v2_json: Value = v2_res.json().await.unwrap();
+    let v2_id = v2_json["id"].as_str().unwrap().to_string();
+
+    let rb_out = run_prompt_rollback(&PromptRollbackConfig {
+        url: base_url.clone(),
+        admin_token: ADMIN_TOKEN.to_string(),
+        slug: "rb-local".to_string(),
+        to: "v1".to_string(),
+    })
+    .await
+    .expect("real rollback against gw-local succeeds");
+    assert!(rb_out.success, "rollback failed: {}", rb_out.stderr);
+    let rb_summary: Value = serde_json::from_str(&rb_out.stdout).unwrap();
+    assert_eq!(rb_summary["ok"], true);
+    assert_eq!(rb_summary["activated_id"], v1_id);
+    assert_eq!(rb_summary["deactivated_ids"], json!([v2_id]));
+
+    let list_json: Value = client
+        .get(format!(
+            "{base_url}/admin/prompts?slug=rb-local&active_only=false"
+        ))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let prompts = list_json["prompts"].as_array().unwrap();
+    assert_eq!(prompts.len(), 2);
+    let v1_entry = prompts.iter().find(|p| p["version"] == 1).unwrap();
+    let v2_entry = prompts.iter().find(|p| p["version"] == 2).unwrap();
+    assert_eq!(v1_entry["is_active"], true);
+    assert_eq!(v2_entry["is_active"], false);
 
     let err = run_prompt_rollback(&PromptRollbackConfig {
         url: base_url,
@@ -1409,6 +1466,230 @@ async fn prompt_rollback_works_listing_against_gw_local_and_rejects_unknown_vers
     .await
     .unwrap_err();
     assert!(format!("{err:#}").contains("rb-local@v42"));
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[tokio::test]
+async fn prompt_rollback_retries_deactivation_and_reports_partial_failure() {
+    let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls_patch = Arc::clone(&calls);
+    let v3_attempts = Arc::new(AtomicUsize::new(0));
+    let v3_attempts_clone = Arc::clone(&v3_attempts);
+    let v4_attempts = Arc::new(AtomicUsize::new(0));
+    let v4_attempts_clone = Arc::clone(&v4_attempts);
+
+    let app = Router::new()
+        .route(
+            "/admin/prompts",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "prompts": [
+                            { "id": "prm_v1", "slug": "partial-rb", "version": 1, "is_active": false },
+                            { "id": "prm_v2", "slug": "partial-rb", "version": 2, "is_active": true },
+                            { "id": "prm_v3", "slug": "partial-rb", "version": 3, "is_active": true },
+                            { "id": "prm_v4", "slug": "partial-rb", "version": 4, "is_active": true }
+                        ]
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/admin/prompts/{id}",
+            patch(
+                move |Path(id): Path<String>, axum::Json(body): axum::Json<Value>| {
+                    let calls = Arc::clone(&calls_patch);
+                    let v3_att = Arc::clone(&v3_attempts_clone);
+                    let v4_att = Arc::clone(&v4_attempts_clone);
+                    async move {
+                        calls.lock().unwrap().push((id.clone(), body.clone()));
+                        if id == "prm_v3" {
+                            let n = v3_att.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                return (
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    "transient 503 during v3 deactivation",
+                                )
+                                    .into_response();
+                            }
+                        }
+                        if id == "prm_v4" {
+                            v4_att.fetch_add(1, Ordering::SeqCst);
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("db failure with secret {ADMIN_TOKEN}"),
+                            )
+                                .into_response();
+                        }
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({ "id": id, "is_active": body["is_active"] })),
+                        )
+                            .into_response()
+                    }
+                },
+            ),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let out = run_prompt_rollback(&PromptRollbackConfig {
+        url: format!("http://{addr}"),
+        admin_token: ADMIN_TOKEN.to_string(),
+        slug: "partial-rb".to_string(),
+        to: "v1".to_string(),
+    })
+    .await
+    .expect("partial failure returns CommandOutcome");
+
+    assert!(!out.success, "expected exit code 1 (success=false)");
+    assert!(!out.stdout.contains(ADMIN_TOKEN));
+    assert!(!out.stderr.contains(ADMIN_TOKEN));
+    assert_eq!(v3_attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(v4_attempts.load(Ordering::SeqCst), 2);
+
+    let summary: Value = serde_json::from_str(&out.stdout).expect("structured JSON stdout");
+    assert_eq!(summary["ok"], false);
+    assert_eq!(summary["slug"], "partial-rb");
+    assert_eq!(summary["target_version"], 1);
+    assert_eq!(summary["activated_id"], "prm_v1");
+    assert_eq!(summary["deactivated_ids"], json!(["prm_v2", "prm_v3"]));
+    assert_eq!(
+        summary["warning"],
+        "higher prompt versions remain active and take precedence via ORDER BY version DESC"
+    );
+    let failed = summary["failed_deactivations"].as_array().unwrap();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["id"], "prm_v4");
+    assert!(failed[0]["error"].as_str().unwrap().contains("[REDACTED]"));
+}
+
+#[tokio::test]
+async fn key_revoke_succeeds_validates_id_and_scrubs_errors() {
+    let cli = Cli::try_parse_from([
+        "gw-cli",
+        "key",
+        "revoke",
+        "key_abc123",
+        "--url",
+        "http://127.0.0.1:8787",
+        "--admin-token",
+        "adm_tok",
+    ])
+    .expect("parse key revoke");
+    match cli.command {
+        Commands::Key {
+            command:
+                KeyCommands::Revoke {
+                    id,
+                    url,
+                    admin_token,
+                },
+        } => {
+            assert_eq!(id, "key_abc123");
+            assert_eq!(url, "http://127.0.0.1:8787");
+            assert_eq!(admin_token, "adm_tok");
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    // 1. End-to-end against gw-local
+    let (base_url, db_path) = spawn_local_gateway("key_revoke_local").await;
+    let create_out = run_key_create(&base_url, ADMIN_TOKEN, "temp-key", 10, 100, 1000, None)
+        .await
+        .unwrap();
+    assert!(create_out.success);
+    let created: Value = serde_json::from_str(&create_out.stdout).unwrap();
+    let key_id = created["id"].as_str().unwrap().to_string();
+    let raw_key = created["raw_key"].as_str().unwrap().to_string();
+
+    let revoke_out = execute_command(Commands::Key {
+        command: KeyCommands::Revoke {
+            id: key_id.clone(),
+            url: base_url.clone(),
+            admin_token: ADMIN_TOKEN.to_string(),
+        },
+    })
+    .await
+    .unwrap();
+    assert!(revoke_out.success, "revoke failed: {}", revoke_out.stderr);
+    let revoke_json: Value = serde_json::from_str(&revoke_out.stdout).unwrap();
+    assert_eq!(revoke_json["ok"], true);
+    assert_eq!(revoke_json["id"], key_id);
+    assert_eq!(revoke_json["status"], 200);
+    assert_eq!(revoke_json["response"]["revoked"], true);
+    assert_eq!(revoke_json["response"]["is_active"], false);
+
+    // Revoked key is rejected on /v1/models
+    let client = reqwest::Client::new();
+    let models_res = client
+        .get(format!("{base_url}/v1/models"))
+        .bearer_auth(&raw_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(models_res.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Invalid path segments rejected before HTTP
+    for bad_id in ["", " ", "..", "a/b", "key%2f1", "key?x=1"] {
+        let res = run_key_revoke(&base_url, ADMIN_TOKEN, bad_id).await;
+        assert!(res.is_err(), "expected key id '{bad_id}' to fail");
+    }
+
+    // 3. 401 error body scrubs admin_token and PII, and redirects are blocked
+    let redirect_hits = Arc::new(AtomicUsize::new(0));
+    let redirect_hits_clone = Arc::clone(&redirect_hits);
+    let mock = Router::new()
+        .route(
+            "/admin/keys/{id}",
+            delete(|Path(_id): Path<String>| async {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    format!("unauthorized token {ADMIN_TOKEN} for ops@example.com"),
+                )
+            }),
+        )
+        .route(
+            "/redir/admin/keys/{id}",
+            delete(|| async { Redirect::temporary("/redir-target") }),
+        )
+        .route(
+            "/redir-target",
+            delete(move || {
+                let hits = Arc::clone(&redirect_hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, mock).await.unwrap();
+    });
+    let mock_url = format!("http://{mock_addr}");
+
+    let unauth_out = run_key_revoke(&mock_url, ADMIN_TOKEN, "key_123")
+        .await
+        .unwrap();
+    assert!(!unauth_out.success);
+    assert!(!unauth_out.stderr.contains(ADMIN_TOKEN));
+    assert!(!unauth_out.stderr.contains("ops@example.com"));
+    assert!(unauth_out.stderr.contains("[REDACTED]"));
+    assert!(unauth_out.stderr.contains("[REDACTED_EMAIL]"));
+
+    let redir_out = run_key_revoke(&format!("{mock_url}/redir"), ADMIN_TOKEN, "key_123")
+        .await
+        .unwrap();
+    assert!(!redir_out.success);
+    assert_eq!(redirect_hits.load(Ordering::SeqCst), 0);
+
     let _ = std::fs::remove_file(&db_path);
 }
 

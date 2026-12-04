@@ -24,6 +24,9 @@ dist/
 .wrangler/
 .vitest-cache/
 .vite/
+coverage/
+*.tsbuildinfo
+worker/worker-configuration.d.ts
 
 # Python / Training artifacts
 .venv/
@@ -33,6 +36,15 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 wandb/
+.coverage
+htmlcov/
+*.egg-info/
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+*.db-*
 
 # Model weights, adapters, and dataset artifacts
 *.safetensors
@@ -41,6 +53,7 @@ wandb/
 *.pt
 *.pth
 *.onnx
+artifacts/
 artifacts/models/
 artifacts/datasets/
 

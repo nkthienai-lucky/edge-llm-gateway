@@ -6,15 +6,15 @@
 
 ## RB-01: Bão `429 Too Many Requests` / Chạm `8,000 TPM` từ Groq / Gemini / Mistral
 
-- **Triệu chứng:** Alert Grafana báo `failover_rate > 30%` hoặc `/v1/chat/completions` trả `502 all_providers_failed`.
+- **Triệu chứng:** Alert Grafana báo `GW-05 Provider Failover Spike > 30% (5m)` hoặc `/v1/chat/completions` trả `502 all_providers_failed`.
 - **Kiểm tra nhanh:**
   ```bash
   curl -s -H "Authorization: Bearer $GATEWAY_ADMIN_TOKEN" "$GATEWAY_URL/admin/overview" | jq '.providers'
   ```
 - **Xử lý:**
-  1. Xác nhận Circuit Breaker đã chuyển provider bị bão sang `OPEN` (nếu chưa, tạm thời mở thủ công hoặc ép `DEFAULT_ROUTE_MODE=auto:quota`).
+  1. Xác nhận Circuit Breaker đã chuyển provider bị bão sang `OPEN` qua `/admin/overview` (nếu cần né upstream đang lỗi, ép `DEFAULT_ROUTE_MODE=auto:quota` hoặc chuyển traffic qua `X-GW-Route`; lưu ý không có API mở circuit thủ công, `POST /admin/cache/purge` với `reset_circuit_breakers=true` chỉ đặt circuit về `CLOSED`).
   2. Nếu `Groq` chạm `8,000 TPM` liên tục → kiểm tra lại cấu trúc system prompt có đặt phần tĩnh ở đầu để tận dụng **Groq cached prompt prefix** (không tính vào TPM/TPD) hay đang chèn timestamp động làm cache miss.
-  3. Kiểm tra xem một Virtual Key có đang spam không (`GET /admin/overview` → top tenants); nếu có, giảm `rpm_limit`/`rpd_limit` hoặc vô hiệu hóa key đó qua `DELETE /admin/keys/:id`.
+  3. Kiểm tra xem một Virtual Key có đang spam không qua `GET /admin/logs` (`limit=100`) đối chiếu danh sách key ở `GET /admin/keys`; nếu có, cấp key thay thế với `rpm_limit`/`rpd_limit` thấp hơn rồi thu hồi key cũ qua `gw-cli key revoke <id>` (hoặc `DELETE /admin/keys/:id`).
   4. Bật mạnh cache (`ENABLE_SEMANTIC_CACHE=true`, giữ ngưỡng an toàn `0.96` và tăng L1 TTL).
 - **Khôi phục:** Sau `60–300s`, Circuit Breaker tự thăm dò `HALF_OPEN` và đóng lại khi upstream hết `429`.
 
@@ -28,7 +28,7 @@
   npx wrangler tail --env production --format json | jq '{outcome, cpuTime, wallTime, url: .event.request.url}'
   ```
 - **Xử lý:**
-  1. Nếu `cpuTime` tăng đột biến do payload JSON quá lớn hoặc parse regex phức tạp → kiểm tra kích thước max request body (hạ `MAX_REQUEST_BYTES` xuống `64 KB` trong config) và tắt semantic embedding cho prompt quá dài (`> 2,000` ký tự).
+  1. Nếu `cpuTime` tăng đột biến do payload JSON quá lớn hoặc parse regex phức tạp → kiểm tra cấu hình `MAX_REQUEST_BYTES` (mặc định đã là `65536` / `64 KB` trong `wrangler.jsonc`, chỉ cần giữ nguyên hoặc siết thấp hơn nếu cần) và tắt semantic embedding cho prompt quá dài (`> 2,000` ký tự).
   2. Tắt tạm các sink telemetry phụ (`LANGFUSE` / `GRAFANA_OTLP`) bằng secret rỗng hoặc lấy mẫu `TELEMETRY_SAMPLE_RATE=0.2` để giảm CPU stringify trong `waitUntil`.
   3. Chạy lại `gw-cli load-test --mode health-models --vus 10 --requests 40` (và `ops/k6-load.js` nếu cần full mixed-traffic profile) trên staging để xác nhận CPU median quay về `< 5 ms` trước khi deploy lại production.
 
@@ -54,7 +54,7 @@
 
 ## RB-04: Tụt chất lượng sau khi đổi Prompt hoặc Promote Student LoRA (Rollback)
 
-- **Triệu chứng:** Tỷ lệ `schema_pass_rate` trong Canary/Production tụt `< 92%` hoặc Langfuse xuất hiện loạt score `0` từ feedback.
+- **Triệu chứng:** Alert runtime `GW-04` (`gw_canary_attempts_total` availability `< 92%`), tỷ lệ `schema_pass_rate` đo offline qua `gw-cli eval` tụt `< 92%`, hoặc Langfuse xuất hiện loạt score `0` từ feedback.
 - **Xử lý (Rollback trong < 30 giây):**
   1. Chuyển trạng thái experiment sang `rolled_back` (`traffic_pct=0`):
      ```bash
@@ -89,4 +89,4 @@
 - **Xử lý tự động / thủ công:**
   1. **Workers AI `10k` Neurons/ngày:** Tạm tắt tạo embedding mới cho L2 Semantic Cache (`ENABLE_SEMANTIC_CACHE=false`) để giữ nguyên phần Neurons cho `BYO-LoRA` hoặc fallback nhẹ; L1 Exact Cache trên D1 vẫn hoạt động bình thường.
   2. **D1 `100k` rows write/ngày:** Giảm tần suất ghi `request_logs` chi tiết bằng `DETAIL_LOG_SAMPLE_RATE=0.25` (chỉ ghi `hourly_rollups` và các request lỗi/flywheel).
-  3. **Langfuse `50k` units/tháng:** Tắt log `HIT-L1`/`HIT-L2` lên Langfuse, chỉ đẩy `MISS` và các phiên bản `experiment` đang đo đạc.
+  3. **Langfuse `50k` units/tháng:** Giữ `LANGFUSE_LOG_CACHE_HITS=false` (mặc định đã tắt log `HIT-L1`/`HIT-L2` để chỉ đẩy `MISS` và các phiên bản `experiment` đang đo đạc).

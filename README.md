@@ -122,7 +122,7 @@ edge-llm-gateway/
   - `GET / POST /admin/models`, `PATCH /admin/models/:id` — Đăng ký Student model (`candidate`) và chuyển trạng thái (`canary`, `active`, `archived`) kèm Promotion Gate kiểm tra `schema_pass_rate >= 0.95`, `field_f1 >= 0.90 * teacher_field_f1`, `abstention_accuracy >= 0.90`, `p95_ttft_ms <= 1200`.
 - **Rust CLI (`gw-cli`) & Local Server (`gw-local`):**
   - Biến môi trường `gw-cli`: `GATEWAY_URL`, `GATEWAY_ADMIN_TOKEN`, `GATEWAY_API_KEY`.
-  - Lệnh M1–M2: `health`, `key create`, `prompt push`, `prompt list`, `cache purge`, `mcp-smoke`, `burst-test`.
+  - Lệnh M1–M2: `health`, `key create`, `key revoke <ID>`, `prompt push`, `prompt list`, `cache purge`, `mcp-smoke`, `burst-test`.
   - Lệnh M3–M4 (`gw-cli`):
     - `eval --dataset <PATH> [--limit N] [--route auto:quota] [--baseline eval/baseline.json] [--min-schema-pass 0.95] [--max-p95-multiplier 1.0] [--min-f1-ratio 0.90] [--out-metrics PATH]`
     - `flywheel export --out <PATH> [--min-score 0.85] [--allow-unscored] [--task-type TYPE] [--split SPLIT] [--limit 500]`
@@ -131,7 +131,7 @@ edge-llm-gateway/
     - `model promote --id ID --target <candidate|canary|active|archived> [--baseline eval/baseline.json] [--teacher-field-f1 F]`
     - `prompt rollback <SLUG> --to <vN|N>` — Kích hoạt lại phiên bản ổn định trước rồi tắt các phiên bản active khác cùng slug.
     - `experiment rollback <ID>` — Chuyển experiment sang `rolled_back` (`traffic_pct = 0`).
-    - `load-test [--mode mixed|cache-only|health-models] [--vus 10] [--requests 40] [--route auto:fastest] [--max-error-rate 0.02] [--max-p95-ms MS] [--fail-on-1102 true]` — Load test Rust thuần `rustls` kiểm tra `0` lỗi CPU `1102` và phân bổ L1/L2 cache.
+    - `load-test [--mode mixed|cache-only|health-models] [--vus 10] [--requests 40] [--route auto:fastest] [--timeout-secs 30.0] [--max-error-rate 0.02] [--max-429-rate 0.0] [--max-p95-ms MS] [--fail-on-1102 true]` — Load test Rust thuần `rustls` kiểm tra `0` lỗi CPU `1102`, gate `3xx`/`4xx`/`429`, và phân bổ L1/L2 cache.
   - Server offline `gw-local`: chạy trên SQLite cục bộ + `llama-server` / Ollama hoặc `LOCAL_MOCK_UPSTREAM=true` (`LISTEN_ADDR`, `LOCAL_SQLITE_PATH`, `LOCAL_LLM_BASE_URL`, `LOCAL_LLM_MODEL`, `ADMIN_TOKEN`/`GATEWAY_ADMIN_TOKEN`, `KEY_PEPPER`, `INTERNAL_TOKEN`, `MAX_REQUEST_BYTES`).
 
 ---

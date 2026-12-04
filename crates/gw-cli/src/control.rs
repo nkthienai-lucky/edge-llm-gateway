@@ -139,6 +139,8 @@ pub enum Commands {
         timeout_secs: f64,
         #[arg(long, default_value_t = 0.02)]
         max_error_rate: f64,
+        #[arg(long, default_value_t = 0.0)]
+        max_429_rate: f64,
         #[arg(long)]
         max_p95_ms: Option<f64>,
         #[arg(
@@ -276,6 +278,15 @@ pub enum KeyCommands {
         tpm: u64,
         #[arg(long, value_delimiter = ',')]
         allowed_routes: Option<Vec<String>>,
+    },
+    /// Revoke a virtual API key via DELETE /admin/keys/{id}
+    Revoke {
+        #[arg(value_name = "ID")]
+        id: String,
+        #[arg(long, env = "GATEWAY_URL")]
+        url: String,
+        #[arg(long, env = "GATEWAY_ADMIN_TOKEN")]
+        admin_token: String,
     },
 }
 
@@ -490,38 +501,55 @@ pub fn build_http_client() -> Result<Client> {
 }
 
 pub(crate) fn scrub_json_strings(val: &mut Value) {
+    scrub_json_strings_with_secrets(val, &[]);
+}
+
+pub(crate) fn scrub_json_strings_with_secrets(val: &mut Value, secrets: &[&str]) {
     match val {
         Value::String(s) => {
-            *s = scrub_pii(s);
+            *s = scrub_error_text(s, secrets);
         }
         Value::Array(arr) => {
             for item in arr {
-                scrub_json_strings(item);
+                scrub_json_strings_with_secrets(item, secrets);
             }
         }
         Value::Object(map) => {
             for v in map.values_mut() {
-                scrub_json_strings(v);
+                scrub_json_strings_with_secrets(v, secrets);
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 
-pub(crate) fn format_response_outcome(
+/// Scrubs PII and any explicit secret values from HTTP error text.
+pub(crate) fn scrub_error_text(body: &str, secrets: &[&str]) -> String {
+    let mut scrubbed = body.to_string();
+    for secret in secrets {
+        if !secret.is_empty() {
+            scrubbed = scrubbed.replace(secret, "[REDACTED]");
+        }
+    }
+    scrub_pii(&scrubbed)
+}
+
+pub(crate) fn format_response_outcome_with_secrets(
     action: &str,
     status: StatusCode,
     body: &str,
     pretty_and_scrub_success: bool,
+    secrets: &[&str],
 ) -> CommandOutcome {
     if status.is_success() {
         let stdout = if pretty_and_scrub_success {
             match serde_json::from_str::<Value>(body) {
                 Ok(mut v) => {
-                    scrub_json_strings(&mut v);
-                    serde_json::to_string_pretty(&v).unwrap_or_else(|_| scrub_pii(body))
+                    scrub_json_strings_with_secrets(&mut v, secrets);
+                    serde_json::to_string_pretty(&v)
+                        .unwrap_or_else(|_| scrub_error_text(body, secrets))
                 }
-                Err(_) => scrub_pii(body),
+                Err(_) => scrub_error_text(body, secrets),
             }
         } else {
             body.to_string()
@@ -544,10 +572,19 @@ pub(crate) fn format_response_outcome(
             stderr: format!(
                 "{action} failed with HTTP {}: {}",
                 status.as_u16(),
-                scrub_pii(body)
+                scrub_error_text(body, secrets)
             ),
         }
     }
+}
+
+pub(crate) fn format_response_outcome(
+    action: &str,
+    status: StatusCode,
+    body: &str,
+    pretty_and_scrub_success: bool,
+) -> CommandOutcome {
+    format_response_outcome_with_secrets(action, status, body, pretty_and_scrub_success, &[])
 }
 
 fn read_schema_file(path: &Path) -> Result<Value> {
@@ -699,7 +736,65 @@ pub async fn run_key_create(
         .await
         .map_err(reqwest::Error::without_url)
         .context("failed to read /admin/keys response body")?;
-    Ok(format_response_outcome("key create", status, &body, false))
+    Ok(format_response_outcome_with_secrets(
+        "key create",
+        status,
+        &body,
+        false,
+        &[admin_token],
+    ))
+}
+
+/// Revokes a virtual API key via `DELETE /admin/keys/{id}`.
+pub async fn run_key_revoke(url: &str, admin_token: &str, id: &str) -> Result<CommandOutcome> {
+    let key_id = validate_path_segment("key id", id)?;
+    let client = build_http_client()?;
+    let target = join_url(url, &format!("/admin/keys/{key_id}"));
+    let safe_target = sanitize_url_for_error(&target);
+
+    let resp = client
+        .delete(&target)
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("DELETE {safe_target} failed"))?;
+
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("failed to read DELETE {safe_target} response body"))?;
+
+    if !status.is_success() {
+        return Ok(format_response_outcome_with_secrets(
+            "key revoke",
+            status,
+            &body,
+            true,
+            &[admin_token],
+        ));
+    }
+
+    let response = serde_json::from_str::<Value>(&body)
+        .ok()
+        .map(|mut v| {
+            scrub_json_strings_with_secrets(&mut v, &[admin_token]);
+            v
+        })
+        .unwrap_or(Value::Null);
+    let summary = json!({
+        "ok": true,
+        "id": key_id,
+        "status": status.as_u16(),
+        "response": response,
+    });
+    Ok(CommandOutcome {
+        success: true,
+        stdout: serde_json::to_string_pretty(&summary)?,
+        stderr: String::new(),
+    })
 }
 
 /// Pushes a prompt template version via `POST /admin/prompts`.
@@ -724,7 +819,13 @@ pub async fn run_prompt_push(cfg: &PromptPushConfig) -> Result<CommandOutcome> {
         .await
         .map_err(reqwest::Error::without_url)
         .context("failed to read /admin/prompts response body")?;
-    Ok(format_response_outcome("prompt push", status, &body, true))
+    Ok(format_response_outcome_with_secrets(
+        "prompt push",
+        status,
+        &body,
+        true,
+        &[&cfg.admin_token],
+    ))
 }
 
 /// Lists prompts via `GET /admin/prompts`.
@@ -757,7 +858,13 @@ pub async fn run_prompt_list(cfg: &PromptListConfig) -> Result<CommandOutcome> {
         .await
         .map_err(reqwest::Error::without_url)
         .context("failed to read /admin/prompts response body")?;
-    Ok(format_response_outcome("prompt list", status, &body, true))
+    Ok(format_response_outcome_with_secrets(
+        "prompt list",
+        status,
+        &body,
+        true,
+        &[&cfg.admin_token],
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -798,41 +905,116 @@ pub fn parse_prompt_version(raw: &str) -> Result<u32> {
     Ok(parsed)
 }
 
-async fn patch_prompt_active(
+struct PatchAttemptFailure {
+    retryable: bool,
+    outcome: CommandOutcome,
+    error_message: String,
+}
+
+async fn patch_prompt_active_once(
     client: &Client,
     base_url: &str,
     admin_token: &str,
     prompt_id: &str,
     is_active: bool,
     action_label: &str,
-) -> Result<std::result::Result<(), CommandOutcome>> {
+) -> std::result::Result<(), PatchAttemptFailure> {
     let patch_url = join_url(base_url, &format!("/admin/prompts/{prompt_id}"));
     let safe_patch_url = sanitize_url_for_error(&patch_url);
-    let resp = client
+    let resp = match client
         .patch(&patch_url)
         .bearer_auth(admin_token)
         .json(&json!({ "is_active": is_active }))
         .send()
         .await
-        .map_err(reqwest::Error::without_url)
-        .with_context(|| format!("PATCH {safe_patch_url} failed"))?;
+    {
+        Ok(r) => r,
+        Err(err) => {
+            let msg = scrub_error_text(
+                &format!("PATCH {safe_patch_url} failed: {:#}", err.without_url()),
+                &[admin_token],
+            );
+            return Err(PatchAttemptFailure {
+                retryable: true,
+                outcome: CommandOutcome {
+                    success: false,
+                    stdout: String::new(),
+                    stderr: msg.clone(),
+                },
+                error_message: msg,
+            });
+        }
+    };
 
     let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(reqwest::Error::without_url)
-        .with_context(|| format!("failed to read PATCH {safe_patch_url} response body"))?;
+    let body = match resp.text().await {
+        Ok(b) => b,
+        Err(err) => {
+            let msg = scrub_error_text(
+                &format!(
+                    "failed to read PATCH {safe_patch_url} response body: {:#}",
+                    err.without_url()
+                ),
+                &[admin_token],
+            );
+            return Err(PatchAttemptFailure {
+                retryable: true,
+                outcome: CommandOutcome {
+                    success: false,
+                    stdout: String::new(),
+                    stderr: msg.clone(),
+                },
+                error_message: msg,
+            });
+        }
+    };
 
     if !status.is_success() {
-        return Ok(Err(format_response_outcome(
-            action_label,
-            status,
-            &body,
-            true,
-        )));
+        let outcome =
+            format_response_outcome_with_secrets(action_label, status, &body, true, &[admin_token]);
+        let retryable = status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+        let error_message = outcome.stderr.clone();
+        return Err(PatchAttemptFailure {
+            retryable,
+            outcome,
+            error_message,
+        });
     }
-    Ok(Ok(()))
+    Ok(())
+}
+
+async fn deactivate_prompt_with_retry(
+    client: &Client,
+    base_url: &str,
+    admin_token: &str,
+    prompt_id: &str,
+) -> std::result::Result<(), String> {
+    match patch_prompt_active_once(
+        client,
+        base_url,
+        admin_token,
+        prompt_id,
+        false,
+        "prompt rollback deactivate",
+    )
+    .await
+    {
+        Ok(()) => Ok(()),
+        Err(first_err) if first_err.retryable => {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            patch_prompt_active_once(
+                client,
+                base_url,
+                admin_token,
+                prompt_id,
+                false,
+                "prompt rollback deactivate",
+            )
+            .await
+            .map_err(|retry_err| retry_err.error_message)
+        }
+        Err(first_err) => Err(first_err.error_message),
+    }
 }
 
 /// Rolls back a prompt slug to `cfg.to`, activating the target version FIRST and then
@@ -864,11 +1046,12 @@ pub async fn run_prompt_rollback(cfg: &PromptRollbackConfig) -> Result<CommandOu
         .map_err(reqwest::Error::without_url)
         .with_context(|| format!("failed to read GET {safe_list_url} response body"))?;
     if !status.is_success() {
-        return Ok(format_response_outcome(
+        return Ok(format_response_outcome_with_secrets(
             "prompt rollback list",
             status,
             &body,
             true,
+            &[&cfg.admin_token],
         ));
     }
 
@@ -899,7 +1082,7 @@ pub async fn run_prompt_rollback(cfg: &PromptRollbackConfig) -> Result<CommandOu
     }
 
     // Activate the target version FIRST so traffic never hits a window with zero active versions.
-    if let Err(outcome) = patch_prompt_active(
+    if let Err(err) = patch_prompt_active_once(
         &client,
         &cfg.url,
         &cfg.admin_token,
@@ -907,29 +1090,47 @@ pub async fn run_prompt_rollback(cfg: &PromptRollbackConfig) -> Result<CommandOu
         true,
         "prompt rollback activate",
     )
-    .await?
+    .await
     {
-        return Ok(outcome);
+        return Ok(err.outcome);
     }
 
     let mut deactivated_ids = Vec::with_capacity(other_active_ids.len());
+    let mut failed_deactivations = Vec::new();
     for other_id in other_active_ids {
-        if let Err(outcome) = patch_prompt_active(
-            &client,
-            &cfg.url,
-            &cfg.admin_token,
-            &other_id,
-            false,
-            "prompt rollback deactivate",
-        )
-        .await?
-        {
-            return Ok(outcome);
+        match deactivate_prompt_with_retry(&client, &cfg.url, &cfg.admin_token, &other_id).await {
+            Ok(()) => deactivated_ids.push(other_id),
+            Err(err_msg) => {
+                failed_deactivations.push(json!({
+                    "id": other_id,
+                    "error": err_msg,
+                }));
+            }
         }
-        deactivated_ids.push(other_id);
     }
 
     let elapsed_ms = (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+    if !failed_deactivations.is_empty() {
+        let summary = json!({
+            "ok": false,
+            "slug": slug,
+            "target_version": target_version,
+            "activated_id": target_id,
+            "deactivated_ids": deactivated_ids,
+            "failed_deactivations": failed_deactivations,
+            "warning": "higher prompt versions remain active and take precedence via ORDER BY version DESC",
+            "elapsed_ms": elapsed_ms,
+        });
+        return Ok(CommandOutcome {
+            success: false,
+            stdout: serde_json::to_string_pretty(&summary)?,
+            stderr: format!(
+                "prompt rollback partially failed: {} deactivation(s) failed; higher prompt versions remain active and take precedence via ORDER BY version DESC",
+                failed_deactivations.len()
+            ),
+        });
+    }
+
     let summary = json!({
         "ok": true,
         "slug": slug,
@@ -971,11 +1172,12 @@ pub async fn run_experiment_rollback(cfg: &ExperimentRollbackConfig) -> Result<C
         .await
         .map_err(reqwest::Error::without_url)
         .with_context(|| format!("failed to read PATCH {safe_target} response body"))?;
-    Ok(format_response_outcome(
+    Ok(format_response_outcome_with_secrets(
         "experiment rollback",
         status,
         &body,
         true,
+        &[&cfg.admin_token],
     ))
 }
 
@@ -1016,7 +1218,13 @@ pub async fn run_cache_purge(cfg: &CachePurgeConfig) -> Result<CommandOutcome> {
         .await
         .map_err(reqwest::Error::without_url)
         .context("failed to read /admin/cache/purge response body")?;
-    Ok(format_response_outcome("cache purge", status, &body, true))
+    Ok(format_response_outcome_with_secrets(
+        "cache purge",
+        status,
+        &body,
+        true,
+        &[&cfg.admin_token],
+    ))
 }
 
 fn mcp_fail(target: &str, redacted_key: &str, step: &str, detail: &str) -> CommandOutcome {
@@ -1335,6 +1543,11 @@ pub async fn execute_command(command: Commands) -> Result<CommandOutcome> {
                 )
                 .await
             }
+            KeyCommands::Revoke {
+                id,
+                url,
+                admin_token,
+            } => run_key_revoke(&url, &admin_token, &id).await,
         },
         Commands::Prompt { command } => match command {
             PromptCommands::Push {
@@ -1585,6 +1798,7 @@ pub async fn execute_command(command: Commands) -> Result<CommandOutcome> {
             route,
             timeout_secs,
             max_error_rate,
+            max_429_rate,
             max_p95_ms,
             fail_on_1102,
         } => {
@@ -1597,6 +1811,7 @@ pub async fn execute_command(command: Commands) -> Result<CommandOutcome> {
                 route,
                 timeout_secs,
                 max_error_rate,
+                max_429_rate,
                 max_p95_ms,
                 fail_on_1102,
             })

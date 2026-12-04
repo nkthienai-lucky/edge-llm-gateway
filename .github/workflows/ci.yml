@@ -2,8 +2,14 @@ name: CI
 
 on:
   push:
+    branches-ignore:
+      - main
   pull_request:
   workflow_call:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -14,15 +20,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy, rustfmt
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Check formatting
         run: cargo fmt --check
@@ -41,10 +47,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
@@ -63,10 +69,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
@@ -75,7 +81,7 @@ jobs:
             worker/package-lock.json
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -92,11 +98,22 @@ jobs:
           set -euo pipefail
           cd worker
           npm ci
-          npx wrangler deploy --dry-run --env staging --outdir dist
-          wc -c dist/index.js
-          gzip -c dist/index.js | wc -c
-          test "$(gzip -c dist/index.js | wc -c)" -lt 3145728
-          rm -rf dist
+          npx --no-install wrangler deploy --dry-run --env staging --outdir dist
+          npx --no-install wrangler deploy --dry-run --env production --outdir dist-prod
+          for dir in dist dist-prod; do
+            total_gz=0
+            file_count=0
+            while IFS= read -r -d '' f; do
+              gz=$(gzip -c "$f" | wc -c)
+              echo "${f}: raw=$(wc -c < "$f") gzip=${gz}"
+              total_gz=$((total_gz + gz))
+              file_count=$((file_count + 1))
+            done < <(find "$dir" -type f \( -name '*.js' -o -name '*.wasm' \) -print0)
+            echo "${dir} total gzip bytes (${file_count} files): ${total_gz}"
+            test "$file_count" -gt 0
+            test "$total_gz" -lt 3145728
+          done
+          rm -rf dist dist-prod
 
       - name: Verify frozen eval checksums
         run: |
@@ -106,9 +123,10 @@ jobs:
       - name: Run Python stdlib unittest suites
         run: |
           set -euo pipefail
+          python3 -m pip install --quiet pyyaml
           PYTHONPATH=training/src python3 -B -m unittest discover -s training/tests -v
           PYTHONPATH=serving python3 -B -m unittest discover -s serving/tests -v
-          python3 -B -m unittest discover -s ops -v
+          REQUIRE_PYYAML=1 python3 -B -m unittest discover -s ops -v
 
       - name: Verify ops shell scripts syntax and dry-runs
         run: |

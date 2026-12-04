@@ -46,8 +46,27 @@ pub struct LoadTestConfig {
     pub route: String,
     pub timeout_secs: f64,
     pub max_error_rate: f64,
+    pub max_429_rate: f64,
     pub max_p95_ms: Option<f64>,
     pub fail_on_1102: bool,
+}
+
+impl Default for LoadTestConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            api_key: String::new(),
+            vus: 10,
+            requests: 40,
+            mode: LoadTestMode::Mixed,
+            route: "auto:fastest".to_string(),
+            timeout_secs: 30.0,
+            max_error_rate: 0.02,
+            max_429_rate: 0.0,
+            max_p95_ms: None,
+            fail_on_1102: true,
+        }
+    }
 }
 
 /// Aggregated JSON summary emitted by `gw-cli load-test`.
@@ -126,11 +145,14 @@ fn validate_config(cfg: &LoadTestConfig) -> Result<()> {
     if !(1..=10000).contains(&cfg.requests) {
         bail!("--requests must be between 1 and 10000");
     }
-    if !cfg.timeout_secs.is_finite() || cfg.timeout_secs <= 0.0 {
-        bail!("--timeout-secs must be a finite positive number");
+    if !cfg.timeout_secs.is_finite() || cfg.timeout_secs <= 0.0 || cfg.timeout_secs > 3600.0 {
+        bail!("--timeout-secs must be a finite positive number <= 3600.0");
     }
     if !cfg.max_error_rate.is_finite() || !(0.0..=1.0).contains(&cfg.max_error_rate) {
         bail!("--max-error-rate must be a finite number between 0.0 and 1.0");
+    }
+    if !cfg.max_429_rate.is_finite() || !(0.0..=1.0).contains(&cfg.max_429_rate) {
+        bail!("--max-429-rate must be a finite number between 0.0 and 1.0");
     }
     if let Some(max_p95) = cfg.max_p95_ms
         && (!max_p95.is_finite() || max_p95 <= 0.0)
@@ -246,12 +268,96 @@ fn parse_cache_header(header_val: Option<&str>) -> CacheOutcome {
     }
 }
 
+fn remove_request_id_from_json(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            map.remove("request_id");
+            for child in map.values_mut() {
+                remove_request_id_from_json(child);
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                remove_request_id_from_json(child);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
+fn strip_request_id_from_text(body: &str) -> String {
+    let lower = body.to_ascii_lowercase();
+    let needle = "request_id";
+    let mut out = String::with_capacity(body.len());
+    let mut pos = 0usize;
+
+    while let Some(rel) = lower[pos..].find(needle) {
+        let match_start = pos + rel;
+        let mut copy_start = match_start;
+        if match_start > 0 && matches!(body.as_bytes()[match_start - 1], b'"' | b'\'') {
+            copy_start = match_start - 1;
+        }
+        out.push_str(&body[pos..copy_start]);
+
+        let mut cursor = match_start + needle.len();
+        let bytes = body.as_bytes();
+        if cursor < bytes.len() && matches!(bytes[cursor], b'"' | b'\'') {
+            cursor += 1;
+        }
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor < bytes.len() && matches!(bytes[cursor], b':' | b'=') {
+            cursor += 1;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor < bytes.len() && matches!(bytes[cursor], b'"' | b'\'') {
+                let quote = bytes[cursor];
+                cursor += 1;
+                while cursor < bytes.len() {
+                    if bytes[cursor] == b'\\' && cursor + 1 < bytes.len() {
+                        cursor += 2;
+                        continue;
+                    }
+                    if bytes[cursor] == quote {
+                        cursor += 1;
+                        break;
+                    }
+                    cursor += 1;
+                }
+            } else {
+                while cursor < bytes.len()
+                    && !bytes[cursor].is_ascii_whitespace()
+                    && !matches!(bytes[cursor], b',' | b'}' | b']' | b';')
+                {
+                    cursor += 1;
+                }
+            }
+        }
+        pos = cursor;
+    }
+
+    out.push_str(&body[pos..]);
+    out
+}
+
 fn is_error_1102(status: StatusCode, body: &str) -> bool {
     if status.is_success() {
         return false;
     }
-    let body_lower = body.to_ascii_lowercase();
-    body.contains("1102") || body_lower.contains("exceededcpu")
+    let normalized = if let Ok(mut parsed) = serde_json::from_str::<Value>(body) {
+        remove_request_id_from_json(&mut parsed);
+        serde_json::to_string(&parsed).unwrap_or_else(|_| strip_request_id_from_text(body))
+    } else {
+        strip_request_id_from_text(body)
+    };
+    let body_lower = normalized.to_ascii_lowercase();
+    body_lower.contains("error code: 1102")
+        || body_lower.contains("exceededcpu")
+        || body_lower.contains("worker exceeded cpu")
+        || body_lower.contains("\"code\":1102")
+        || body_lower.contains("\"code\": 1102")
 }
 
 async fn execute_single_request(
@@ -337,11 +443,82 @@ fn round4(val: f64) -> f64 {
 pub async fn execute_load_test(cfg: &LoadTestConfig) -> Result<LoadTestSummary> {
     validate_config(cfg)?;
 
+    let timeout = Duration::try_from_secs_f64(cfg.timeout_secs).context("invalid timeout_secs")?;
     let client = Client::builder()
         .redirect(Policy::none())
-        .timeout(Duration::from_secs_f64(cfg.timeout_secs))
+        .timeout(timeout)
         .build()
         .context("failed to build rustls HTTP client")?;
+
+    if cfg.mode == LoadTestMode::CacheOnly {
+        let warmup = execute_single_request(
+            client.clone(),
+            cfg.url.clone(),
+            cfg.api_key.clone(),
+            LoadTestMode::CacheOnly,
+            cfg.route.clone(),
+            0,
+        )
+        .await;
+        if warmup.kind == RequestStatusKind::AuthFailure401Or403 {
+            return Ok(LoadTestSummary {
+                url: sanitize_url_for_error(&cfg.url),
+                api_key_redacted: redact_secret(&cfg.api_key),
+                mode: cfg.mode.as_str().to_string(),
+                route: cfg.route.clone(),
+                vus: cfg.vus,
+                total_requests: cfg.requests,
+                ok_2xx: 0,
+                rate_limited_429: 0,
+                auth_failures_401_403: 1,
+                errors_other_status: 0,
+                errors_5xx: 0,
+                transport_errors: 0,
+                error_1102: usize::from(warmup.is_1102),
+                cache_hits_l1: 0,
+                cache_hits_l2: 0,
+                cache_misses: 0,
+                cache_bypasses: 0,
+                p50_ms: round2(warmup.latency_ms),
+                p95_ms: round2(warmup.latency_ms),
+                p99_ms: round2(warmup.latency_ms),
+                elapsed_ms: round2(warmup.latency_ms),
+                rps: 0.0,
+                error_rate: 0.0,
+                passed: false,
+                failures: vec!["cache-only warmup failed authentication (401/403)".to_string()],
+            });
+        }
+        if cfg.fail_on_1102 && warmup.is_1102 {
+            return Ok(LoadTestSummary {
+                url: sanitize_url_for_error(&cfg.url),
+                api_key_redacted: redact_secret(&cfg.api_key),
+                mode: cfg.mode.as_str().to_string(),
+                route: cfg.route.clone(),
+                vus: cfg.vus,
+                total_requests: cfg.requests,
+                ok_2xx: 0,
+                rate_limited_429: 0,
+                auth_failures_401_403: 0,
+                errors_other_status: 0,
+                errors_5xx: usize::from(warmup.kind == RequestStatusKind::Error5xx),
+                transport_errors: 0,
+                error_1102: 1,
+                cache_hits_l1: 0,
+                cache_hits_l2: 0,
+                cache_misses: 0,
+                cache_bypasses: 0,
+                p50_ms: round2(warmup.latency_ms),
+                p95_ms: round2(warmup.latency_ms),
+                p99_ms: round2(warmup.latency_ms),
+                elapsed_ms: round2(warmup.latency_ms),
+                rps: 0.0,
+                error_rate: 0.0,
+                passed: false,
+                failures: vec!["cache-only warmup triggered error_1102".to_string()],
+            });
+        }
+    }
 
     let semaphore = Arc::new(Semaphore::new(cfg.vus));
     let mut set = JoinSet::new();
@@ -420,16 +597,29 @@ pub async fn execute_load_test(cfg: &LoadTestConfig) -> Result<LoadTestSummary> 
     let p95_ms = round2(percentile(&latencies, 0.95));
     let p99_ms = round2(percentile(&latencies, 0.99));
 
-    let error_rate = round4((errors_5xx + transport_errors) as f64 / cfg.requests as f64);
+    let error_rate =
+        round4((errors_5xx + transport_errors + errors_other_status) as f64 / cfg.requests as f64);
+    let rate_429 = round4(rate_limited_429 as f64 / cfg.requests as f64);
 
     let mut failures = Vec::new();
     if cfg.fail_on_1102 && error_1102 > 0 {
         failures.push(format!("error_1102 ({error_1102}) > 0"));
     }
+    if errors_other_status > 0 {
+        failures.push(format!(
+            "{errors_other_status} requests returned unexpected 3xx/4xx status"
+        ));
+    }
     if error_rate > cfg.max_error_rate + 1e-12 {
         failures.push(format!(
             "error_rate ({error_rate:.4}) > max_error_rate ({:.4})",
             cfg.max_error_rate
+        ));
+    }
+    if rate_429 > cfg.max_429_rate + 1e-12 {
+        failures.push(format!(
+            "rate_429 ({rate_429:.4}) > max_429_rate ({:.4})",
+            cfg.max_429_rate
         ));
     }
     if let Some(max_p95) = cfg.max_p95_ms
@@ -535,6 +725,14 @@ mod tests {
             StatusCode::INTERNAL_SERVER_ERROR,
             "generic upstream timeout"
         ));
+        assert!(!is_error_1102(
+            StatusCode::BAD_GATEWAY,
+            r#"{"error":{"code":"upstream_error","request_id":"req-1102-abc"}}"#
+        ));
+        assert!(!is_error_1102(
+            StatusCode::BAD_GATEWAY,
+            "upstream failure request_id=req-1102-abc"
+        ));
         assert!(is_error_1102(
             StatusCode::SERVICE_UNAVAILABLE,
             "error code: 1102"
@@ -542,6 +740,14 @@ mod tests {
         assert!(is_error_1102(
             StatusCode::INTERNAL_SERVER_ERROR,
             r#"{"outcome":"exceededCpu"}"#
+        ));
+        assert!(is_error_1102(
+            StatusCode::SERVICE_UNAVAILABLE,
+            r#"{"error":{"code":1102,"request_id":"req-1102-abc"}}"#
+        ));
+        assert!(is_error_1102(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Worker exceeded CPU time limit"
         ));
     }
 
@@ -556,6 +762,7 @@ mod tests {
             route: "auto:fastest".to_string(),
             timeout_secs: 30.0,
             max_error_rate: 0.02,
+            max_429_rate: 0.0,
             max_p95_ms: None,
             fail_on_1102: true,
         };
@@ -598,7 +805,35 @@ mod tests {
         );
         assert!(
             validate_config(&LoadTestConfig {
+                timeout_secs: 3600.1,
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_config(&LoadTestConfig {
+                timeout_secs: 1e20,
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_config(&LoadTestConfig {
                 max_error_rate: 1.5,
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_config(&LoadTestConfig {
+                max_429_rate: -0.01,
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_config(&LoadTestConfig {
+                max_429_rate: 1.01,
                 ..base.clone()
             })
             .is_err()

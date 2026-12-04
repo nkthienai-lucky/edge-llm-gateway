@@ -5,7 +5,7 @@ use reqwest::{Client, StatusCode};
 use serde::Serialize;
 use tokio::task::JoinSet;
 
-use crate::control::build_http_client;
+use crate::control::{build_http_client, sanitize_url_for_error};
 
 /// HTTP method supported by the concurrent burst test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,10 +68,28 @@ enum RequestOutcome {
     OtherError,
 }
 
-/// Joins a base URL and relative path with a single `/` separator.
+/// Joins a base URL and relative path with a single `/` separator, stripping any
+/// embedded credentials, query string, or fragment from `base` while preserving
+/// any query suffix on `path`.
 pub fn join_url(base: &str, path: &str) -> String {
-    let clean_base = base.trim_end_matches('/');
     let clean_path = path.trim_start_matches('/');
+    if let Ok(mut parsed) = reqwest::Url::parse(base) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let normalized_path = parsed.path().trim_end_matches('/').to_string();
+        parsed.set_path(&normalized_path);
+        let serialized = parsed.to_string();
+        let clean_base = serialized.trim_end_matches('/');
+        return if clean_path.is_empty() {
+            clean_base.to_string()
+        } else {
+            format!("{clean_base}/{clean_path}")
+        };
+    }
+
+    let clean_base = base.trim_end_matches('/');
     if clean_path.is_empty() {
         clean_base.to_string()
     } else {
@@ -82,10 +100,10 @@ pub fn join_url(base: &str, path: &str) -> String {
 /// Redacts an API key so secrets are never leaked in CLI summaries.
 pub fn redact_secret(secret: &str) -> String {
     let char_count = secret.chars().count();
-    if char_count <= 12 {
+    if char_count <= 16 {
         return "[REDACTED]".to_string();
     }
-    let prefix: String = secret.chars().take(8).collect();
+    let prefix: String = secret.chars().take(4).collect();
     let suffix: String = secret
         .chars()
         .rev()
@@ -215,7 +233,7 @@ pub async fn run_burst_test(config: &BurstConfig) -> Result<BurstSummary> {
 /// Formats a concise human-readable summary with the API key redacted.
 pub fn format_summary(summary: &BurstSummary, config: &BurstConfig) -> String {
     let status = if summary.passed { "PASS" } else { "FAIL" };
-    let target = join_url(&config.url, &config.path);
+    let target = sanitize_url_for_error(&join_url(&config.url, &config.path));
     let redacted_key = redact_secret(&config.api_key);
     format!(
         "[{status}] {} {target} (route={}, key={redacted_key})\n  total={} ok={} (expected={}) rate_limited(429)={} other_errors={} p50={:.2}ms p95={:.2}ms",
@@ -245,6 +263,25 @@ mod tests {
             join_url("https://gw.example.com", "health"),
             "https://gw.example.com/health"
         );
+        assert_eq!(
+            join_url("https://gw.example.com/", ""),
+            "https://gw.example.com"
+        );
+    }
+
+    #[test]
+    fn join_url_strips_base_credentials_query_fragment_and_keeps_path_query() {
+        assert_eq!(
+            join_url(
+                "https://alice:hunter2@gw.example.com:8443/prefix/?token=secret#frag",
+                "/admin/prompts?slug=json-extract"
+            ),
+            "https://gw.example.com:8443/prefix/admin/prompts?slug=json-extract"
+        );
+        assert_eq!(
+            join_url("not a url/", "/health?check=1"),
+            "not a url/health?check=1"
+        );
     }
 
     #[test]
@@ -252,8 +289,10 @@ mod tests {
         let full = "gw_live_abcdef1234567890xyz";
         let redacted = redact_secret(full);
         assert!(!redacted.contains("abcdef1234567890"));
-        assert_eq!(redacted, "gw_live_...0xyz");
+        assert_eq!(redacted, "gw_l...0xyz");
         assert_eq!(redact_secret("short-key"), "[REDACTED]");
+        assert_eq!(redact_secret("1234567890123456"), "[REDACTED]");
+        assert_eq!(redact_secret("12345678901234567"), "1234...4567");
     }
 
     #[test]
@@ -268,12 +307,12 @@ mod tests {
     #[test]
     fn format_summary_redacts_api_key() {
         let config = BurstConfig {
-            url: "http://127.0.0.1:8787".to_string(),
+            url: "http://alice:hunter2@127.0.0.1:8787?tok=secret#frag".to_string(),
             api_key: "gw_live_super_secret_token_9999".to_string(),
             count: 15,
             expect_allowed: 5,
             route: "auto:fastest".to_string(),
-            path: "/v1/chat/completions".to_string(),
+            path: "/v1/chat/completions?foo=bar".to_string(),
             method: BurstMethod::Post,
         };
         let summary = BurstSummary {
@@ -288,6 +327,9 @@ mod tests {
         let output = format_summary(&summary, &config);
         assert!(output.contains("[PASS]"));
         assert!(!output.contains("super_secret_token"));
-        assert!(output.contains("gw_live_...9999"));
+        assert!(!output.contains("hunter2"));
+        assert!(!output.contains("alice:"));
+        assert!(!output.contains("foo=bar"));
+        assert!(output.contains("gw_l...9999"));
     }
 }

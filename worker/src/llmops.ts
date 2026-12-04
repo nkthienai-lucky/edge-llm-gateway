@@ -273,6 +273,12 @@ async function postJsonExport(
       return;
     }
 
+    if (!res.ok) {
+      console.warn(
+        `[llmops] telemetry export failed: HTTP ${res.status} on ${new URL(validatedUrl).pathname}`,
+      );
+    }
+
     await res.body?.cancel().catch(() => {});
   } catch {
     // Telemetry export failures must never throw or disrupt client responses.
@@ -540,6 +546,8 @@ function getGrafanaConfig(env: Env): {
   };
 }
 
+const CANARY_PROVIDERS = new Set(["cf-byo-lora", "modal-vllm"]);
+
 function otlpResource(): Record<string, unknown> {
   return {
     attributes: [
@@ -581,8 +589,13 @@ async function exportGrafanaOtlpTelemetry(
       : Date.now();
   const endMs = Number.isSafeInteger(rawEndMs) ? rawEndMs : Date.now();
   const startMs = Math.max(0, endMs - safeTotalMs);
-  const startNano = (BigInt(startMs) * 1_000_000n).toString();
-  const endNano = (BigInt(endMs) * 1_000_000n).toString();
+  const jitterUs = parseInt(traceId.slice(0, 4), 16) % 1000;
+  const microJitterNs = BigInt(Number.isFinite(jitterUs) ? jitterUs : 0) * 1_000n;
+  const startNanoBig =
+    BigInt(startMs) * 1_000_000n + (safeTotalMs > 0 ? microJitterNs : 0n);
+  const endNanoBig = BigInt(endMs) * 1_000_000n + microJitterNs;
+  const startNano = startNanoBig.toString();
+  const endNano = endNanoBig.toString();
   const ttftValue =
     record.ttftMs !== null && Number.isFinite(record.ttftMs)
       ? Math.max(0, Math.round(record.ttftMs))
@@ -627,6 +640,9 @@ async function exportGrafanaOtlpTelemetry(
     ],
   });
 
+  // Stateless Workers cannot hold cumulative counter state across invocations, so they emit
+  // OTLP DELTA (aggregationTemporality: 1) monotonic sums. Route OTLP through Grafana Alloy
+  // / OTel Collector with the `deltatocumulative` processor in front of Grafana Cloud Mimir.
   const metrics: Array<Record<string, unknown>> = [
     {
       name: "gw_requests_total",
@@ -731,6 +747,62 @@ async function exportGrafanaOtlpTelemetry(
             asInt: "1",
           },
         ],
+      },
+    });
+  }
+
+  const canaryDataPoints: Array<Record<string, unknown>> = [];
+  const isCanaryExperiment = Boolean(
+    record.experimentRef && record.experimentRef.includes("canary"),
+  );
+
+  for (const attempt of record.failedAttempts) {
+    if (
+      CANARY_PROVIDERS.has(attempt.provider) ||
+      safeRoute === "auto:distilled" ||
+      isCanaryExperiment
+    ) {
+      const outcome =
+        attempt.errorCode === "canary_schema_invalid" ? "schema_invalid" : "error";
+      canaryDataPoints.push({
+        attributes: [
+          { key: "gw.route", value: { stringValue: safeRoute } },
+          { key: "gw.provider", value: { stringValue: attempt.provider } },
+          { key: "gw.outcome", value: { stringValue: outcome } },
+        ],
+        startTimeUnixNano: startNano,
+        timeUnixNano: endNano,
+        asInt: "1",
+      });
+    }
+  }
+
+  if (
+    record.provider !== "none" &&
+    record.statusCode !== 429 &&
+    (CANARY_PROVIDERS.has(record.provider) || safeRoute === "auto:distilled")
+  ) {
+    const finalOutcome = record.ok && record.statusCode === 200 ? "ok" : "error";
+    canaryDataPoints.push({
+      attributes: [
+        { key: "gw.route", value: { stringValue: safeRoute } },
+        { key: "gw.provider", value: { stringValue: record.provider } },
+        { key: "gw.outcome", value: { stringValue: finalOutcome } },
+      ],
+      startTimeUnixNano: startNano,
+      timeUnixNano: endNano,
+      asInt: "1",
+    });
+  }
+
+  if (canaryDataPoints.length > 0) {
+    metrics.push({
+      name: "gw_canary_attempts_total",
+      unit: "1",
+      sum: {
+        aggregationTemporality: 1,
+        isMonotonic: true,
+        dataPoints: canaryDataPoints,
       },
     });
   }

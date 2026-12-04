@@ -307,7 +307,7 @@
     },
     {
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "description": "Real-time OTLP HTTP 200 availability for auto:distilled / explicit routes (SLO >= 95.0%, Alert & Canary Rollback if < 92.0%). JSON Schema pass rate (>= 95.0%) and Field F1 gates are enforced offline by gw-cli eval and D1 model_versions.",
+      "description": "Real-time OTLP canary / distilled attempt availability from gw_canary_attempts_total (gw_outcome=\"ok\" vs schema_invalid/error; SLO >= 95.0%, Alert & Canary Rollback if < 92.0%). JSON Schema pass rate (>= 95.0%) and Field F1 gates are enforced offline by gw-cli eval and D1 model_versions.",
       "fieldConfig": {
         "defaults": {
           "unit": "percentunit",
@@ -328,12 +328,12 @@
       "id": 501,
       "targets": [
         {
-          "expr": "sum by (gw_provider) (rate(gw_requests_total{gw_route=~\"auto:distilled|explicit\",http_status_code=\"200\"}[15m])) / clamp_min(sum by (gw_provider) (rate(gw_requests_total{gw_route=~\"auto:distilled|explicit\"}[15m])), 1e-9) or (0 * sum by (gw_provider) (rate(gw_requests_total{gw_route=~\"auto:distilled|explicit\"}[15m])))",
-          "legendFormat": "HTTP 200 Availability ({{gw_provider}})",
+          "expr": "sum by (gw_provider) (rate(gw_canary_attempts_total{gw_outcome=\"ok\"}[15m])) / clamp_min(sum by (gw_provider) (rate(gw_canary_attempts_total[15m])), 1e-9) or (0 * sum by (gw_provider) (rate(gw_canary_attempts_total[15m])))",
+          "legendFormat": "Canary Availability ({{gw_provider}})",
           "refId": "A"
         }
       ],
-      "title": "Canary / Distilled HTTP 200 Availability (SLO >= 95%, Rollback < 92%)",
+      "title": "Canary / Distilled Attempt Availability (SLO >= 95%, Rollback < 92%)",
       "type": "timeseries"
     },
     {

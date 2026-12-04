@@ -13,7 +13,7 @@
 | **Cache Hit Latency** (`HIT-L1` / `HIT-L2`) | P95 `< 80 ms` | P95 `> 200 ms` |
 | **Auto-Fastest TTFT** (`MISS`) | P50 `< 450 ms`, P95 `< 1,200 ms` | P95 `> 2,500 ms` trong 10 phút |
 | **Student JSON Schema Pass Rate** | `>= 95.0%` | Tụt xuống `< 92.0%` → kích hoạt rollback Canary |
-| **Free Quota Headroom** | `< 80%` trần ngày (Workers/D1/Langfuse/Groq) | Vượt `85%` quota ngày → tự chuyển route tiết kiệm |
+| **Free Quota Headroom** | `< 80%` trần ngày (Workers/D1/Langfuse/Groq) | Vượt `85%` quota ngày → tự chuyển route tiết kiệm (theo dõi quota & circuit breaker trong D1/Admin UI, không phát thành series Prometheus) |
 
 ---
 
@@ -70,16 +70,16 @@ Request Done
 ### 2.2 Grafana Cloud Free (OTLP/HTTP JSON — `14 ngày` retention)
 - **Endpoints:**
   - Traces (Tempo): `POST ${GRAFANA_OTLP_ENDPOINT}/v1/traces` (`resourceSpans` theo đặc tả OTLP JSON)
-  - Metrics (Prometheus): `POST ${GRAFANA_OTLP_ENDPOINT}/v1/metrics` (`gw_requests_total`, `gw_ttft_ms`, `gw_cache_hits_total`, `gw_provider_failovers_total`, `gw_rate_limit_429_total` — được phát bởi `worker/src/llmops.ts`; còn Worker CPU time / `gw_worker_cpu_ms` được theo dõi qua Cloudflare Workers Observability, không phát từ `worker/src/llmops.ts`)
+  - Metrics (Prometheus): `POST ${GRAFANA_OTLP_ENDPOINT}/v1/metrics` (`gw_requests_total`, `gw_ttft_ms`, `gw_cache_hits_total`, `gw_canary_attempts_total`, `gw_provider_failovers_total`, `gw_rate_limit_429_total` — được phát bởi `worker/src/llmops.ts`; còn Worker CPU time / `gw_worker_cpu_ms` được theo dõi qua Cloudflare Workers Observability, không phát từ `worker/src/llmops.ts`). Lưu ý: stateless Workers phát counter theo `DELTA` (`aggregationTemporality: 1`), nên khi đẩy vào Grafana Cloud Mimir cần đặt Grafana Alloy / OTel Collector với `otelcol.processor.deltatocumulative` ở trước.
   - Logs (Loki): `POST ${GRAFANA_OTLP_ENDPOINT}/v1/logs` (structured JSON logs **đã loại bỏ hoàn toàn API key & PII**)
 - **Auth:** `Authorization: Basic ${base64(GRAFANA_INSTANCE_ID + ":" + GRAFANA_API_TOKEN)}`
 
 ### 2.3 Bộ Panel Grafana Dashboard (`ops/grafana-dashboard.json`)
 1. **Throughput & Availability:** Req/s theo route (`auto:fastest`, `smart`, `distilled`), % `2xx` vs `429` vs `5xx`.
 2. **Latency Breakdown:** P50 / P95 / P99 TTFT theo từng provider (`Groq` vs `Gemini 3.5/3.8` vs `Mistral` vs `SambaNova` vs `BYO-LoRA` vs `Modal vLLM`).
-3. **Cache Efficiency:** Tỷ lệ `HIT-L1`, `HIT-L2`, `MISS`, ước tính số token & USD tiết kiệm được.
-4. **Resilience & Quotas:** Trạng thái Circuit Breaker (`0=CLOSED, 1=HALF_OPEN, 2=OPEN`), số lần failover, % tiêu thụ quota ngày trên Workers AI / Groq / D1.
-5. **Canary / Quality:** So sánh `schema_pass_rate` và `judge_score` giữa Teacher vs Student SLM theo thời gian.
+3. **Cache Efficiency:** Tỷ lệ `HIT-L1`, `HIT-L2`, `MISS`, ước tính số token tiết kiệm được (`* 512` token/hit trong Panel `302`; USD ước tính xem trong D1/Admin UI).
+4. **Resilience & Quotas:** Số lần failover & tỷ lệ lỗi 429 trên Grafana (`gw_provider_failovers_total`, `gw_rate_limit_429_total`); trạng thái Circuit Breaker (`CLOSED`/`HALF_OPEN`/`OPEN`) và % tiêu thụ quota ngày trên Workers AI / Groq / D1 xem trong D1/Admin UI (`/admin/overview`).
+5. **Canary / Quality:** Theo dõi runtime `gw_canary_attempts_total` (ok vs `schema_invalid` / lỗi theo provider canary) và log failover trên Loki; còn `schema_pass_rate`, `field_f1`, và `judge_score` đánh giá chi tiết lưu tại D1 (`/admin/flywheel/samples`, `gw-cli eval`).
 
 ---
 

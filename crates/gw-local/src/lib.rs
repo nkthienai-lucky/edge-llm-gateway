@@ -152,6 +152,7 @@ pub fn build_app(config: LocalConfig) -> Result<(Router, Arc<AppState>)> {
         .route("/admin/overview", any(routes::route_admin_overview))
         .route("/admin/logs", any(routes::route_admin_logs))
         .route("/admin/prompts", any(routes::route_admin_prompts))
+        .route("/admin/prompts/{id}", any(routes::route_admin_prompt_by_id))
         .route("/admin/cache/purge", any(routes::route_admin_cache_purge))
         .route("/v1/models", any(routes::route_v1_models))
         .route(

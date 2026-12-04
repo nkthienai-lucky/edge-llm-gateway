@@ -2747,3 +2747,116 @@ async fn scenario_16_mid_stream_upstream_error_logs_status_502() {
     assert_eq!(status_code, 502);
     assert_eq!(error_code.as_deref(), Some("upstream_stream_error"));
 }
+
+#[tokio::test]
+async fn admin_prompt_patch_validates_body_returns_404_405_and_updates_active_state() {
+    let (base_url, _state) = spawn_gateway(LocalConfig {
+        sqlite_path: ":memory:".to_string(),
+        mock_upstream: true,
+        admin_token: Some(ADMIN_TOKEN.to_string()),
+        key_pepper: Some(KEY_PEPPER.to_string()),
+        ..LocalConfig::default()
+    })
+    .await;
+
+    let client = Client::new();
+    let p1_res = client
+        .post(format!("{base_url}/admin/prompts"))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "slug": "patch-test",
+            "version": 1,
+            "system_template": "system v1",
+            "default_route": "auto:smart"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p1_res.status(), StatusCode::CREATED);
+    let p1: Value = p1_res.json().await.unwrap();
+    let p1_id = p1["id"].as_str().unwrap().to_string();
+
+    let p2_res = client
+        .post(format!("{base_url}/admin/prompts"))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "slug": "patch-test",
+            "version": 2,
+            "system_template": "system v2",
+            "default_route": "auto:smart"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p2_res.status(), StatusCode::CREATED);
+    let p2: Value = p2_res.json().await.unwrap();
+    let p2_id = p2["id"].as_str().unwrap().to_string();
+
+    // Unsupported method -> 405
+    let method_err = client
+        .get(format!("{base_url}/admin/prompts/{p2_id}"))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(method_err.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    // Invalid payloads -> 400
+    for bad_body in [
+        json!({}),
+        json!({ "is_active": "false" }),
+        json!({ "is_active": false, "system_template": "mutated" }),
+    ] {
+        let bad = client
+            .patch(format!("{base_url}/admin/prompts/{p2_id}"))
+            .bearer_auth(ADMIN_TOKEN)
+            .json(&bad_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            bad.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for body {bad_body}"
+        );
+    }
+
+    // Missing ID -> 404
+    let missing = client
+        .patch(format!("{base_url}/admin/prompts/prm_nonexistent"))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({ "is_active": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // Valid PATCH -> 200 and updated record
+    let patched = client
+        .patch(format!("{base_url}/admin/prompts/{p2_id}"))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({ "is_active": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patched.status(), StatusCode::OK);
+    let patched_json: Value = patched.json().await.unwrap();
+    assert_eq!(patched_json["id"], p2_id);
+    assert_eq!(patched_json["prompt_ref"], "patch-test@v2");
+    assert_eq!(patched_json["is_active"], false);
+
+    // Active listing now returns only v1
+    let active_list: Value = client
+        .get(format!("{base_url}/admin/prompts?slug=patch-test"))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let active_prompts = active_list["prompts"].as_array().unwrap();
+    assert_eq!(active_prompts.len(), 1);
+    assert_eq!(active_prompts[0]["id"], p1_id);
+    assert_eq!(active_prompts[0]["is_active"], true);
+}

@@ -1253,4 +1253,288 @@ describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)
       ),
     ).toBe(true);
   });
+
+  it("10. logs sanitized console.warn on HTTP 400 telemetry export without throwing or leaking secrets", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      return new Response("SECRET_RESPONSE_BODY_LEAK", { status: 400 });
+    });
+
+    const mergedEnv: Env = {
+      ...(env as unknown as Env),
+      ...GRAFANA_ENV,
+    };
+    const auth: AuthContext = {
+      tenantId: "ten_default",
+      tenantPlan: "free",
+      privacyMode: "standard",
+      dailyBudgetUsd: 0,
+      apiKeyId: "key_1",
+      scopes: ["chat"],
+      allowedRoutes: ["auto:fastest"],
+      rpmLimit: 100,
+      rpdLimit: 1000,
+      tpmLimit: 100000,
+      isInternal: false,
+    };
+
+    await expect(
+      exportLlmopsTelemetryWaitUntil(mergedEnv, auth, {
+        requestId: "req_http_400_warn",
+        routeMode: "auto:fastest",
+        provider: "groq",
+        modelUsed: "openai/gpt-oss-20b",
+        promptRef: null,
+        experimentRef: null,
+        cacheStatus: "MISS",
+        statusCode: 200,
+        errorCode: null,
+        ttftMs: 25,
+        totalMs: 60,
+        promptTokens: 5,
+        completionTokens: 5,
+        estimatedCostUsd: 0,
+        ok: true,
+        createdAtSec: 1733270400,
+        failedAttempts: [],
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(warnSpy).toHaveBeenCalled();
+    const warnings = warnSpy.mock.calls.map((args) => args.map(String).join(" "));
+    expect(warnings.some((w) => w.includes("HTTP 400") && w.includes("/otlp/v1/"))).toBe(true);
+    for (const w of warnings) {
+      expect(w).not.toContain("glc_SECRET_GRAFANA_TOKEN_999");
+      expect(w).not.toContain("Basic ");
+      expect(w).not.toContain("SECRET_RESPONSE_BODY_LEAK");
+    }
+  });
+
+  it("11. emits gw_canary_attempts_total for canary schema_invalid fallback, cf-byo-lora ok, and omits on 429", async () => {
+    const metricsPayloads: Array<{
+      resourceMetrics: Array<{
+        scopeMetrics: Array<{
+          metrics: Array<{
+            name: string;
+            sum?: {
+              aggregationTemporality: number;
+              isMonotonic: boolean;
+              dataPoints: Array<{
+                attributes: Array<{ key: string; value: { stringValue?: string } }>;
+                asInt: string;
+              }>;
+            };
+          }>;
+        }>;
+      }>;
+    }> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      if (url.endsWith("/v1/metrics") && typeof init?.body === "string") {
+        metricsPayloads.push(JSON.parse(init.body));
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    const mergedEnv: Env = {
+      ...(env as unknown as Env),
+      ...GRAFANA_ENV,
+    };
+    const auth: AuthContext = {
+      tenantId: "ten_default",
+      tenantPlan: "free",
+      privacyMode: "standard",
+      dailyBudgetUsd: 0,
+      apiKeyId: "key_1",
+      scopes: ["chat"],
+      allowedRoutes: ["auto:smart", "auto:distilled"],
+      rpmLimit: 100,
+      rpdLimit: 1000,
+      tpmLimit: 100000,
+      isInternal: false,
+    };
+
+    const getAttr = (
+      attrs: Array<{ key: string; value: { stringValue?: string } }>,
+      key: string,
+    ): string | undefined => attrs.find((a) => a.key === key)?.value.stringValue;
+
+    // 11a. Failed cf-byo-lora schema_invalid with fallback to groq (200)
+    await exportLlmopsTelemetryWaitUntil(mergedEnv, auth, {
+      requestId: "req_canary_fallback_1",
+      routeMode: "auto:smart",
+      provider: "groq",
+      modelUsed: "openai/gpt-oss-20b",
+      promptRef: null,
+      experimentRef: "exp_canary_v1",
+      cacheStatus: "MISS",
+      statusCode: 200,
+      errorCode: null,
+      ttftMs: 80,
+      totalMs: 140,
+      promptTokens: 10,
+      completionTokens: 10,
+      estimatedCostUsd: 0,
+      ok: true,
+      createdAtSec: 1733270400,
+      failedAttempts: [
+        { provider: "cf-byo-lora", errorCode: "canary_schema_invalid", retryAfterSec: null },
+      ],
+    });
+
+    const fallbackCanary = metricsPayloads[0].resourceMetrics[0].scopeMetrics[0].metrics.find(
+      (m) => m.name === "gw_canary_attempts_total",
+    );
+    expect(fallbackCanary).toBeDefined();
+    expect(fallbackCanary!.sum!.aggregationTemporality).toBe(1);
+    expect(fallbackCanary!.sum!.isMonotonic).toBe(true);
+    expect(fallbackCanary!.sum!.dataPoints).toHaveLength(1);
+    expect(getAttr(fallbackCanary!.sum!.dataPoints[0].attributes, "gw.provider")).toBe("cf-byo-lora");
+    expect(getAttr(fallbackCanary!.sum!.dataPoints[0].attributes, "gw.outcome")).toBe("schema_invalid");
+    expect(getAttr(fallbackCanary!.sum!.dataPoints[0].attributes, "gw.route")).toBe("auto:smart");
+    expect(fallbackCanary!.sum!.dataPoints[0].asInt).toBe("1");
+
+    // 11b. Direct cf-byo-lora success (200)
+    metricsPayloads.length = 0;
+    await exportLlmopsTelemetryWaitUntil(mergedEnv, auth, {
+      requestId: "req_canary_ok_1",
+      routeMode: "auto:distilled",
+      provider: "cf-byo-lora",
+      modelUsed: "@cf/lora/student-v1",
+      promptRef: null,
+      experimentRef: "exp_canary_v1",
+      cacheStatus: "MISS",
+      statusCode: 200,
+      errorCode: null,
+      ttftMs: 65,
+      totalMs: 110,
+      promptTokens: 10,
+      completionTokens: 10,
+      estimatedCostUsd: 0,
+      ok: true,
+      createdAtSec: 1733270400,
+      failedAttempts: [],
+    });
+
+    const okCanary = metricsPayloads[0].resourceMetrics[0].scopeMetrics[0].metrics.find(
+      (m) => m.name === "gw_canary_attempts_total",
+    );
+    expect(okCanary).toBeDefined();
+    expect(okCanary!.sum!.dataPoints).toHaveLength(1);
+    expect(getAttr(okCanary!.sum!.dataPoints[0].attributes, "gw.provider")).toBe("cf-byo-lora");
+    expect(getAttr(okCanary!.sum!.dataPoints[0].attributes, "gw.outcome")).toBe("ok");
+    expect(getAttr(okCanary!.sum!.dataPoints[0].attributes, "gw.route")).toBe("auto:distilled");
+    expect(okCanary!.sum!.dataPoints[0].asInt).toBe("1");
+
+    // 11c. 429 rate-limit record (provider="none") never emits gw_canary_attempts_total
+    metricsPayloads.length = 0;
+    await exportLlmopsTelemetryWaitUntil(mergedEnv, auth, {
+      requestId: "req_canary_429_1",
+      routeMode: "auto:distilled",
+      provider: "none",
+      modelUsed: "none",
+      promptRef: null,
+      experimentRef: null,
+      cacheStatus: "BYPASS",
+      statusCode: 429,
+      errorCode: "rate_limit_exceeded",
+      ttftMs: null,
+      totalMs: 3,
+      promptTokens: 0,
+      completionTokens: 0,
+      estimatedCostUsd: 0,
+      ok: false,
+      createdAtSec: 1733270400,
+      failedAttempts: [],
+    });
+
+    const rlMetrics = metricsPayloads[0].resourceMetrics[0].scopeMetrics[0].metrics;
+    expect(rlMetrics.some((m) => m.name === "gw_rate_limit_429_total")).toBe(true);
+    expect(rlMetrics.some((m) => m.name === "gw_canary_attempts_total")).toBe(false);
+  });
+
+  it("12. adds deterministic microsecond jitter so concurrent requests with identical createdAtSec and totalMs emit distinct gw_ttft_ms timeUnixNano", async () => {
+    const ttftTimestamps: string[] = [];
+    const reqRanges: Array<{ start: string; end: string }> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      if (url.endsWith("/v1/metrics") && typeof init?.body === "string") {
+        const payload = JSON.parse(init.body) as {
+          resourceMetrics: Array<{
+            scopeMetrics: Array<{
+              metrics: Array<{
+                name: string;
+                gauge?: { dataPoints: Array<{ timeUnixNano: string }> };
+                sum?: { dataPoints: Array<{ startTimeUnixNano: string; timeUnixNano: string }> };
+              }>;
+            }>;
+          }>;
+        };
+        const list = payload.resourceMetrics[0].scopeMetrics[0].metrics;
+        const ttft = list.find((m) => m.name === "gw_ttft_ms");
+        const reqs = list.find((m) => m.name === "gw_requests_total");
+        if (ttft?.gauge?.dataPoints[0]) {
+          ttftTimestamps.push(ttft.gauge.dataPoints[0].timeUnixNano);
+        }
+        if (reqs?.sum?.dataPoints[0]) {
+          reqRanges.push({
+            start: reqs.sum.dataPoints[0].startTimeUnixNano,
+            end: reqs.sum.dataPoints[0].timeUnixNano,
+          });
+        }
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    const mergedEnv: Env = {
+      ...(env as unknown as Env),
+      ...GRAFANA_ENV,
+    };
+    const auth: AuthContext = {
+      tenantId: "ten_default",
+      tenantPlan: "free",
+      privacyMode: "standard",
+      dailyBudgetUsd: 0,
+      apiKeyId: "key_1",
+      scopes: ["chat"],
+      allowedRoutes: ["auto:fastest"],
+      rpmLimit: 100,
+      rpdLimit: 1000,
+      tpmLimit: 100000,
+      isInternal: false,
+    };
+
+    for (const requestId of [
+      "00010000000000000000000000000001",
+      "00020000000000000000000000000002",
+    ]) {
+      await exportLlmopsTelemetryWaitUntil(mergedEnv, auth, {
+        requestId,
+        routeMode: "auto:fastest",
+        provider: "groq",
+        modelUsed: "openai/gpt-oss-20b",
+        promptRef: null,
+        experimentRef: null,
+        cacheStatus: "MISS",
+        statusCode: 200,
+        errorCode: null,
+        ttftMs: 40,
+        totalMs: 120,
+        promptTokens: 5,
+        completionTokens: 5,
+        estimatedCostUsd: 0,
+        ok: true,
+        createdAtSec: 1733270400,
+        failedAttempts: [],
+      });
+    }
+
+    expect(ttftTimestamps).toHaveLength(2);
+    expect(ttftTimestamps[0]).not.toBe(ttftTimestamps[1]);
+    for (const r of reqRanges) {
+      expect(BigInt(r.start) <= BigInt(r.end)).toBe(true);
+    }
+  });
 });

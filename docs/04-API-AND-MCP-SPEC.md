@@ -19,7 +19,7 @@
 | `X-GW-Cache` | `default` \| `bypass` \| `exact-only` | `default` | Điều khiển L1/L2 cache |
 | `X-GW-Prompt` | `<slug>` \| `<slug>@v<N>` | *(none)* | Nạp system prompt (+ schema nếu có) từ Prompt Registry; bỏ `@v<N>` sẽ áp dụng A/B experiment nếu đang bật |
 | `X-GW-Prompt-Mode` | `prepend` \| `override` | `prepend` | Nếu caller đã gửi `system` message: chèn prompt registry lên trước hoặc ghi đè |
-| `X-GW-Session` | string (`<= 64` chars) | *(none)* | Nhóm các lượt gọi vào cùng trace session trên Langfuse |
+| `X-GW-Session` | string (`1–128` printable ASCII chars, no whitespace) | *(none)* | Nhóm các lượt gọi vào cùng trace session trên Langfuse |
 | `X-Data-Privacy` | `standard` \| `strict` | `standard` | `strict` = bỏ qua Gemini free tier, tắt cache L1/L2, tắt lưu flywheel |
 | `X-Commercial-Safe` | `false` \| `true` | `false` | `true` = loại bỏ NVIDIA NIM free tier (vốn chỉ cấp phép thử nghiệm phi thương mại) |
 

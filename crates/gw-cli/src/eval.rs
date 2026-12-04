@@ -558,6 +558,18 @@ fn teacher_chat_url(base_or_full: &str) -> String {
     }
 }
 
+fn validate_path_segment<'a>(label: &str, raw: &'a str) -> Result<&'a str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#'))
+    {
+        anyhow::bail!("invalid {label} path segment: '{trimmed}'");
+    }
+    Ok(trimmed)
+}
+
 async fn call_teacher_judge(
     client: &Client,
     teacher_url: &str,
@@ -569,7 +581,7 @@ async fn call_teacher_judge(
     let model = teacher_model
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("gpt-4o-mini");
+        .unwrap_or("gemini-3.5-flash-lite");
 
     let input_preview = sample
         .get("input_redacted_json")
@@ -822,7 +834,7 @@ pub async fn run_flywheel_score(cfg: &FlywheelScoreConfig) -> Result<CommandOutc
         score_sum += final_score;
 
         if let Some((ref gw_url, ref admin_token)) = gateway_auth {
-            let sample_id = obj
+            let raw_sample_id = obj
                 .get("id")
                 .and_then(Value::as_str)
                 .map(str::trim)
@@ -834,6 +846,7 @@ pub async fn run_flywheel_score(cfg: &FlywheelScoreConfig) -> Result<CommandOutc
                         cfg.input.display()
                     )
                 })?;
+            let sample_id = validate_path_segment("sample id", raw_sample_id)?;
             let patch_url = join_url(gw_url, &format!("/admin/flywheel/samples/{sample_id}"));
             let c = client.as_ref().expect("http client built");
             let resp = c
@@ -1287,8 +1300,9 @@ pub async fn run_model_promote(cfg: &ModelPromoteConfig) -> Result<CommandOutcom
         (None, None) => None,
     };
 
+    let model_id = validate_path_segment("model id", &cfg.id)?;
     let client = build_http_client()?;
-    let target = join_url(&cfg.url, &format!("/admin/models/{}", cfg.id.trim()));
+    let target = join_url(&cfg.url, &format!("/admin/models/{model_id}"));
 
     let mut payload = json!({
         "status": cfg.target.as_str(),

@@ -177,7 +177,7 @@ async fn flywheel_export_applies_double_layer_scrub_pii_and_writes_clean_jsonl()
                         "task_type": "json_extract",
                         "prompt_slug": "invoice",
                         "teacher_provider": "gemini",
-                        "teacher_model": "gemini-2.5-flash",
+                        "teacher_model": "gemini-3.5-flash-lite",
                         "input_redacted_json": "[{\"role\":\"user\",\"content\":\"Khách Nguyễn Văn An SĐT 0912345678 email an@example.com CCCD 079201001234\"}]",
                         "output_json": "{\"name\":\"Nguyễn Văn An\",\"token\":\"gw_live_leak_1234567890\"}",
                         "schema_valid": 1,
@@ -624,7 +624,7 @@ async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_n
         &tight_baseline,
         json!({
             "teacher_provider": "gemini",
-            "teacher_model": "gemini-2.5-flash",
+            "teacher_model": "gemini-3.5-flash-lite",
             "dataset": "eval/dev.jsonl",
             "sample_count": 64,
             "schema_pass_rate": 0.96,

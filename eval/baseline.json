@@ -1,6 +1,6 @@
 {
   "teacher_provider": "gemini",
-  "teacher_model": "gemini-2.5-flash",
+  "teacher_model": "gemini-3.5-flash-lite",
   "dataset": "eval/dev.jsonl",
   "sample_count": 64,
   "schema_pass_rate": 0.96,

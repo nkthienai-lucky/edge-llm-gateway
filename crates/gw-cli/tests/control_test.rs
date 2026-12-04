@@ -943,7 +943,7 @@ fn parses_m3_subcommands_and_env_fallbacks() {
         "--teacher-api-key",
         "sk-teacher-1234",
         "--teacher-model",
-        "gemini-2.5-flash",
+        "gemini-3.5-flash-lite",
         "--push-to-gateway",
     ])
     .expect("parse flywheel score");
@@ -965,7 +965,7 @@ fn parses_m3_subcommands_and_env_fallbacks() {
             assert_eq!(out.to_string_lossy(), "/tmp/scored.jsonl");
             assert_eq!(teacher_url.as_deref(), Some("https://api.example.com/v1"));
             assert_eq!(teacher_api_key.as_deref(), Some("sk-teacher-1234"));
-            assert_eq!(teacher_model.as_deref(), Some("gemini-2.5-flash"));
+            assert_eq!(teacher_model.as_deref(), Some("gemini-3.5-flash-lite"));
             assert!(push_to_gateway);
             assert_eq!(url.as_deref(), Some("http://127.0.0.1:28787"));
             assert_eq!(admin_token.as_deref(), Some("env_adm_m3_token"));

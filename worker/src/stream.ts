@@ -269,6 +269,7 @@ function processSseFrame(
   isDone: boolean;
   usage: ParsedUsage | null;
   parsedChunk: Record<string, unknown> | null;
+  shouldAbortCapture: boolean;
 } {
   const dataLines: string[] = [];
   for (const line of frame.split("\n")) {
@@ -284,6 +285,7 @@ function processSseFrame(
       isDone: false,
       usage: null,
       parsedChunk: null,
+      shouldAbortCapture: false,
     };
   }
 
@@ -294,11 +296,37 @@ function processSseFrame(
       isDone: true,
       usage: null,
       parsedChunk: null,
+      shouldAbortCapture: false,
     };
   }
 
   try {
-    const parsed = JSON.parse(joined) as Record<string, unknown>;
+    const rawParsed = JSON.parse(joined) as unknown;
+    if (
+      typeof rawParsed !== "object" ||
+      rawParsed === null ||
+      Array.isArray(rawParsed)
+    ) {
+      return {
+        outFrame: `${frame}\n\n`,
+        isDone: false,
+        usage: null,
+        parsedChunk: null,
+        shouldAbortCapture: true,
+      };
+    }
+
+    const parsed = rawParsed as Record<string, unknown>;
+    if (parsed.error !== undefined) {
+      return {
+        outFrame: `${frame}\n\n`,
+        isDone: false,
+        usage: null,
+        parsedChunk: null,
+        shouldAbortCapture: true,
+      };
+    }
+
     const usage = extractUsage(parsed);
 
     if (isWorkersAi || (typeof parsed.response === "string" && !Array.isArray(parsed.choices))) {
@@ -320,6 +348,7 @@ function processSseFrame(
           isDone: false,
           usage,
           parsedChunk: normalized,
+          shouldAbortCapture: false,
         };
       }
 
@@ -350,6 +379,7 @@ function processSseFrame(
           isDone: false,
           usage,
           parsedChunk: normalized,
+          shouldAbortCapture: false,
         };
       }
     }
@@ -358,7 +388,8 @@ function processSseFrame(
       outFrame: `${frame}\n\n`,
       isDone: false,
       usage,
-      parsedChunk: typeof parsed === "object" && parsed !== null ? parsed : null,
+      parsedChunk: parsed,
+      shouldAbortCapture: false,
     };
   } catch {
     return {
@@ -366,6 +397,7 @@ function processSseFrame(
       isDone: false,
       usage: null,
       parsedChunk: null,
+      shouldAbortCapture: true,
     };
   }
 }
@@ -1168,13 +1200,16 @@ function createSseResponseStream(
         completionId,
         isWorkersAi,
       );
+      if (processed.shouldAbortCapture) {
+        abortCapture();
+      }
       if (processed.usage) {
         promptTokens = processed.usage.promptTokens || promptTokens;
         completionTokens = processed.usage.completionTokens || completionTokens;
       }
       if (processed.isDone) {
         sawDone = true;
-      } else {
+      } else if (!processed.shouldAbortCapture) {
         captureChunk(processed.parsedChunk);
       }
       streamController.enqueue(encoder.encode(processed.outFrame));

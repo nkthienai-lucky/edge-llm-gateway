@@ -1,9 +1,11 @@
-import { clearHealthCacheForTest } from "./circuit-breaker";
+import { deleteUpstashCacheKeys } from "./cache";
+import { clearHealthCache } from "./circuit-breaker";
 import { GatewayError } from "./errors";
 import type { Env } from "./types";
 
 const DEFAULT_MAX_REQUEST_BYTES = 65536;
 export const VECTORIZE_DELETE_CHUNK_SIZE = 1000;
+const PURGE_SELECT_BATCH_SIZE = 5000;
 
 interface PurgeCacheBody {
   tenant_id?: unknown;
@@ -233,20 +235,64 @@ export async function handleAdminCachePurge(
   const whereClause =
     conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
 
-  let purgedVectors = 0;
-  if (purgeVectorize && env.VEC) {
-    const vectorCondition =
-      conditions.length > 0
-        ? `WHERE ${conditions.join(" AND ")} AND vector_id IS NOT NULL`
-        : "WHERE vector_id IS NOT NULL";
-    const vectorRows = await env.DB.prepare(
-      `SELECT vector_id FROM exact_cache ${vectorCondition}`,
-    )
-      .bind(...binds)
-      .all<{ vector_id: string | null }>();
+  const hasUpstash = Boolean(
+    env.UPSTASH_REDIS_REST_URL?.trim() && env.UPSTASH_REDIS_REST_TOKEN?.trim(),
+  );
+  const needsVectorPurge = Boolean(purgeVectorize && env.VEC);
 
-    const vectorIds = (vectorRows.results ?? []).map((row) => row.vector_id);
-    purgedVectors = await deleteVectorizeIdsInChunks(env.VEC, vectorIds);
+  let purgedVectors = 0;
+  let deletedExplicitCacheKey = false;
+
+  if (needsVectorPurge || hasUpstash) {
+    let lastCacheKey: string | null = null;
+    while (true) {
+      const batchConditions = [...conditions];
+      const batchBinds: Array<string | number> = [...binds];
+      if (lastCacheKey !== null) {
+        batchBinds.push(lastCacheKey);
+        batchConditions.push(`cache_key > ?${batchBinds.length}`);
+      }
+      const batchWhere =
+        batchConditions.length > 0
+          ? `WHERE ${batchConditions.join(" AND ")}`
+          : "";
+      batchBinds.push(PURGE_SELECT_BATCH_SIZE);
+
+      const rowsResult = await env.DB.prepare(
+        `SELECT cache_key, vector_id
+         FROM exact_cache ${batchWhere}
+         ORDER BY cache_key
+         LIMIT ?${batchBinds.length}`,
+      )
+        .bind(...batchBinds)
+        .all<{ cache_key: string; vector_id: string | null }>();
+
+      const rows = rowsResult.results ?? [];
+      if (rows.length === 0) {
+        break;
+      }
+
+      if (needsVectorPurge) {
+        const vectorIds = rows.map((row) => row.vector_id);
+        purgedVectors += await deleteVectorizeIdsInChunks(env.VEC, vectorIds);
+      }
+      if (hasUpstash) {
+        const batchKeys = rows.map((row) => row.cache_key);
+        if (cacheKey !== null && batchKeys.includes(cacheKey)) {
+          deletedExplicitCacheKey = true;
+        }
+        await deleteUpstashCacheKeys(env, batchKeys);
+      }
+
+      lastCacheKey = rows[rows.length - 1].cache_key;
+      if (rows.length < PURGE_SELECT_BATCH_SIZE) {
+        break;
+      }
+    }
+  }
+
+  if (hasUpstash && cacheKey !== null && !deletedExplicitCacheKey) {
+    await deleteUpstashCacheKeys(env, [cacheKey]);
   }
 
   const deleteResult = await env.DB.prepare(
@@ -268,7 +314,7 @@ export async function handleAdminCachePurge(
     )
       .bind(nowSec)
       .run();
-    clearHealthCacheForTest();
+    clearHealthCache();
   }
 
   return new Response(

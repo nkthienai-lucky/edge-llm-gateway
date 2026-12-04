@@ -16,6 +16,7 @@ export const DEFAULT_EXACT_CACHE_TTL_SEC = 3600;
 export const MAX_CACHE_RESPONSE_BYTES = 32768;
 
 const UPSTASH_TIMEOUT_MS = 800;
+const UPSTASH_DELETE_CHUNK_SIZE = 500;
 const TEXT_ENCODER = new TextEncoder();
 
 interface ExactCacheRow {
@@ -108,6 +109,7 @@ async function lookupUpstashCache(
       },
     });
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       return null;
     }
 
@@ -151,7 +153,7 @@ async function storeUpstashCache(
 
     const redisKey = `gw:l1:${payload.cacheKey}`;
     const serialized = JSON.stringify(payload);
-    await fetchUpstashWithTimeout(config.baseUrl, {
+    const res = await fetchUpstashWithTimeout(config.baseUrl, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${config.token}`,
@@ -159,8 +161,54 @@ async function storeUpstashCache(
       },
       body: JSON.stringify(["SETEX", redisKey, ttlSec, serialized]),
     });
+    await res.body?.cancel().catch(() => {});
   } catch {
     // Best-effort accelerator write; D1 remains the authoritative L1 store.
+  }
+}
+
+/**
+ * Deletes L1 exact-cache keys (`gw:l1:<key>`) from optional Upstash Redis in
+ * bounded `DEL` command chunks using SSRF validation, `redirect: "error"`, and
+ * an `800ms` timeout. Best-effort no-op when Upstash is unconfigured or errors.
+ */
+export async function deleteUpstashCacheKeys(
+  env: Env,
+  cacheKeys: string[],
+): Promise<void> {
+  const seen = new Set<string>();
+  const uniqueKeys: string[] = [];
+  for (const key of cacheKeys) {
+    if (typeof key === "string" && key.length > 0 && !seen.has(key)) {
+      seen.add(key);
+      uniqueKeys.push(key);
+    }
+  }
+  if (uniqueKeys.length === 0) {
+    return;
+  }
+
+  try {
+    const config = getUpstashConfig(env);
+    if (!config) {
+      return;
+    }
+
+    for (let i = 0; i < uniqueKeys.length; i += UPSTASH_DELETE_CHUNK_SIZE) {
+      const chunk = uniqueKeys.slice(i, i + UPSTASH_DELETE_CHUNK_SIZE);
+      const redisKeys = chunk.map((key) => `gw:l1:${key}`);
+      const res = await fetchUpstashWithTimeout(config.baseUrl, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${config.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(["DEL", ...redisKeys]),
+      });
+      await res.body?.cancel().catch(() => {});
+    }
+  } catch {
+    // Best-effort Upstash purge; D1 purge remains authoritative.
   }
 }
 
@@ -194,7 +242,9 @@ export function evaluateCacheability(
 
   const isTempUncacheable =
     body.temperature !== undefined &&
-    (!Number.isFinite(body.temperature) || body.temperature > 0.05);
+    (!Number.isFinite(body.temperature) ||
+      body.temperature < 0 ||
+      body.temperature > 0.05);
   const isMultiN = body.n !== undefined && body.n !== 1;
   const isBypass = cacheHeader === "bypass" || bodyCache === "bypass";
   const isStrictPrivacy =
@@ -475,7 +525,11 @@ export function buildCacheHitResponse(
     delta.content = message.content;
   }
   if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
-    delta.tool_calls = message.tool_calls;
+    delta.tool_calls = message.tool_calls.map((tc, i) =>
+      isPlainObject(tc) && tc.index === undefined
+        ? { index: i, ...tc }
+        : tc,
+    );
   }
 
   const frames: string[] = [

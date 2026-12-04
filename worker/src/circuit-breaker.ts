@@ -36,10 +36,14 @@ export function utcDateYYYYMMDD(nowSec: number): string {
   return new Date(ts * 1000).toISOString().slice(0, 10);
 }
 
-export function clearHealthCacheForTest(): void {
+export function clearHealthCache(): void {
   healthCache = null;
   healthCacheLoadedAtSec = -1;
   healthCacheDb = null;
+}
+
+export function clearHealthCacheForTest(): void {
+  clearHealthCache();
 }
 
 function defaultHealthRow(

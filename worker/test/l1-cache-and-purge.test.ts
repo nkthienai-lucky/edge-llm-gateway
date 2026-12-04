@@ -145,9 +145,18 @@ describe("Task 2: L1 Exact Cache, Streaming Capture <= 32 KB, /admin/cache/purge
       cacheControl: "default",
     });
 
-    // temperature > 0.05 bypasses read & write
+    // temperature > 0.05 or < 0 bypasses read & write
     expect(
       evaluateCacheability(baseReq, makeChatBody({ temperature: 0.1 }), auth),
+    ).toEqual({
+      allowRead: false,
+      allowWrite: false,
+      allowSemantic: false,
+      cacheControl: "bypass",
+    });
+
+    expect(
+      evaluateCacheability(baseReq, makeChatBody({ temperature: -0.1 }), auth),
     ).toEqual({
       allowRead: false,
       allowWrite: false,
@@ -559,6 +568,72 @@ describe("Task 2: L1 Exact Cache, Streaming Capture <= 32 KB, /admin/cache/purge
       type: "function",
       function: { name: "get_order", arguments: '{"id":42}' },
     });
+
+    // Case D: stream with upstream error chunk or malformed JSON aborts capture even if [DONE] arrives
+    onCacheable.mockClear();
+    const errorChunkSse =
+      `data: ${JSON.stringify({ id: "chatcmpl-err", choices: [{ index: 0, delta: { content: "partial" }, finish_reason: null }] })}\n\n` +
+      `data: ${JSON.stringify({ error: { message: "upstream failure", code: "server_error" } })}\n\n` +
+      `data: [DONE]\n\n`;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          new ReadableStream({
+            start(ctrl) {
+              ctrl.enqueue(encoder.encode(errorChunkSse));
+              ctrl.close();
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } },
+        ),
+      ),
+    );
+    const errChunkRes = await executeWithFailover(
+      candidates,
+      makeChatBody({ stream: true }),
+      testEnv,
+      {
+        ttftTimeoutMs: 500,
+        idleChunkTimeoutMs: 500,
+        onComplete: () => {},
+        onCacheableCompletion: onCacheable,
+      },
+    );
+    await errChunkRes.text();
+    expect(onCacheable).not.toHaveBeenCalled();
+
+    const malformedChunkSse =
+      `data: ${JSON.stringify({ id: "chatcmpl-bad", choices: [{ index: 0, delta: { content: "partial" }, finish_reason: null }] })}\n\n` +
+      `data: {corrupted-json\n\n` +
+      `data: [DONE]\n\n`;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          new ReadableStream({
+            start(ctrl) {
+              ctrl.enqueue(encoder.encode(malformedChunkSse));
+              ctrl.close();
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } },
+        ),
+      ),
+    );
+    const badChunkRes = await executeWithFailover(
+      candidates,
+      makeChatBody({ stream: true }),
+      testEnv,
+      {
+        ttftTimeoutMs: 500,
+        idleChunkTimeoutMs: 500,
+        onComplete: () => {},
+        onCacheableCompletion: onCacheable,
+      },
+    );
+    await badChunkRes.text();
+    expect(onCacheable).not.toHaveBeenCalled();
   });
 
   it("4. buildCacheHitResponse emits JSON or OpenAI SSE chunks + [DONE] with diagnostic headers and tool_calls", async () => {
@@ -638,6 +713,7 @@ describe("Task 2: L1 Exact Cache, Streaming Capture <= 32 KB, /admin/cache/purge
     expect(firstChunk.object).toBe("chat.completion.chunk");
     expect(firstChunk.model).toBe("llama-3.3-70b-versatile");
     expect(firstChunk.choices[0].delta.role).toBe("assistant");
+    expect(firstChunk.choices[0].delta.tool_calls[0].index).toBe(0);
     expect(firstChunk.choices[0].delta.tool_calls[0].id).toBe("call_99");
   });
 
@@ -867,6 +943,67 @@ describe("Task 2: L1 Exact Cache, Streaming Capture <= 32 KB, /admin/cache/purge
       "SELECT COUNT(*) AS cnt FROM exact_cache",
     ).first<{ cnt: number }>();
     expect(afterAll?.cnt).toBe(0);
+
+    // Purge also sends Upstash DEL (gw:l1:<key>) for matching D1 rows AND explicit Upstash-only cache_key
+    await storeExactCache(typedEnv, {
+      cacheKey: "k_upstash_d1",
+      tenantId: "ten_gamma",
+      modelUsed: "m",
+      provider: "groq",
+      responseJson: makeCompletionJson("g1"),
+      promptTokens: 1,
+      completionTokens: 1,
+      nowSec,
+    });
+
+    const upstashDelFetch = vi.fn().mockImplementation(async () =>
+      new Response(JSON.stringify({ result: 1 }), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", upstashDelFetch);
+
+    const upstashPurgeTenantRes = await callAdmin(
+      "/admin/cache/purge",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tenant_id: "ten_gamma" }),
+      },
+      {
+        UPSTASH_REDIS_REST_URL: "https://us1-fast-redis.upstash.io",
+        UPSTASH_REDIS_REST_TOKEN: "upstash_tok",
+      },
+    );
+    expect(upstashPurgeTenantRes.status).toBe(200);
+    expect(upstashDelFetch).toHaveBeenCalledTimes(1);
+    const [delUrl1, delInit1] = upstashDelFetch.mock.calls[0];
+    expect(delUrl1).toBe("https://us1-fast-redis.upstash.io");
+    expect(delInit1.redirect).toBe("error");
+    expect(JSON.parse(String(delInit1.body))).toEqual([
+      "DEL",
+      "gw:l1:k_upstash_d1",
+    ]);
+
+    // Explicit cache_key not present in D1 still issues Upstash DEL
+    upstashDelFetch.mockClear();
+    const upstashOnlyPurgeRes = await callAdmin(
+      "/admin/cache/purge",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cache_key: "k_upstash_only" }),
+      },
+      {
+        UPSTASH_REDIS_REST_URL: "https://us1-fast-redis.upstash.io",
+        UPSTASH_REDIS_REST_TOKEN: "upstash_tok",
+      },
+    );
+    expect(upstashOnlyPurgeRes.status).toBe(200);
+    expect(upstashDelFetch).toHaveBeenCalledTimes(1);
+    const [, delInit2] = upstashDelFetch.mock.calls[0];
+    expect(JSON.parse(String(delInit2.body))).toEqual([
+      "DEL",
+      "gw:l1:k_upstash_only",
+    ]);
   });
 
   it("7. M1 carryovers: scheduled() chunks Vectorize deletes by 1000 up to 5000 (expired + LRU), and Workers AI sets totalMs & releases reader lock", async () => {

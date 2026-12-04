@@ -1388,15 +1388,15 @@ fn resolve_route_and_model(
                     "Explicit route requires model in '<provider>:<model>' format.",
                 )
             })?;
-            let (_, model_part) = bm.split_once(':').ok_or_else(|| {
+            let (prov, model_part) = bm.split_once(':').ok_or_else(|| {
                 GatewayError::bad_request(
                     "Explicit route requires model in '<provider>:<model>' format.",
                 )
             })?;
             let trimmed_model = model_part.trim();
-            if trimmed_model.is_empty() {
+            if prov.trim().is_empty() || trimmed_model.is_empty() {
                 return Err(GatewayError::bad_request(
-                    "Explicit route requires non-empty model name.",
+                    "Explicit route requires non-empty provider and model name.",
                 ));
             }
             ("explicit".to_string(), Some(bm.to_string()))

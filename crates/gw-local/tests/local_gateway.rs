@@ -976,3 +976,305 @@ async fn scenario_5_prompts_overview_logs_limits_scopes_and_ssrf() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn scenario_6_sse_edge_cases_tool_calls_errors_and_explicit_route_validation() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let shared_hits = Arc::clone(&hits);
+
+    let upstream_app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(
+                |State(counter): State<Arc<AtomicUsize>>, body: Bytes| async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let parsed: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+                    let user_msg = parsed["messages"][0]["content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string();
+
+                    let chunks: Vec<Bytes> = if user_msg == "utf8-crlf" {
+                        let frame1 = format!(
+                            "data: {}\r\n\r\n",
+                            json!({
+                                "id": "chatcmpl-vn-1",
+                                "created": 1700001000,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": { "role": "assistant", "content": "Tiếng Việt: ệ" },
+                                    "finish_reason": null
+                                }]
+                            })
+                        );
+                        let e_idx = frame1.find('ệ').unwrap();
+                        let raw = frame1.as_bytes();
+                        let split_utf8 = e_idx + 2; // split inside 3-byte 'ệ'
+                        let split_crlf = raw.len() - 1; // split inside '\r\n\r\n'
+                        let tail = format!(
+                            "data: {}\r\n\r\ndata: [DONE]\r\n\r\n",
+                            json!({
+                                "id": "chatcmpl-vn-1",
+                                "created": 1700001000,
+                                "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+                                "usage": { "prompt_tokens": 6, "completion_tokens": 5, "total_tokens": 11 }
+                            })
+                        );
+                        vec![
+                            Bytes::copy_from_slice(&raw[..split_utf8]),
+                            Bytes::copy_from_slice(&raw[split_utf8..split_crlf]),
+                            Bytes::copy_from_slice(&raw[split_crlf..]),
+                            Bytes::from(tail),
+                        ]
+                    } else if user_msg == "tool-call" {
+                        let c1 = format!(
+                            "data: {}\n\n",
+                            json!({
+                                "id": "chatcmpl-tc-1",
+                                "created": 1700002000,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {
+                                        "role": "assistant",
+                                        "content": null,
+                                        "tool_calls": [{
+                                            "index": 0,
+                                            "id": "call_weather_1",
+                                            "type": "function",
+                                            "function": { "name": "get_weather", "arguments": "{\"city\":" }
+                                        }]
+                                    },
+                                    "finish_reason": null
+                                }]
+                            })
+                        );
+                        let c2 = format!(
+                            "data: {}\n\n",
+                            json!({
+                                "id": "chatcmpl-tc-1",
+                                "created": 1700002000,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [{
+                                            "index": 0,
+                                            "function": { "arguments": "\"Hanoi\"}" }
+                                        }]
+                                    },
+                                    "finish_reason": null
+                                }]
+                            })
+                        );
+                        let c3 = format!(
+                            "data: {}\n\ndata: [DONE]\n\n",
+                            json!({
+                                "id": "chatcmpl-tc-1",
+                                "created": 1700002000,
+                                "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }],
+                                "usage": { "prompt_tokens": 9, "completion_tokens": 7, "total_tokens": 16 }
+                            })
+                        );
+                        vec![Bytes::from(c1), Bytes::from(c2), Bytes::from(c3)]
+                    } else {
+                        // Mid-stream error payload
+                        vec![
+                            Bytes::from_static(
+                                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n",
+                            ),
+                            Bytes::from_static(
+                                b"data: {\"error\":{\"message\":\"upstream failed mid-stream\"}}\n\n",
+                            ),
+                            Bytes::from_static(b"data: [DONE]\n\n"),
+                        ]
+                    };
+
+                    let stream = futures_util::stream::iter(
+                        chunks
+                            .into_iter()
+                            .map(Ok::<Bytes, std::convert::Infallible>),
+                    );
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream; charset=utf-8")
+                        .body(axum::body::Body::from_stream(stream))
+                        .unwrap()
+                },
+            ),
+        )
+        .with_state(shared_hits);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind custom upstream");
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+
+    let (base_url, state) = spawn_gateway(LocalConfig {
+        sqlite_path: ":memory:".to_string(),
+        llm_base_url: format!("http://{upstream_addr}/v1"),
+        llm_model: "Qwen/Qwen3.5-9B".to_string(),
+        mock_upstream: false,
+        admin_token: Some(ADMIN_TOKEN.to_string()),
+        key_pepper: Some(KEY_PEPPER.to_string()),
+        ..LocalConfig::default()
+    })
+    .await;
+
+    let client = Client::new();
+    let created = create_virtual_key(&client, &base_url, "edge-case-key", 100, None).await;
+    let raw_key = created["raw_key"].as_str().unwrap().to_string();
+
+    // Also allow explicit route on this key for the X-GW-Route: explicit check
+    let key_id = created["id"].as_str().unwrap().to_string();
+    state
+        .with_db(|conn| {
+            conn.execute(
+                "UPDATE api_keys SET allowed_routes = 'auto:fastest,auto:smart,explicit' WHERE id = ?1",
+                [&key_id],
+            )
+        })
+        .unwrap();
+
+    // (a) Split 3-byte UTF-8 'ệ' + split \r\n\r\n caches cleanly into L1
+    let utf8_req = json!({
+        "model": "auto:smart",
+        "messages": [{ "role": "user", "content": "utf8-crlf" }],
+        "temperature": 0,
+        "stream": true
+    });
+    let r1 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&utf8_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(
+        r1.headers()
+            .get("x-gw-cache-status")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    let _ = r1.text().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    // Query with stream: false to inspect exact L1 cached JSON payload
+    let r1_hit = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "model": "auto:smart",
+            "messages": [{ "role": "user", "content": "utf8-crlf" }],
+            "temperature": 0,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1_hit.status(), StatusCode::OK);
+    assert_eq!(
+        r1_hit
+            .headers()
+            .get("x-gw-cache-status")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT-L1")
+    );
+    let r1_json: Value = r1_hit.json().await.unwrap();
+    assert_eq!(r1_json["choices"][0]["message"]["content"], "Tiếng Việt: ệ");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // (b) tool_calls SSE stream caches cleanly into L1, and mid-stream error does NOT cache
+    let tc_req = json!({
+        "model": "auto:smart",
+        "messages": [{ "role": "user", "content": "tool-call" }],
+        "temperature": 0,
+        "stream": true
+    });
+    let tc1 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&tc_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tc1.status(), StatusCode::OK);
+    let _ = tc1.text().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    let tc_hit = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "model": "auto:smart",
+            "messages": [{ "role": "user", "content": "tool-call" }],
+            "temperature": 0,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tc_hit.status(), StatusCode::OK);
+    assert_eq!(
+        tc_hit
+            .headers()
+            .get("x-gw-cache-status")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT-L1")
+    );
+    let tc_json: Value = tc_hit.json().await.unwrap();
+    assert_eq!(tc_json["choices"][0]["message"]["content"], Value::Null);
+    assert_eq!(
+        tc_json["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        "get_weather"
+    );
+    assert_eq!(
+        tc_json["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+        "{\"city\":\"Hanoi\"}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // Mid-stream error stream must NOT write to exact_cache
+    let cache_count_before_err: i64 = state
+        .with_db(|conn| conn.query_row("SELECT COUNT(*) FROM exact_cache", [], |r| r.get(0)))
+        .unwrap();
+    let err_req = json!({
+        "model": "auto:smart",
+        "messages": [{ "role": "user", "content": "mid-stream-error" }],
+        "temperature": 0,
+        "stream": true
+    });
+    let err1 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&err_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(err1.status(), StatusCode::OK);
+    let _ = err1.text().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    let cache_count_after_err: i64 = state
+        .with_db(|conn| conn.query_row("SELECT COUNT(*) FROM exact_cache", [], |r| r.get(0)))
+        .unwrap();
+    assert_eq!(cache_count_after_err, cache_count_before_err);
+
+    // (c) X-GW-Route: explicit with ":local-model" returns 400 invalid_request
+    let bad_explicit = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .header("x-gw-route", "explicit")
+        .json(&json!({
+            "model": ":local-model",
+            "messages": [{ "role": "user", "content": "hello" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_explicit.status(), StatusCode::BAD_REQUEST);
+    let bad_explicit_json: Value = bad_explicit.json().await.unwrap();
+    assert_eq!(bad_explicit_json["error"]["code"], "invalid_request");
+}

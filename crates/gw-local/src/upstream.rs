@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -1095,14 +1096,26 @@ fn record_upstream_error(
     });
 }
 
+#[derive(Default)]
+struct CapturedToolCall {
+    id: Option<String>,
+    call_type: Option<String>,
+    name: String,
+    arguments: String,
+}
+
 struct SseCacheCollector {
     enabled: bool,
+    pending_utf8: Vec<u8>,
     buffer: String,
     model_used: String,
     completion_id: Option<String>,
     created: Option<i64>,
+    role: String,
     content: String,
-    finish_reason: String,
+    tool_calls: BTreeMap<usize, CapturedToolCall>,
+    finish_reason: Option<String>,
+    captured_bytes: usize,
     saw_done: bool,
     prompt_tokens: i64,
     completion_tokens: i64,
@@ -1112,12 +1125,16 @@ impl SseCacheCollector {
     fn new(enabled: bool, model_used: String) -> Self {
         Self {
             enabled,
+            pending_utf8: Vec::new(),
             buffer: String::new(),
             model_used,
             completion_id: None,
             created: None,
+            role: "assistant".to_string(),
             content: String::new(),
-            finish_reason: "stop".to_string(),
+            tool_calls: BTreeMap::new(),
+            finish_reason: None,
+            captured_bytes: 0,
             saw_done: false,
             prompt_tokens: 0,
             completion_tokens: 0,
@@ -1126,26 +1143,77 @@ impl SseCacheCollector {
 
     fn disable(&mut self) {
         self.enabled = false;
+        self.pending_utf8.clear();
         self.buffer.clear();
         self.content.clear();
+        self.tool_calls.clear();
+        self.captured_bytes = 0;
+    }
+
+    fn track_captured_bytes(&mut self, len: usize) -> bool {
+        self.captured_bytes = self.captured_bytes.saturating_add(len);
+        if self.captured_bytes > MAX_CACHE_RESPONSE_BYTES {
+            self.disable();
+            return false;
+        }
+        true
     }
 
     fn push_bytes(&mut self, bytes: &[u8]) {
-        if !self.enabled {
+        if !self.enabled || bytes.is_empty() {
             return;
         }
-        let Ok(text) = std::str::from_utf8(bytes) else {
+        if self.pending_utf8.len().saturating_add(bytes.len()) > MAX_CACHE_RESPONSE_BYTES * 2 {
             self.disable();
             return;
+        }
+
+        let owned_buf;
+        let slice: &[u8] = if self.pending_utf8.is_empty() {
+            bytes
+        } else {
+            let mut combined = std::mem::take(&mut self.pending_utf8);
+            combined.extend_from_slice(bytes);
+            owned_buf = combined;
+            &owned_buf
         };
+
+        match std::str::from_utf8(slice) {
+            Ok(text) => self.push_text(text),
+            Err(err) => {
+                if err.error_len().is_some() {
+                    self.disable();
+                    return;
+                }
+                let valid_up_to = err.valid_up_to();
+                let trailing = &slice[valid_up_to..];
+                if trailing.len() > MAX_CACHE_RESPONSE_BYTES * 2 {
+                    self.disable();
+                    return;
+                }
+                self.pending_utf8.extend_from_slice(trailing);
+                if valid_up_to > 0 {
+                    let Ok(valid_str) = std::str::from_utf8(&slice[..valid_up_to]) else {
+                        self.disable();
+                        return;
+                    };
+                    self.push_text(valid_str);
+                }
+            }
+        }
+    }
+
+    fn push_text(&mut self, text: &str) {
+        if !self.enabled || text.is_empty() {
+            return;
+        }
         if self.buffer.len().saturating_add(text.len()) > MAX_CACHE_RESPONSE_BYTES * 2 {
             self.disable();
             return;
         }
-        self.buffer.push_str(&text.replace("\r\n", "\n"));
-        while let Some(idx) = self.buffer.find("\n\n") {
-            let frame = self.buffer[..idx].to_string();
-            self.buffer.drain(..idx + 2);
+        self.buffer.push_str(text);
+        let frames = self.take_sse_frames(false);
+        for frame in frames {
             self.process_frame(&frame);
             if !self.enabled {
                 return;
@@ -1153,59 +1221,169 @@ impl SseCacheCollector {
         }
     }
 
+    /// Normalizes `\r\n` and `\r` to `\n` while holding a trailing `\r` across chunks
+    /// when not flushing, matching `extractSseFrames` in `worker/src/stream.ts`.
+    fn take_sse_frames(&mut self, flush: bool) -> Vec<String> {
+        let has_trailing_cr = !flush && self.buffer.ends_with('\r');
+        let head = if has_trailing_cr {
+            &self.buffer[..self.buffer.len() - 1]
+        } else {
+            self.buffer.as_str()
+        };
+        let mut normalized = head.replace("\r\n", "\n").replace('\r', "\n");
+        if has_trailing_cr {
+            normalized.push('\r');
+        }
+
+        if flush {
+            self.buffer.clear();
+            return normalized
+                .split("\n\n")
+                .filter(|f| !f.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+        }
+
+        let mut frames = Vec::new();
+        let mut start = 0;
+        while let Some(rel_idx) = normalized[start..].find("\n\n") {
+            let end = start + rel_idx;
+            if end > start {
+                frames.push(normalized[start..end].to_string());
+            }
+            start = end + 2;
+        }
+        self.buffer = normalized[start..].to_string();
+        frames
+    }
+
     fn process_frame(&mut self, frame: &str) {
+        let mut data_lines = Vec::new();
         for line in frame.lines() {
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let payload = data.trim();
-            if payload == "[DONE]" {
-                self.saw_done = true;
-                continue;
+            if let Some(rest) = line.strip_prefix("data:") {
+                data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
             }
-            let Ok(val) = serde_json::from_str::<Value>(payload) else {
-                continue;
-            };
-            if self.completion_id.is_none()
-                && let Some(id) = val.get("id").and_then(Value::as_str)
-            {
-                self.completion_id = Some(id.to_string());
+        }
+        if data_lines.is_empty() {
+            return;
+        }
+
+        let joined = data_lines.join("\n");
+        let payload = joined.trim();
+        if payload.is_empty() {
+            return;
+        }
+        if payload == "[DONE]" {
+            self.saw_done = true;
+            return;
+        }
+
+        let Ok(val) = serde_json::from_str::<Value>(payload) else {
+            self.disable();
+            return;
+        };
+        let Some(obj) = val.as_object() else {
+            self.disable();
+            return;
+        };
+        if obj.get("error").is_some_and(|v| !v.is_null()) {
+            self.disable();
+            return;
+        }
+
+        if self.completion_id.is_none()
+            && let Some(id) = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        {
+            self.completion_id = Some(id.to_string());
+        }
+        if self.created.is_none()
+            && let Some(created) = obj.get("created").and_then(Value::as_i64)
+        {
+            self.created = Some(created);
+        }
+        if let Some(usage) = obj.get("usage").and_then(Value::as_object) {
+            if let Some(p) = usage.get("prompt_tokens").and_then(Value::as_i64) {
+                self.prompt_tokens = p.max(0);
             }
-            if self.created.is_none()
-                && let Some(created) = val.get("created").and_then(Value::as_i64)
-            {
-                self.created = Some(created);
+            if let Some(c) = usage.get("completion_tokens").and_then(Value::as_i64) {
+                self.completion_tokens = c.max(0);
             }
-            if let Some(usage) = val.get("usage").and_then(Value::as_object) {
-                if let Some(p) = usage.get("prompt_tokens").and_then(Value::as_i64) {
-                    self.prompt_tokens = p.max(0);
-                }
-                if let Some(c) = usage.get("completion_tokens").and_then(Value::as_i64) {
-                    self.completion_tokens = c.max(0);
-                }
+        }
+        if let Some(choice) = obj
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|c| c.first())
+            .and_then(Value::as_object)
+        {
+            if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+                self.finish_reason = Some(fr.to_string());
             }
-            if let Some(choice) = val
-                .get("choices")
-                .and_then(Value::as_array)
-                .and_then(|c| c.first())
-                .and_then(Value::as_object)
-            {
-                if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
-                    self.finish_reason = fr.to_string();
-                }
-                if let Some(delta_content) = choice
-                    .get("delta")
-                    .and_then(Value::as_object)
-                    .and_then(|d| d.get("content"))
+            if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
+                if let Some(role) = delta
+                    .get("role")
                     .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
                 {
-                    if self.content.len().saturating_add(delta_content.len())
-                        > MAX_CACHE_RESPONSE_BYTES
-                    {
-                        self.disable();
+                    self.role = role.to_string();
+                }
+                if let Some(delta_content) = delta.get("content").and_then(Value::as_str)
+                    && !delta_content.is_empty()
+                {
+                    if !self.track_captured_bytes(delta_content.len()) {
                         return;
                     }
                     self.content.push_str(delta_content);
+                }
+                if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for raw_tc in tool_calls {
+                        let Some(tc) = raw_tc.as_object() else {
+                            continue;
+                        };
+                        let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let id = tc
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        let call_type = tc
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        let fn_obj = tc.get("function").and_then(Value::as_object);
+                        let fn_name = fn_obj
+                            .and_then(|f| f.get("name"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        let fn_args = fn_obj
+                            .and_then(|f| f.get("arguments"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty());
+
+                        let added_bytes = id
+                            .map_or(0, str::len)
+                            .saturating_add(call_type.map_or(0, str::len))
+                            .saturating_add(fn_name.map_or(0, str::len))
+                            .saturating_add(fn_args.map_or(0, str::len));
+                        if added_bytes > 0 && !self.track_captured_bytes(added_bytes) {
+                            return;
+                        }
+
+                        let entry = self.tool_calls.entry(idx).or_default();
+                        if let Some(id_str) = id {
+                            entry.id = Some(id_str.to_string());
+                        }
+                        if let Some(ty_str) = call_type {
+                            entry.call_type = Some(ty_str.to_string());
+                        }
+                        if let Some(name_str) = fn_name {
+                            entry.name.push_str(name_str);
+                        }
+                        if let Some(args_str) = fn_args {
+                            entry.arguments.push_str(args_str);
+                        }
+                    }
                 }
             }
         }
@@ -1215,13 +1393,62 @@ impl SseCacheCollector {
         if !self.enabled {
             return None;
         }
+        if !self.pending_utf8.is_empty() {
+            self.disable();
+            return None;
+        }
         if !self.buffer.is_empty() {
-            let rem = std::mem::take(&mut self.buffer);
-            self.process_frame(&rem);
+            let frames = self.take_sse_frames(true);
+            for frame in frames {
+                self.process_frame(&frame);
+                if !self.enabled {
+                    return None;
+                }
+            }
         }
         if !self.enabled || !self.saw_done {
             return None;
         }
+        if self.content.is_empty() && self.tool_calls.is_empty() {
+            return None;
+        }
+
+        let mut message = Map::new();
+        message.insert("role".to_string(), Value::String(self.role));
+        if !self.tool_calls.is_empty() {
+            let content_val = if self.content.is_empty() {
+                Value::Null
+            } else {
+                Value::String(self.content)
+            };
+            message.insert("content".to_string(), content_val);
+            let tool_calls_arr: Vec<Value> = self
+                .tool_calls
+                .into_iter()
+                .map(|(idx, tc)| {
+                    json!({
+                        "id": tc.id.unwrap_or_else(|| format!("call_{idx}")),
+                        "type": tc.call_type.unwrap_or_else(|| "function".to_string()),
+                        "function": {
+                            "name": tc.name,
+                            "arguments": tc.arguments,
+                        }
+                    })
+                })
+                .collect();
+            message.insert("tool_calls".to_string(), Value::Array(tool_calls_arr));
+        } else {
+            message.insert("content".to_string(), Value::String(self.content));
+        }
+
+        let finish_reason = self.finish_reason.unwrap_or_else(|| {
+            if message.contains_key("tool_calls") {
+                "tool_calls".to_string()
+            } else {
+                "stop".to_string()
+            }
+        });
+
         let completion = json!({
             "id": self.completion_id.unwrap_or_else(|| "chatcmpl-local-stream".to_string()),
             "object": "chat.completion",
@@ -1229,11 +1456,8 @@ impl SseCacheCollector {
             "model": self.model_used,
             "choices": [{
                 "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": self.content
-                },
-                "finish_reason": self.finish_reason
+                "message": Value::Object(message),
+                "finish_reason": finish_reason
             }],
             "usage": {
                 "prompt_tokens": self.prompt_tokens,
@@ -1242,5 +1466,151 @@ impl SseCacheCollector {
             }
         });
         Some((completion, self.prompt_tokens, self.completion_tokens))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_collector_handles_split_utf8_and_crlf_delimiters() {
+        let mut collector = SseCacheCollector::new(true, "Qwen/Qwen3.5-9B".to_string());
+        let frame1 = format!(
+            "data: {}\r\n\r\n",
+            json!({
+                "id": "chatcmpl-utf8",
+                "created": 1700000100,
+                "choices": [{
+                    "index": 0,
+                    "delta": { "role": "assistant", "content": "Tiếng Việt: ệ" },
+                    "finish_reason": null
+                }]
+            })
+        );
+        // Split right inside the 3-byte UTF-8 sequence for 'ệ' (0xE1 0xBB 0x87) AND split '\r\n\r\n'
+        let raw_bytes = frame1.as_bytes();
+        let e_pos = frame1
+            .find('ệ')
+            .expect("contains 3-byte Vietnamese char 'ệ'");
+        let first_split = e_pos + 2; // leaves final 0x87 byte for the next chunk
+        let crlf_split = raw_bytes.len() - 1; // leaves final '\n' of '\r\n\r\n' for the next chunk
+
+        collector.push_bytes(&raw_bytes[..first_split]);
+        collector.push_bytes(&raw_bytes[first_split..crlf_split]);
+        collector.push_bytes(&raw_bytes[crlf_split..]);
+
+        let frame2 = format!(
+            "data: {}\r\n\r\ndata: [DONE]\r",
+            json!({
+                "id": "chatcmpl-utf8",
+                "created": 1700000100,
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+                "usage": { "prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9 }
+            })
+        );
+        collector.push_bytes(frame2.as_bytes());
+
+        let (completion, p_tok, c_tok) = collector.finish().expect("should assemble valid JSON");
+        assert_eq!(p_tok, 5);
+        assert_eq!(c_tok, 4);
+        assert_eq!(
+            completion["choices"][0]["message"]["content"],
+            "Tiếng Việt: ệ"
+        );
+        assert_eq!(completion["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[test]
+    fn sse_collector_disables_on_invalid_utf8_and_incomplete_eof_utf8() {
+        let mut invalid = SseCacheCollector::new(true, "m".to_string());
+        invalid.push_bytes(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\xff\"}}]}\n\ndata: [DONE]\n\n",
+        );
+        assert!(invalid.finish().is_none());
+
+        let mut truncated = SseCacheCollector::new(true, "m".to_string());
+        truncated.push_bytes(b"data: [DONE]\n\n\xE1\xBB");
+        assert!(truncated.finish().is_none());
+    }
+
+    #[test]
+    fn sse_collector_accumulates_tool_calls_and_rejects_errors_and_empty_streams() {
+        let mut collector = SseCacheCollector::new(true, "Qwen/Qwen3.5-9B".to_string());
+        let chunks = [
+            json!({
+                "id": "chatcmpl-tools",
+                "created": 1700000200,
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_abc",
+                            "type": "function",
+                            "function": { "name": "get_", "arguments": "{\"city\":" }
+                        }]
+                    },
+                    "finish_reason": null
+                }]
+            }),
+            json!({
+                "id": "chatcmpl-tools",
+                "created": 1700000200,
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "function": { "name": "weather", "arguments": "\"Hanoi\"}" }
+                        }]
+                    },
+                    "finish_reason": null
+                }]
+            }),
+            json!({
+                "id": "chatcmpl-tools",
+                "created": 1700000200,
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18 }
+            }),
+        ];
+        for c in chunks {
+            collector.push_bytes(format!("data: {c}\n\n").as_bytes());
+        }
+        collector.push_bytes(b"data: [DONE]\n\n");
+
+        let (completion, p_tok, c_tok) = collector.finish().expect("tool_calls stream caches");
+        assert_eq!(p_tok, 10);
+        assert_eq!(c_tok, 8);
+        let msg = &completion["choices"][0]["message"];
+        assert_eq!(msg["content"], Value::Null);
+        assert_eq!(msg["tool_calls"][0]["id"], "call_abc");
+        assert_eq!(msg["tool_calls"][0]["type"], "function");
+        assert_eq!(msg["tool_calls"][0]["function"]["name"], "get_weather");
+        assert_eq!(
+            msg["tool_calls"][0]["function"]["arguments"],
+            "{\"city\":\"Hanoi\"}"
+        );
+        assert_eq!(completion["choices"][0]["finish_reason"], "tool_calls");
+
+        // Mid-stream error disables cache capture
+        let mut errored = SseCacheCollector::new(true, "m".to_string());
+        errored.push_bytes(b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n");
+        errored.push_bytes(b"data: {\"error\":{\"message\":\"upstream died\"}}\n\n");
+        errored.push_bytes(b"data: [DONE]\n\n");
+        assert!(errored.finish().is_none());
+
+        // Malformed JSON disables cache capture
+        let mut malformed = SseCacheCollector::new(true, "m".to_string());
+        malformed.push_bytes(b"data: {not-valid-json\n\ndata: [DONE]\n\n");
+        assert!(malformed.finish().is_none());
+
+        // Empty stream with only [DONE] does not cache
+        let mut empty = SseCacheCollector::new(true, "m".to_string());
+        empty.push_bytes(b"data: [DONE]\n\n");
+        assert!(empty.finish().is_none());
     }
 }

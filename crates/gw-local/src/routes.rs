@@ -1393,13 +1393,15 @@ fn resolve_route_and_model(
                     "Explicit route requires model in '<provider>:<model>' format.",
                 )
             })?;
+            let trimmed_prov = prov.trim();
             let trimmed_model = model_part.trim();
-            if prov.trim().is_empty() || trimmed_model.is_empty() {
+            if trimmed_prov.is_empty() || trimmed_model.is_empty() {
                 return Err(GatewayError::bad_request(
                     "Explicit route requires non-empty provider and model name.",
                 ));
             }
-            ("explicit".to_string(), Some(bm.to_string()))
+            let clean_em = format!("{trimmed_prov}:{trimmed_model}");
+            ("explicit".to_string(), Some(clean_em))
         } else if VIRTUAL_ROUTE_MODELS.contains(&hr) {
             (hr.to_string(), None)
         } else {
@@ -1420,19 +1422,22 @@ fn resolve_route_and_model(
         } else if matches!(bm, "gpt-4o-mini" | "gpt-3.5-turbo") {
             ("auto:fastest".to_string(), None)
         } else if let Some((prov, model_part)) = bm.split_once(':') {
-            if prov.trim().is_empty() || model_part.trim().is_empty() {
+            let trimmed_prov = prov.trim();
+            let trimmed_model = model_part.trim();
+            if trimmed_prov.is_empty() || trimmed_model.is_empty() {
                 return Err(GatewayError::bad_request(format!(
                     "Unsupported provider or empty model in '{bm}'."
                 )));
             }
-            ("explicit".to_string(), Some(bm.to_string()))
+            let clean_em = format!("{trimmed_prov}:{trimmed_model}");
+            ("explicit".to_string(), Some(clean_em))
         } else if let Some(pdr) = prompt_default_route
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            (pdr.to_string(), Some(bm.to_string()))
+            (pdr.to_string(), Some(bm.trim().to_string()))
         } else {
-            ("auto:fastest".to_string(), Some(bm.to_string()))
+            ("auto:fastest".to_string(), Some(bm.trim().to_string()))
         }
     } else if let Some(pdr) = prompt_default_route
         .map(str::trim)
@@ -1454,6 +1459,8 @@ fn resolve_route_and_model(
             "explicit:{}",
             explicit_model.as_deref().unwrap_or(default_local_model)
         )
+    } else if let Some(ref em) = explicit_model {
+        format!("{route_mode}:{}", em.trim())
     } else {
         route_mode.clone()
     };
@@ -1463,7 +1470,7 @@ fn resolve_route_and_model(
             if let Some((_, m)) = em.split_once(':') {
                 m.trim().to_string()
             } else {
-                em
+                em.trim().to_string()
             }
         }
         None => default_local_model.to_string(),
@@ -1626,6 +1633,7 @@ async fn execute_chat_pipeline(
         cache_status,
         allow_write,
         prompt_ref.as_deref(),
+        est_tokens,
         start,
     )
     .await

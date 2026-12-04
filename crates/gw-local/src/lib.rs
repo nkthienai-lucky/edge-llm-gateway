@@ -24,6 +24,8 @@ pub const DEFAULT_SQLITE_PATH: &str = "./.wrangler/gw-local.db";
 pub const DEFAULT_LLM_BASE_URL: &str = "http://127.0.0.1:8080/v1";
 pub const DEFAULT_LLM_MODEL: &str = "Qwen/Qwen3.5-9B";
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 65_536;
+pub const DEFAULT_TTFT_TIMEOUT_MS: u64 = 8_000;
+pub const DEFAULT_IDLE_CHUNK_TIMEOUT_MS: u64 = 10_000;
 
 /// Runtime configuration for `gw-local`.
 #[derive(Debug, Clone)]
@@ -36,6 +38,8 @@ pub struct LocalConfig {
     pub key_pepper: Option<String>,
     pub internal_token: Option<String>,
     pub max_request_bytes: usize,
+    pub ttft_timeout_ms: u64,
+    pub idle_chunk_timeout_ms: u64,
 }
 
 impl Default for LocalConfig {
@@ -49,6 +53,8 @@ impl Default for LocalConfig {
             key_pepper: None,
             internal_token: None,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            ttft_timeout_ms: DEFAULT_TTFT_TIMEOUT_MS,
+            idle_chunk_timeout_ms: DEFAULT_IDLE_CHUNK_TIMEOUT_MS,
         }
     }
 }
@@ -84,6 +90,14 @@ impl LocalConfig {
                 .and_then(|s| s.parse::<usize>().ok())
                 .filter(|&n| n > 0)
                 .unwrap_or(DEFAULT_MAX_REQUEST_BYTES),
+            ttft_timeout_ms: non_empty_env("TTFT_TIMEOUT_MS")
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(DEFAULT_TTFT_TIMEOUT_MS),
+            idle_chunk_timeout_ms: non_empty_env("IDLE_CHUNK_TIMEOUT_MS")
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(DEFAULT_IDLE_CHUNK_TIMEOUT_MS),
         }
     }
 }
@@ -120,7 +134,7 @@ pub fn build_app(config: LocalConfig) -> Result<(Router, Arc<AppState>)> {
     let db = LocalDb::open(&config.sqlite_path)?;
     let http_client = reqwest::Client::builder()
         .redirect(Policy::none())
-        .timeout(Duration::from_secs(120))
+        .connect_timeout(Duration::from_secs(10))
         .build()
         .context("failed to build rustls HTTP client")?;
 

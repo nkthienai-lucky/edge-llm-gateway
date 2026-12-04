@@ -25,6 +25,12 @@ const CHARS_PER_TOKEN_ESTIMATE: f64 = 3.2;
 pub const DEFAULT_EXACT_CACHE_TTL_SEC: i64 = 3600;
 pub const MAX_CACHE_RESPONSE_BYTES: usize = 32_768;
 
+const PROVIDER_FAILURE_THRESHOLD: i64 = 3;
+const PROVIDER_BASE_COOLDOWN_SEC: i64 = 60;
+const PROVIDER_MAX_COOLDOWN_SEC: i64 = 300;
+const PROVIDER_EWMA_ALPHA: f64 = 0.25;
+const PROVIDER_DEFAULT_EWMA_TTFT_MS: f64 = 500.0;
+
 /// Thread-safe SQLite database wrapper executing the worker's exact DDL.
 pub struct LocalDb {
     conn: Mutex<Connection>,
@@ -483,31 +489,149 @@ pub fn write_telemetry_best_effort(conn: &mut Connection, t: &TelemetryInput<'_>
     if t.provider != "cache" && t.provider != "none" {
         let today = utc_yyyy_mm_dd(t.created_at);
         let ok = t.status_code < 400 && t.error_code.is_none();
-        let failures_inc: i64 = if ok { 0 } else { 1 };
-        let _ = conn.execute(
-            "INSERT INTO provider_health (
-               provider, circuit_state, ewma_ttft_ms, consecutive_failures, cooldown_until,
-               daily_requests, daily_tokens, quota_day, last_error_code, updated_at
-             ) VALUES (?1, 'CLOSED', ?2, ?3, 0, 1, ?4, ?5, ?6, ?7)
-             ON CONFLICT(provider) DO UPDATE SET
-               ewma_ttft_ms = CASE WHEN ?8 THEN 0.25 * ?2 + 0.75 * provider_health.ewma_ttft_ms ELSE provider_health.ewma_ttft_ms END,
-               consecutive_failures = CASE WHEN ?8 THEN 0 ELSE provider_health.consecutive_failures + 1 END,
-               daily_requests = CASE WHEN provider_health.quota_day < ?5 THEN 1 ELSE provider_health.daily_requests + 1 END,
-               daily_tokens = CASE WHEN provider_health.quota_day < ?5 THEN ?4 ELSE provider_health.daily_tokens + ?4 END,
-               quota_day = ?5,
-               last_error_code = ?6,
-               updated_at = ?7",
-            params![
-                t.provider,
-                t.ttft_ms.unwrap_or(500) as f64,
-                failures_inc,
-                total_tokens,
-                today,
-                t.error_code,
-                t.created_at,
-                ok,
-            ],
-        );
+        if ok {
+            let valid_ttft = t.ttft_ms.map(|v| v.max(0) as f64);
+            let initial_ewma = valid_ttft
+                .map(|v| {
+                    PROVIDER_EWMA_ALPHA * v
+                        + (1.0 - PROVIDER_EWMA_ALPHA) * PROVIDER_DEFAULT_EWMA_TTFT_MS
+                })
+                .unwrap_or(PROVIDER_DEFAULT_EWMA_TTFT_MS);
+            let _ = conn.execute(
+                "INSERT INTO provider_health (
+                   provider, circuit_state, ewma_ttft_ms, consecutive_failures, cooldown_until,
+                   daily_requests, daily_tokens, quota_day, last_error_code, updated_at
+                 ) VALUES (?1, 'CLOSED', ?2, 0, 0, 1, ?3, ?4, NULL, ?5)
+                 ON CONFLICT(provider) DO UPDATE SET
+                   circuit_state = 'CLOSED',
+                   ewma_ttft_ms = CASE
+                     WHEN ?6 IS NOT NULL THEN (?7 * ?6 + (1.0 - ?7) * provider_health.ewma_ttft_ms)
+                     ELSE provider_health.ewma_ttft_ms
+                   END,
+                   consecutive_failures = 0,
+                   cooldown_until = 0,
+                   daily_requests = CASE
+                     WHEN provider_health.quota_day < ?4 THEN 1
+                     WHEN provider_health.quota_day = ?4 THEN provider_health.daily_requests + 1
+                     ELSE provider_health.daily_requests
+                   END,
+                   daily_tokens = CASE
+                     WHEN provider_health.quota_day < ?4 THEN ?3
+                     WHEN provider_health.quota_day = ?4 THEN provider_health.daily_tokens + ?3
+                     ELSE provider_health.daily_tokens
+                   END,
+                   quota_day = CASE
+                     WHEN provider_health.quota_day < ?4 THEN ?4
+                     ELSE provider_health.quota_day
+                   END,
+                   last_error_code = NULL,
+                   updated_at = MAX(provider_health.updated_at, ?5)",
+                params![
+                    t.provider,
+                    initial_ewma,
+                    total_tokens,
+                    today,
+                    t.created_at,
+                    valid_ttft,
+                    PROVIDER_EWMA_ALPHA,
+                ],
+            );
+        } else {
+            let existing = conn
+                .query_row(
+                    "SELECT circuit_state, consecutive_failures, cooldown_until,
+                            daily_requests, daily_tokens, quota_day, updated_at
+                     FROM provider_health
+                     WHERE provider = ?1
+                     LIMIT 1",
+                    params![t.provider],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, i64>(6)?,
+                        ))
+                    },
+                )
+                .optional()
+                .ok()
+                .flatten();
+
+            if let Some((
+                prev_state,
+                prev_failures,
+                prev_cooldown_until,
+                prev_daily_requests,
+                prev_daily_tokens,
+                prev_quota_day,
+                prev_updated_at,
+            )) = existing
+            {
+                let next_failures = prev_failures.max(0) + 1;
+                let should_open =
+                    prev_state == "OPEN" || next_failures >= PROVIDER_FAILURE_THRESHOLD;
+                let next_state = if should_open { "OPEN" } else { "CLOSED" };
+                let next_cooldown_until = if should_open {
+                    let exp_shift =
+                        (next_failures - PROVIDER_FAILURE_THRESHOLD).clamp(0, 10) as u32;
+                    let cooldown_sec = (PROVIDER_BASE_COOLDOWN_SEC
+                        .saturating_mul(1_i64 << exp_shift))
+                    .min(PROVIDER_MAX_COOLDOWN_SEC);
+                    prev_cooldown_until.max(t.created_at + cooldown_sec)
+                } else {
+                    0
+                };
+                let (next_daily_requests, next_daily_tokens, next_quota_day) =
+                    if prev_quota_day < today {
+                        (0, 0, today)
+                    } else {
+                        (prev_daily_requests, prev_daily_tokens, prev_quota_day)
+                    };
+                let next_updated_at = prev_updated_at.max(t.created_at);
+
+                let _ = conn.execute(
+                    "UPDATE provider_health
+                     SET circuit_state = ?2,
+                         consecutive_failures = ?3,
+                         cooldown_until = ?4,
+                         daily_requests = ?5,
+                         daily_tokens = ?6,
+                         quota_day = ?7,
+                         last_error_code = ?8,
+                         updated_at = ?9
+                     WHERE provider = ?1",
+                    params![
+                        t.provider,
+                        next_state,
+                        next_failures,
+                        next_cooldown_until,
+                        next_daily_requests,
+                        next_daily_tokens,
+                        next_quota_day,
+                        t.error_code,
+                        next_updated_at,
+                    ],
+                );
+            } else {
+                let _ = conn.execute(
+                    "INSERT INTO provider_health (
+                       provider, circuit_state, ewma_ttft_ms, consecutive_failures, cooldown_until,
+                       daily_requests, daily_tokens, quota_day, last_error_code, updated_at
+                     ) VALUES (?1, 'CLOSED', ?2, 1, 0, 0, 0, ?3, ?4, ?5)",
+                    params![
+                        t.provider,
+                        PROVIDER_DEFAULT_EWMA_TTFT_MS,
+                        today,
+                        t.error_code,
+                        t.created_at,
+                    ],
+                );
+            }
+        }
     }
 }
 

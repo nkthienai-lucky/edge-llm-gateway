@@ -1,4 +1,7 @@
-use gw_core::{CanonicalCacheInput, canonical_cache_key, canonical_json, scrub_pii};
+use gw_core::{
+    CanonicalCacheInput, CoreError, MAX_CANONICAL_DEPTH, canonical_cache_key, canonical_json,
+    scrub_pii,
+};
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -164,4 +167,74 @@ fn scrub_pii_redacts_sensitive_patterns_without_corrupting_vietnamese_text() {
     let clean_vn =
         "Xin chào Việt Nam! Đơn hàng #12345678 giá 150.000 VND ngày 03/12/2026 hoàn tất.";
     assert_eq!(scrub_pii(clean_vn), clean_vn);
+}
+
+#[test]
+fn scrub_pii_redacts_expanded_api_key_prefixes_and_short_keys() {
+    let raw = concat!(
+        "gw=gw_live_abc_123456 ",
+        "aiza=AIzaSy1234567890 ",
+        "gem=gem_secret_01 ",
+        "mis=mis_secret_02 ",
+        "pk=pk_test_1234 ",
+        "sk_under=sk_test_1234 ",
+        "sk_dash=sk-12345678 ",
+        "csk=csk-12345678 ",
+        "nv=nvapi-12345678 ",
+        "hf=hf_12345678 ",
+        "aq=AQ.abcdef123456"
+    );
+    let scrubbed = scrub_pii(raw);
+    for leaked in [
+        "gw_live_abc_123456",
+        "AIzaSy1234567890",
+        "gem_secret_01",
+        "mis_secret_02",
+        "pk_test_1234",
+        "sk_test_1234",
+        "sk-12345678",
+        "csk-12345678",
+        "nvapi-12345678",
+        "hf_12345678",
+        "AQ.abcdef123456",
+    ] {
+        assert!(
+            !scrubbed.contains(leaked),
+            "expected '{leaked}' to be redacted in '{scrubbed}'"
+        );
+    }
+    assert_eq!(scrubbed.matches("[REDACTED_API_KEY]").count(), 11);
+}
+
+#[test]
+fn canonical_rejects_nesting_beyond_max_depth_and_handles_2_pow_53() {
+    let mut nested = serde_json::json!("leaf");
+    for _ in 0..=MAX_CANONICAL_DEPTH {
+        nested = serde_json::json!({ "k": nested });
+    }
+    let too_deep = CanonicalCacheInput {
+        route_mode: Some("auto:fastest".into()),
+        model_group: Some("auto:fastest".into()),
+        tenant_scope: Some("t1".into()),
+        response_format: Some(nested),
+        ..Default::default()
+    };
+    assert!(matches!(
+        canonical_cache_key(&too_deep),
+        Err(CoreError::MaxDepthExceeded)
+    ));
+
+    let two_pow_53 = CanonicalCacheInput {
+        route_mode: Some("auto:fastest".into()),
+        model_group: Some("auto:fastest".into()),
+        tenant_scope: Some("t1".into()),
+        messages: Some(vec![serde_json::json!({
+            "role": "user",
+            "content": "hi",
+            "limit": 9_007_199_254_740_992.0
+        })]),
+        ..Default::default()
+    };
+    let json = canonical_json(&two_pow_53).expect("2^53 canonical_json");
+    assert!(json.contains("\"limit\":9007199254740992"));
 }

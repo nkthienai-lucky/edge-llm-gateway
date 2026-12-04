@@ -3,5 +3,7 @@
 pub mod canonical;
 pub mod pii;
 
-pub use canonical::{CanonicalCacheInput, CoreError, canonical_cache_key, canonical_json};
+pub use canonical::{
+    CanonicalCacheInput, CoreError, MAX_CANONICAL_DEPTH, canonical_cache_key, canonical_json,
+};
 pub use pii::scrub_pii;

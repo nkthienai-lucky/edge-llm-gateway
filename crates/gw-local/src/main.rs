@@ -1,8 +1,9 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use gw_local::{
-    DEFAULT_LLM_BASE_URL, DEFAULT_LLM_MODEL, DEFAULT_MAX_REQUEST_BYTES, DEFAULT_SQLITE_PATH,
-    LocalConfig, build_app,
+    DEFAULT_IDLE_CHUNK_TIMEOUT_MS, DEFAULT_LLM_BASE_URL, DEFAULT_LLM_MODEL,
+    DEFAULT_MAX_REQUEST_BYTES, DEFAULT_SQLITE_PATH, DEFAULT_TTFT_TIMEOUT_MS, LocalConfig,
+    build_app,
 };
 use tokio::net::TcpListener;
 
@@ -42,6 +43,12 @@ struct Args {
 
     #[arg(long, env = "MAX_REQUEST_BYTES", default_value_t = DEFAULT_MAX_REQUEST_BYTES)]
     max_request_bytes: usize,
+
+    #[arg(long, env = "TTFT_TIMEOUT_MS", default_value_t = DEFAULT_TTFT_TIMEOUT_MS)]
+    ttft_timeout_ms: u64,
+
+    #[arg(long, env = "IDLE_CHUNK_TIMEOUT_MS", default_value_t = DEFAULT_IDLE_CHUNK_TIMEOUT_MS)]
+    idle_chunk_timeout_ms: u64,
 }
 
 fn non_empty(opt: Option<String>) -> Option<String> {
@@ -60,6 +67,8 @@ async fn main() -> Result<()> {
         key_pepper: non_empty(args.key_pepper),
         internal_token: non_empty(args.internal_token),
         max_request_bytes: args.max_request_bytes.max(1024),
+        ttft_timeout_ms: args.ttft_timeout_ms.max(1),
+        idle_chunk_timeout_ms: args.idle_chunk_timeout_ms.max(1),
     };
 
     let (router, _state) = build_app(config.clone())?;

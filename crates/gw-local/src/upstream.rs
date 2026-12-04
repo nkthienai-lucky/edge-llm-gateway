@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -466,10 +466,18 @@ pub fn build_cache_hit_response(
     let message = first_choice
         .and_then(|c| c.get("message"))
         .and_then(Value::as_object);
+    let raw_tool_calls = message
+        .and_then(|m| m.get("tool_calls"))
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty());
     let finish_reason = first_choice
         .and_then(|c| c.get("finish_reason"))
         .and_then(Value::as_str)
-        .unwrap_or("stop");
+        .unwrap_or(if raw_tool_calls.is_some() {
+            "tool_calls"
+        } else {
+            "stop"
+        });
 
     let mut delta = Map::new();
     let role = message
@@ -482,10 +490,20 @@ pub fn build_cache_hit_response(
     {
         delta.insert("content".to_string(), content.clone());
     }
-    if let Some(tool_calls) = message.and_then(|m| m.get("tool_calls"))
-        && tool_calls.is_array()
-    {
-        delta.insert("tool_calls".to_string(), tool_calls.clone());
+    if let Some(arr) = raw_tool_calls {
+        let indexed_calls: Vec<Value> = arr
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| match item.as_object() {
+                Some(obj) if !obj.contains_key("index") => {
+                    let mut cloned = obj.clone();
+                    cloned.insert("index".to_string(), json!(idx));
+                    Value::Object(cloned)
+                }
+                _ => item.clone(),
+            })
+            .collect();
+        delta.insert("tool_calls".to_string(), Value::Array(indexed_calls));
     }
 
     let chunk1 = json!({
@@ -621,6 +639,7 @@ pub async fn call_upstream_and_respond(
     cache_status: &str,
     allow_cache_write: bool,
     prompt_ref: Option<&str>,
+    est_prompt_tokens: i64,
     start: Instant,
 ) -> Result<Response, GatewayError> {
     let is_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
@@ -764,23 +783,122 @@ pub async fn call_upstream_and_respond(
     let sanitized_payload = sanitize_openai_payload(body, model_used);
     state.upstream_hits.fetch_add(1, Ordering::SeqCst);
 
-    let upstream_resp = state
-        .http_client
-        .post(endpoint)
-        .header("content-type", "application/json")
-        .header(
-            "accept",
-            if is_stream {
-                "text/event-stream"
-            } else {
-                "application/json"
-            },
-        )
-        .json(&sanitized_payload)
-        .send()
+    let ttft_timeout = Duration::from_millis(state.config.ttft_timeout_ms.max(1));
+    let idle_chunk_timeout = Duration::from_millis(state.config.idle_chunk_timeout_ms.max(1));
+    let accept_header = if is_stream {
+        "text/event-stream"
+    } else {
+        "application/json"
+    };
+
+    if !is_stream {
+        let state_ref = &state;
+        let bytes = match tokio::time::timeout(ttft_timeout, async {
+            let upstream_resp = state_ref
+                .http_client
+                .post(endpoint)
+                .header("content-type", "application/json")
+                .header("accept", accept_header)
+                .json(&sanitized_payload)
+                .send()
+                .await
+                .map_err(|err| {
+                    let safe_msg = scrub_pii(&err.to_string());
+                    let (status, status_code, code) = if err.is_timeout() {
+                        (StatusCode::GATEWAY_TIMEOUT, 504, "upstream_timeout")
+                    } else {
+                        (StatusCode::BAD_GATEWAY, 502, "upstream_error")
+                    };
+                    record_upstream_error(
+                        state_ref,
+                        auth,
+                        request_id,
+                        route_mode,
+                        model_used,
+                        prompt_ref,
+                        cache_status,
+                        status_code,
+                        code,
+                        start,
+                        now_sec,
+                    );
+                    GatewayError::new(
+                        status,
+                        code,
+                        format!("Local upstream LLM request failed: {safe_msg}"),
+                    )
+                })?;
+
+            let status = upstream_resp.status();
+            if !status.is_success() {
+                let scrubbed = read_bounded_error_preview(upstream_resp).await;
+                record_upstream_error(
+                    state_ref,
+                    auth,
+                    request_id,
+                    route_mode,
+                    model_used,
+                    prompt_ref,
+                    cache_status,
+                    status.as_u16() as i64,
+                    "upstream_error",
+                    start,
+                    now_sec,
+                );
+                return Err(GatewayError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream_error",
+                    format!(
+                        "Local upstream returned HTTP {}: {scrubbed}",
+                        status.as_u16()
+                    ),
+                ));
+            }
+
+            read_bounded_upstream_bytes(upstream_resp)
+                .await
+                .inspect_err(|err| {
+                    record_upstream_error(
+                        state_ref,
+                        auth,
+                        request_id,
+                        route_mode,
+                        model_used,
+                        prompt_ref,
+                        cache_status,
+                        502,
+                        err.code,
+                        start,
+                        now_sec,
+                    );
+                })
+        })
         .await
-        .map_err(|err| {
-            let safe_msg = scrub_pii(&err.to_string());
+        {
+            Ok(inner) => inner?,
+            Err(_elapsed) => {
+                record_upstream_error(
+                    &state,
+                    auth,
+                    request_id,
+                    route_mode,
+                    model_used,
+                    prompt_ref,
+                    cache_status,
+                    504,
+                    "upstream_timeout",
+                    start,
+                    now_sec,
+                );
+                return Err(GatewayError::new(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "upstream_timeout",
+                    "Local upstream LLM request timed out.",
+                ));
+            }
+        };
+
+        let text = std::str::from_utf8(&bytes).map_err(|_| {
             record_upstream_error(
                 &state,
                 auth,
@@ -797,48 +915,23 @@ pub async fn call_upstream_and_respond(
             GatewayError::new(
                 StatusCode::BAD_GATEWAY,
                 "upstream_error",
-                format!("Local upstream LLM request failed: {safe_msg}"),
-            )
-        })?;
-
-    let status = upstream_resp.status();
-    if !status.is_success() {
-        let err_bytes = upstream_resp.bytes().await.unwrap_or_default();
-        let preview = String::from_utf8_lossy(&err_bytes[..err_bytes.len().min(256)]);
-        let scrubbed = scrub_pii(&preview);
-        record_upstream_error(
-            &state,
-            auth,
-            request_id,
-            route_mode,
-            model_used,
-            prompt_ref,
-            cache_status,
-            status.as_u16() as i64,
-            "upstream_error",
-            start,
-            now_sec,
-        );
-        return Err(GatewayError::new(
-            StatusCode::BAD_GATEWAY,
-            "upstream_error",
-            format!(
-                "Local upstream returned HTTP {}: {scrubbed}",
-                status.as_u16()
-            ),
-        ));
-    }
-
-    if !is_stream {
-        let bytes = read_bounded_upstream_bytes(upstream_resp).await?;
-        let text = std::str::from_utf8(&bytes).map_err(|_| {
-            GatewayError::new(
-                StatusCode::BAD_GATEWAY,
-                "upstream_error",
                 "Local upstream returned invalid UTF-8.",
             )
         })?;
         let parsed: Value = serde_json::from_str(text).map_err(|_| {
+            record_upstream_error(
+                &state,
+                auth,
+                request_id,
+                route_mode,
+                model_used,
+                prompt_ref,
+                cache_status,
+                502,
+                "upstream_error",
+                start,
+                now_sec,
+            );
             GatewayError::new(
                 StatusCode::BAD_GATEWAY,
                 "upstream_error",
@@ -892,7 +985,7 @@ pub async fn call_upstream_and_respond(
         let mut res = Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "application/json; charset=utf-8")
-            .body(Body::from(bytes.to_vec()))
+            .body(Body::from(bytes))
             .map_err(|_| GatewayError::internal("Failed to build response."))?;
         apply_gw_headers(
             res.headers_mut(),
@@ -904,6 +997,146 @@ pub async fn call_upstream_and_respond(
         );
         return Ok(res);
     }
+
+    // Streaming SSE: share one TTFT timeout across .send() and the first non-empty chunk
+    let state_ref = &state;
+    let (mut stream, first_chunk) = match tokio::time::timeout(ttft_timeout, async {
+        let upstream_resp = state_ref
+            .http_client
+            .post(endpoint)
+            .header("content-type", "application/json")
+            .header("accept", accept_header)
+            .json(&sanitized_payload)
+            .send()
+            .await
+            .map_err(|err| {
+                let safe_msg = scrub_pii(&err.to_string());
+                let (status, status_code, code) = if err.is_timeout() {
+                    (StatusCode::GATEWAY_TIMEOUT, 504, "upstream_timeout")
+                } else {
+                    (StatusCode::BAD_GATEWAY, 502, "upstream_error")
+                };
+                record_upstream_error(
+                    state_ref,
+                    auth,
+                    request_id,
+                    route_mode,
+                    model_used,
+                    prompt_ref,
+                    cache_status,
+                    status_code,
+                    code,
+                    start,
+                    now_sec,
+                );
+                GatewayError::new(
+                    status,
+                    code,
+                    format!("Local upstream LLM request failed: {safe_msg}"),
+                )
+            })?;
+
+        let status = upstream_resp.status();
+        if !status.is_success() {
+            let scrubbed = read_bounded_error_preview(upstream_resp).await;
+            record_upstream_error(
+                state_ref,
+                auth,
+                request_id,
+                route_mode,
+                model_used,
+                prompt_ref,
+                cache_status,
+                status.as_u16() as i64,
+                "upstream_error",
+                start,
+                now_sec,
+            );
+            return Err(GatewayError::new(
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                format!(
+                    "Local upstream returned HTTP {}: {scrubbed}",
+                    status.as_u16()
+                ),
+            ));
+        }
+
+        let mut stream = upstream_resp.bytes_stream();
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(chunk) => {
+                    if !chunk.is_empty() {
+                        return Ok((stream, chunk));
+                    }
+                }
+                Err(err) => {
+                    let safe_msg = scrub_pii(&err.to_string());
+                    record_upstream_error(
+                        state_ref,
+                        auth,
+                        request_id,
+                        route_mode,
+                        model_used,
+                        prompt_ref,
+                        cache_status,
+                        502,
+                        "upstream_error",
+                        start,
+                        now_sec,
+                    );
+                    return Err(GatewayError::new(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream_error",
+                        format!("Local upstream stream failed before first chunk: {safe_msg}"),
+                    ));
+                }
+            }
+        }
+
+        record_upstream_error(
+            state_ref,
+            auth,
+            request_id,
+            route_mode,
+            model_used,
+            prompt_ref,
+            cache_status,
+            502,
+            "upstream_error",
+            start,
+            now_sec,
+        );
+        Err(GatewayError::new(
+            StatusCode::BAD_GATEWAY,
+            "upstream_error",
+            "Local upstream closed stream without sending any data.",
+        ))
+    })
+    .await
+    {
+        Ok(inner) => inner?,
+        Err(_elapsed) => {
+            record_upstream_error(
+                &state,
+                auth,
+                request_id,
+                route_mode,
+                model_used,
+                prompt_ref,
+                cache_status,
+                504,
+                "upstream_timeout",
+                start,
+                now_sec,
+            );
+            return Err(GatewayError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream_timeout",
+                "Local upstream LLM timed out before first chunk.",
+            ));
+        }
+    };
 
     // Streaming SSE pass-through with <= 32 KB cache capture
     let ttft_ms = start.elapsed().as_millis() as i64;
@@ -921,61 +1154,101 @@ pub async fn call_upstream_and_respond(
     let response_format_owned = body.get("response_format").cloned();
 
     tokio::spawn(async move {
-        let mut stream = upstream_resp.bytes_stream();
         let mut capture = SseCacheCollector::new(allow_cache_write, model_used_owned.clone());
-        let mut first_chunk_ms: Option<i64> = None;
+        let mut stream_error_code: Option<&'static str> = None;
 
-        while let Some(item) = stream.next().await {
-            match item {
-                Ok(chunk) => {
-                    if first_chunk_ms.is_none() && !chunk.is_empty() {
-                        first_chunk_ms = Some(start.elapsed().as_millis() as i64);
-                    }
+        capture.push_bytes(&first_chunk);
+        let mut client_open = tx.send(Ok(first_chunk)).await.is_ok();
+
+        while client_open {
+            match tokio::time::timeout(idle_chunk_timeout, stream.next()).await {
+                Ok(Some(Ok(chunk))) => {
                     capture.push_bytes(&chunk);
                     if tx.send(Ok(chunk)).await.is_err() {
-                        break;
+                        client_open = false;
                     }
                 }
-                Err(err) => {
+                Ok(Some(Err(err))) => {
+                    stream_error_code = Some("upstream_stream_error");
+                    capture.disable_all();
                     let msg = scrub_pii(&err.to_string());
+                    let err_event = json!({
+                        "error": {
+                            "code": "upstream_stream_error",
+                            "message": format!("Upstream stream terminated unexpectedly: {msg}"),
+                            "type": "gateway_error",
+                            "request_id": request_id_owned,
+                        }
+                    });
                     let _ = tx
-                        .send(Err(std::io::Error::other(format!("stream error: {msg}"))))
+                        .send(Ok(axum::body::Bytes::from(format!(
+                            "data: {err_event}\n\ndata: [DONE]\n\n"
+                        ))))
                         .await;
-                    capture.disable();
+                    break;
+                }
+                Ok(None) => break,
+                Err(_elapsed) => {
+                    stream_error_code = Some("upstream_timeout");
+                    capture.disable_all();
+                    let err_event = json!({
+                        "error": {
+                            "code": "upstream_timeout",
+                            "message": "Upstream stream timed out waiting for next chunk.",
+                            "type": "gateway_error",
+                            "request_id": request_id_owned,
+                        }
+                    });
+                    let _ = tx
+                        .send(Ok(axum::body::Bytes::from(format!(
+                            "data: {err_event}\n\ndata: [DONE]\n\n"
+                        ))))
+                        .await;
                     break;
                 }
             }
         }
 
         let total_ms = start.elapsed().as_millis() as i64;
-        let final_ttft = first_chunk_ms.unwrap_or(ttft_ms);
-        let assembled = capture.finish();
+        let mut collected = capture.finish();
+        if stream_error_code.is_none() && collected.saw_stream_error {
+            stream_error_code = Some("upstream_stream_error");
+        }
+        let ok = stream_error_code.is_none();
+        let status_code = if ok { 200 } else { 504 };
+        let (prompt_tokens, completion_tokens) = if ok {
+            if collected.prompt_tokens == 0 && collected.completion_tokens == 0 {
+                let est_completion = ((collected.output_chars as i64) / 4).max(1);
+                (est_prompt_tokens.max(0), est_completion)
+            } else {
+                (collected.prompt_tokens, collected.completion_tokens)
+            }
+        } else {
+            (0, 0)
+        };
 
         let _ = state_bg.db.with_conn_gw(|conn| {
-            let mut prompt_tokens = 0;
-            let mut completion_tokens = 0;
-            if let Some((completion_val, p_tok, c_tok)) = assembled {
-                prompt_tokens = p_tok;
-                completion_tokens = c_tok;
-                if validate_completion_against_response_format(
+            if ok
+                && let Some(completion_val) = collected.completion.take()
+                && validate_completion_against_response_format(
                     &completion_val,
                     response_format_owned.as_ref(),
-                ) && let Ok(json_str) = serde_json::to_string(&completion_val)
-                    && json_str.len() <= MAX_CACHE_RESPONSE_BYTES
-                {
-                    let _ = store_exact_cache(
-                        conn,
-                        &cache_key_owned,
-                        &tenant_id,
-                        &model_used_owned,
-                        "local-llm",
-                        &json_str,
-                        prompt_tokens,
-                        completion_tokens,
-                        now_sec,
-                        DEFAULT_EXACT_CACHE_TTL_SEC,
-                    );
-                }
+                )
+                && let Ok(json_str) = serde_json::to_string(&completion_val)
+                && json_str.len() <= MAX_CACHE_RESPONSE_BYTES
+            {
+                let _ = store_exact_cache(
+                    conn,
+                    &cache_key_owned,
+                    &tenant_id,
+                    &model_used_owned,
+                    "local-llm",
+                    &json_str,
+                    prompt_tokens,
+                    completion_tokens,
+                    now_sec,
+                    DEFAULT_EXACT_CACHE_TTL_SEC,
+                );
             }
 
             write_telemetry_best_effort(
@@ -990,9 +1263,9 @@ pub async fn call_upstream_and_respond(
                     prompt_ref: prompt_ref_owned.as_deref(),
                     experiment_ref: None,
                     cache_status: &cache_status_owned,
-                    status_code: 200,
-                    error_code: None,
-                    ttft_ms: Some(final_ttft),
+                    status_code,
+                    error_code: stream_error_code,
+                    ttft_ms: Some(ttft_ms),
                     total_ms,
                     prompt_tokens,
                     completion_tokens,
@@ -1019,6 +1292,28 @@ pub async fn call_upstream_and_respond(
         prompt_ref,
     );
     Ok(res)
+}
+
+async fn read_bounded_error_preview(resp: reqwest::Response) -> String {
+    const MAX_ERR_BYTES: usize = 256;
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::with_capacity(MAX_ERR_BYTES);
+    while let Some(chunk_res) = stream.next().await {
+        let Ok(chunk) = chunk_res else {
+            break;
+        };
+        let remaining = MAX_ERR_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= MAX_ERR_BYTES {
+            break;
+        }
+    }
+    let preview = String::from_utf8_lossy(&buf);
+    scrub_pii(&preview)
 }
 
 fn tokio_stream_from_mpsc(
@@ -1104,8 +1399,17 @@ struct CapturedToolCall {
     arguments: String,
 }
 
+struct SseCollectorResult {
+    completion: Option<Value>,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    output_chars: usize,
+    saw_stream_error: bool,
+}
+
 struct SseCacheCollector {
-    enabled: bool,
+    cache_enabled: bool,
+    parse_enabled: bool,
     pending_utf8: Vec<u8>,
     buffer: String,
     model_used: String,
@@ -1116,15 +1420,18 @@ struct SseCacheCollector {
     tool_calls: BTreeMap<usize, CapturedToolCall>,
     finish_reason: Option<String>,
     captured_bytes: usize,
+    output_chars: usize,
     saw_done: bool,
+    saw_stream_error: bool,
     prompt_tokens: i64,
     completion_tokens: i64,
 }
 
 impl SseCacheCollector {
-    fn new(enabled: bool, model_used: String) -> Self {
+    fn new(allow_cache_write: bool, model_used: String) -> Self {
         Self {
-            enabled,
+            cache_enabled: allow_cache_write,
+            parse_enabled: true,
             pending_utf8: Vec::new(),
             buffer: String::new(),
             model_used,
@@ -1135,36 +1442,46 @@ impl SseCacheCollector {
             tool_calls: BTreeMap::new(),
             finish_reason: None,
             captured_bytes: 0,
+            output_chars: 0,
             saw_done: false,
+            saw_stream_error: false,
             prompt_tokens: 0,
             completion_tokens: 0,
         }
     }
 
-    fn disable(&mut self) {
-        self.enabled = false;
-        self.pending_utf8.clear();
-        self.buffer.clear();
+    fn disable_cache(&mut self) {
+        self.cache_enabled = false;
         self.content.clear();
         self.tool_calls.clear();
         self.captured_bytes = 0;
     }
 
+    fn disable_all(&mut self) {
+        self.disable_cache();
+        self.parse_enabled = false;
+        self.pending_utf8.clear();
+        self.buffer.clear();
+    }
+
     fn track_captured_bytes(&mut self, len: usize) -> bool {
+        if !self.cache_enabled {
+            return false;
+        }
         self.captured_bytes = self.captured_bytes.saturating_add(len);
         if self.captured_bytes > MAX_CACHE_RESPONSE_BYTES {
-            self.disable();
+            self.disable_cache();
             return false;
         }
         true
     }
 
     fn push_bytes(&mut self, bytes: &[u8]) {
-        if !self.enabled || bytes.is_empty() {
+        if !self.parse_enabled || bytes.is_empty() {
             return;
         }
-        if self.pending_utf8.len().saturating_add(bytes.len()) > MAX_CACHE_RESPONSE_BYTES * 2 {
-            self.disable();
+        if self.pending_utf8.len().saturating_add(bytes.len()) > MAX_CACHE_RESPONSE_BYTES * 4 {
+            self.disable_all();
             return;
         }
 
@@ -1182,19 +1499,19 @@ impl SseCacheCollector {
             Ok(text) => self.push_text(text),
             Err(err) => {
                 if err.error_len().is_some() {
-                    self.disable();
+                    self.disable_all();
                     return;
                 }
                 let valid_up_to = err.valid_up_to();
                 let trailing = &slice[valid_up_to..];
-                if trailing.len() > MAX_CACHE_RESPONSE_BYTES * 2 {
-                    self.disable();
+                if trailing.len() > MAX_CACHE_RESPONSE_BYTES * 4 {
+                    self.disable_all();
                     return;
                 }
                 self.pending_utf8.extend_from_slice(trailing);
                 if valid_up_to > 0 {
                     let Ok(valid_str) = std::str::from_utf8(&slice[..valid_up_to]) else {
-                        self.disable();
+                        self.disable_all();
                         return;
                     };
                     self.push_text(valid_str);
@@ -1204,18 +1521,18 @@ impl SseCacheCollector {
     }
 
     fn push_text(&mut self, text: &str) {
-        if !self.enabled || text.is_empty() {
+        if !self.parse_enabled || text.is_empty() {
             return;
         }
-        if self.buffer.len().saturating_add(text.len()) > MAX_CACHE_RESPONSE_BYTES * 2 {
-            self.disable();
+        if self.buffer.len().saturating_add(text.len()) > MAX_CACHE_RESPONSE_BYTES * 4 {
+            self.disable_all();
             return;
         }
         self.buffer.push_str(text);
         let frames = self.take_sse_frames(false);
         for frame in frames {
             self.process_frame(&frame);
-            if !self.enabled {
+            if !self.parse_enabled {
                 return;
             }
         }
@@ -1279,19 +1596,38 @@ impl SseCacheCollector {
         }
 
         let Ok(val) = serde_json::from_str::<Value>(payload) else {
-            self.disable();
+            self.disable_cache();
             return;
         };
         let Some(obj) = val.as_object() else {
-            self.disable();
+            self.disable_cache();
             return;
         };
         if obj.get("error").is_some_and(|v| !v.is_null()) {
-            self.disable();
+            self.saw_stream_error = true;
+            self.disable_cache();
             return;
         }
 
-        if self.completion_id.is_none()
+        if let Some(usage) = obj.get("usage").and_then(Value::as_object) {
+            if let Some(p) = usage
+                .get("prompt_tokens")
+                .and_then(Value::as_i64)
+                .filter(|&v| v > 0)
+            {
+                self.prompt_tokens = p;
+            }
+            if let Some(c) = usage
+                .get("completion_tokens")
+                .and_then(Value::as_i64)
+                .filter(|&v| v > 0)
+            {
+                self.completion_tokens = c;
+            }
+        }
+
+        if self.cache_enabled
+            && self.completion_id.is_none()
             && let Some(id) = obj
                 .get("id")
                 .and_then(Value::as_str)
@@ -1299,43 +1635,42 @@ impl SseCacheCollector {
         {
             self.completion_id = Some(id.to_string());
         }
-        if self.created.is_none()
+        if self.cache_enabled
+            && self.created.is_none()
             && let Some(created) = obj.get("created").and_then(Value::as_i64)
         {
             self.created = Some(created);
         }
-        if let Some(usage) = obj.get("usage").and_then(Value::as_object) {
-            if let Some(p) = usage.get("prompt_tokens").and_then(Value::as_i64) {
-                self.prompt_tokens = p.max(0);
-            }
-            if let Some(c) = usage.get("completion_tokens").and_then(Value::as_i64) {
-                self.completion_tokens = c.max(0);
-            }
-        }
+
         if let Some(choice) = obj
             .get("choices")
             .and_then(Value::as_array)
             .and_then(|c| c.first())
             .and_then(Value::as_object)
         {
-            if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+            if self.cache_enabled
+                && let Some(fr) = choice.get("finish_reason").and_then(Value::as_str)
+            {
                 self.finish_reason = Some(fr.to_string());
             }
             if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
-                if let Some(role) = delta
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
+                if self.cache_enabled
+                    && let Some(role) = delta
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
                 {
                     self.role = role.to_string();
                 }
                 if let Some(delta_content) = delta.get("content").and_then(Value::as_str)
                     && !delta_content.is_empty()
                 {
-                    if !self.track_captured_bytes(delta_content.len()) {
-                        return;
+                    self.output_chars = self
+                        .output_chars
+                        .saturating_add(delta_content.chars().count());
+                    if self.track_captured_bytes(delta_content.len()) {
+                        self.content.push_str(delta_content);
                     }
-                    self.content.push_str(delta_content);
                 }
                 if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
                     for raw_tc in tool_calls {
@@ -1361,13 +1696,25 @@ impl SseCacheCollector {
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty());
 
+                        if let Some(name_str) = fn_name {
+                            self.output_chars =
+                                self.output_chars.saturating_add(name_str.chars().count());
+                        }
+                        if let Some(args_str) = fn_args {
+                            self.output_chars =
+                                self.output_chars.saturating_add(args_str.chars().count());
+                        }
+
+                        if !self.cache_enabled {
+                            continue;
+                        }
                         let added_bytes = id
                             .map_or(0, str::len)
                             .saturating_add(call_type.map_or(0, str::len))
                             .saturating_add(fn_name.map_or(0, str::len))
                             .saturating_add(fn_args.map_or(0, str::len));
                         if added_bytes > 0 && !self.track_captured_bytes(added_bytes) {
-                            return;
+                            continue;
                         }
 
                         let entry = self.tool_calls.entry(idx).or_default();
@@ -1389,83 +1736,88 @@ impl SseCacheCollector {
         }
     }
 
-    fn finish(mut self) -> Option<(Value, i64, i64)> {
-        if !self.enabled {
-            return None;
-        }
+    fn finish(mut self) -> SseCollectorResult {
         if !self.pending_utf8.is_empty() {
-            self.disable();
-            return None;
-        }
-        if !self.buffer.is_empty() {
+            self.disable_all();
+        } else if self.parse_enabled && !self.buffer.is_empty() {
             let frames = self.take_sse_frames(true);
             for frame in frames {
                 self.process_frame(&frame);
-                if !self.enabled {
-                    return None;
+                if !self.parse_enabled {
+                    break;
                 }
             }
         }
-        if !self.enabled || !self.saw_done {
-            return None;
-        }
-        if self.content.is_empty() && self.tool_calls.is_empty() {
-            return None;
-        }
 
-        let mut message = Map::new();
-        message.insert("role".to_string(), Value::String(self.role));
-        if !self.tool_calls.is_empty() {
-            let content_val = if self.content.is_empty() {
-                Value::Null
-            } else {
-                Value::String(self.content)
-            };
-            message.insert("content".to_string(), content_val);
-            let tool_calls_arr: Vec<Value> = self
-                .tool_calls
-                .into_iter()
-                .map(|(idx, tc)| {
-                    json!({
-                        "id": tc.id.unwrap_or_else(|| format!("call_{idx}")),
-                        "type": tc.call_type.unwrap_or_else(|| "function".to_string()),
-                        "function": {
-                            "name": tc.name,
-                            "arguments": tc.arguments,
-                        }
+        let completion = if self.cache_enabled
+            && self.parse_enabled
+            && self.saw_done
+            && !self.saw_stream_error
+            && (!self.content.is_empty() || !self.tool_calls.is_empty())
+        {
+            let mut message = Map::new();
+            message.insert("role".to_string(), Value::String(self.role));
+            if !self.tool_calls.is_empty() {
+                let content_val = if self.content.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(self.content)
+                };
+                message.insert("content".to_string(), content_val);
+                let tool_calls_arr: Vec<Value> = self
+                    .tool_calls
+                    .into_iter()
+                    .map(|(idx, tc)| {
+                        json!({
+                            "id": tc.id.unwrap_or_else(|| format!("call_{idx}")),
+                            "type": tc.call_type.unwrap_or_else(|| "function".to_string()),
+                            "function": {
+                                "name": tc.name,
+                                "arguments": tc.arguments,
+                            }
+                        })
                     })
-                })
-                .collect();
-            message.insert("tool_calls".to_string(), Value::Array(tool_calls_arr));
-        } else {
-            message.insert("content".to_string(), Value::String(self.content));
-        }
-
-        let finish_reason = self.finish_reason.unwrap_or_else(|| {
-            if message.contains_key("tool_calls") {
-                "tool_calls".to_string()
+                    .collect();
+                message.insert("tool_calls".to_string(), Value::Array(tool_calls_arr));
             } else {
-                "stop".to_string()
+                message.insert("content".to_string(), Value::String(self.content));
             }
-        });
 
-        let completion = json!({
-            "id": self.completion_id.unwrap_or_else(|| "chatcmpl-local-stream".to_string()),
-            "object": "chat.completion",
-            "created": self.created.unwrap_or_else(unix_now_sec),
-            "model": self.model_used,
-            "choices": [{
-                "index": 0,
-                "message": Value::Object(message),
-                "finish_reason": finish_reason
-            }],
-            "usage": {
-                "prompt_tokens": self.prompt_tokens,
-                "completion_tokens": self.completion_tokens,
-                "total_tokens": self.prompt_tokens + self.completion_tokens
-            }
-        });
-        Some((completion, self.prompt_tokens, self.completion_tokens))
+            let finish_reason = self.finish_reason.unwrap_or_else(|| {
+                if message.contains_key("tool_calls") {
+                    "tool_calls".to_string()
+                } else {
+                    "stop".to_string()
+                }
+            });
+
+            Some(json!({
+                "id": self.completion_id.unwrap_or_else(|| "chatcmpl-local-stream".to_string()),
+                "object": "chat.completion",
+                "created": self.created.unwrap_or_else(unix_now_sec),
+                "model": self.model_used,
+                "choices": [{
+                    "index": 0,
+                    "message": Value::Object(message),
+                    "finish_reason": finish_reason
+                }],
+                "usage": {
+                    "prompt_tokens": self.prompt_tokens,
+                    "completion_tokens": self.completion_tokens,
+                    "total_tokens": self.prompt_tokens + self.completion_tokens
+                }
+            }))
+        } else {
+            None
+        };
+
+        SseCollectorResult {
+            completion,
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            output_chars: self.output_chars,
+            saw_stream_error: self.saw_stream_error,
+        }
     }
 }
 
@@ -1511,9 +1863,11 @@ mod tests {
         );
         collector.push_bytes(frame2.as_bytes());
 
-        let (completion, p_tok, c_tok) = collector.finish().expect("should assemble valid JSON");
-        assert_eq!(p_tok, 5);
-        assert_eq!(c_tok, 4);
+        let result = collector.finish();
+        assert_eq!(result.prompt_tokens, 5);
+        assert_eq!(result.completion_tokens, 4);
+        assert!(!result.saw_stream_error);
+        let completion = result.completion.expect("should assemble valid JSON");
         assert_eq!(
             completion["choices"][0]["message"]["content"],
             "Tiếng Việt: ệ"
@@ -1527,11 +1881,11 @@ mod tests {
         invalid.push_bytes(
             b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\xff\"}}]}\n\ndata: [DONE]\n\n",
         );
-        assert!(invalid.finish().is_none());
+        assert!(invalid.finish().completion.is_none());
 
         let mut truncated = SseCacheCollector::new(true, "m".to_string());
         truncated.push_bytes(b"data: [DONE]\n\n\xE1\xBB");
-        assert!(truncated.finish().is_none());
+        assert!(truncated.finish().completion.is_none());
     }
 
     #[test]
@@ -1582,9 +1936,10 @@ mod tests {
         }
         collector.push_bytes(b"data: [DONE]\n\n");
 
-        let (completion, p_tok, c_tok) = collector.finish().expect("tool_calls stream caches");
-        assert_eq!(p_tok, 10);
-        assert_eq!(c_tok, 8);
+        let result = collector.finish();
+        assert_eq!(result.prompt_tokens, 10);
+        assert_eq!(result.completion_tokens, 8);
+        let completion = result.completion.expect("tool_calls stream caches");
         let msg = &completion["choices"][0]["message"];
         assert_eq!(msg["content"], Value::Null);
         assert_eq!(msg["tool_calls"][0]["id"], "call_abc");
@@ -1596,21 +1951,62 @@ mod tests {
         );
         assert_eq!(completion["choices"][0]["finish_reason"], "tool_calls");
 
-        // Mid-stream error disables cache capture
+        // Mid-stream error disables cache capture and flags saw_stream_error
         let mut errored = SseCacheCollector::new(true, "m".to_string());
         errored.push_bytes(b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n");
         errored.push_bytes(b"data: {\"error\":{\"message\":\"upstream died\"}}\n\n");
         errored.push_bytes(b"data: [DONE]\n\n");
-        assert!(errored.finish().is_none());
+        let err_res = errored.finish();
+        assert!(err_res.completion.is_none());
+        assert!(err_res.saw_stream_error);
 
         // Malformed JSON disables cache capture
         let mut malformed = SseCacheCollector::new(true, "m".to_string());
         malformed.push_bytes(b"data: {not-valid-json\n\ndata: [DONE]\n\n");
-        assert!(malformed.finish().is_none());
+        assert!(malformed.finish().completion.is_none());
 
         // Empty stream with only [DONE] does not cache
         let mut empty = SseCacheCollector::new(true, "m".to_string());
         empty.push_bytes(b"data: [DONE]\n\n");
-        assert!(empty.finish().is_none());
+        assert!(empty.finish().completion.is_none());
+    }
+
+    #[test]
+    fn sse_collector_captures_usage_when_uncacheable_or_over_32kb_and_preserves_nonzero() {
+        // 1. allow_cache_write == false still captures usage, output_chars, and stream error
+        let mut uncacheable = SseCacheCollector::new(false, "m".to_string());
+        uncacheable
+            .push_bytes(b"data: {\"choices\":[{\"delta\":{\"content\":\"hello world\"}}]}\n\n");
+        uncacheable
+            .push_bytes(b"data: {\"usage\":{\"prompt_tokens\":21,\"completion_tokens\":9}}\n\n");
+        // Trailing 0 usage frame must NOT overwrite non-zero usage
+        uncacheable
+            .push_bytes(b"data: {\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0}}\n\n");
+        uncacheable.push_bytes(b"data: [DONE]\n\n");
+        let res = uncacheable.finish();
+        assert!(res.completion.is_none());
+        assert_eq!(res.prompt_tokens, 21);
+        assert_eq!(res.completion_tokens, 9);
+        assert_eq!(res.output_chars, 11);
+        assert!(!res.saw_stream_error);
+
+        // 2. >32 KiB payload disables cache completion but still captures usage
+        let mut oversized = SseCacheCollector::new(true, "m".to_string());
+        let chunk_str = "x".repeat(4096);
+        for _ in 0..10 {
+            let frame = format!(
+                "data: {}\n\n",
+                json!({ "choices": [{ "delta": { "content": chunk_str } }] })
+            );
+            oversized.push_bytes(frame.as_bytes());
+        }
+        oversized
+            .push_bytes(b"data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":900}}\n\n");
+        oversized.push_bytes(b"data: [DONE]\n\n");
+        let big_res = oversized.finish();
+        assert!(big_res.completion.is_none());
+        assert_eq!(big_res.prompt_tokens, 100);
+        assert_eq!(big_res.completion_tokens, 900);
+        assert_eq!(big_res.output_chars, 40_960);
     }
 }

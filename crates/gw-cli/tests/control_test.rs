@@ -455,6 +455,7 @@ async fn integration_prompt_push_list_cache_purge_key_create_and_mcp_smoke_again
         admin_token: ADMIN_TOKEN.to_string(),
         slug: Some("json-extract".to_string()),
         active_only: true,
+        include_inactive: false,
     })
     .await
     .expect("prompt list");
@@ -598,6 +599,7 @@ async fn non_2xx_errors_are_scrubbed_with_scrub_pii_and_redirects_are_not_follow
         admin_token: "adm".to_string(),
         slug: None,
         active_only: false,
+        include_inactive: false,
     })
     .await
     .unwrap();
@@ -770,4 +772,107 @@ async fn mcp_smoke_fails_cleanly_when_tools_missing_or_is_error_true() {
             .stderr
             .contains("gw_live_test_secret_1234567890")
     );
+}
+
+#[tokio::test]
+async fn prompt_list_include_inactive_flag_and_conflict() {
+    let cli_inc = Cli::try_parse_from([
+        "gw-cli",
+        "prompt",
+        "list",
+        "--url",
+        "http://127.0.0.1:8787",
+        "--admin-token",
+        "adm_tok",
+        "--include-inactive",
+    ])
+    .expect("parse prompt list --include-inactive");
+    match cli_inc.command {
+        Commands::Prompt {
+            command:
+                PromptCommands::List {
+                    active_only,
+                    include_inactive,
+                    ..
+                },
+        } => {
+            assert!(!active_only);
+            assert!(include_inactive);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let conflict = Cli::try_parse_from([
+        "gw-cli",
+        "prompt",
+        "list",
+        "--url",
+        "http://127.0.0.1:8787",
+        "--admin-token",
+        "adm_tok",
+        "--active-only",
+        "--include-inactive",
+    ]);
+    assert!(
+        conflict.is_err(),
+        "--active-only and --include-inactive must conflict"
+    );
+
+    let (base_url, db_path) = spawn_local_gateway("include_inactive").await;
+    let client = reqwest::Client::new();
+    let create_active = client
+        .post(format!("{base_url}/admin/prompts"))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "slug": "inc-test",
+            "system_template": "active v1",
+            "is_active": true,
+            "version": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_active.status(), StatusCode::CREATED);
+
+    let create_inactive = client
+        .post(format!("{base_url}/admin/prompts"))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "slug": "inc-test",
+            "system_template": "inactive v2",
+            "is_active": false,
+            "version": 2
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_inactive.status(), StatusCode::CREATED);
+
+    let active_only_out = run_prompt_list(&PromptListConfig {
+        url: base_url.clone(),
+        admin_token: ADMIN_TOKEN.to_string(),
+        slug: Some("inc-test".to_string()),
+        active_only: false,
+        include_inactive: false,
+    })
+    .await
+    .unwrap();
+    assert!(active_only_out.success);
+    let active_json: Value = serde_json::from_str(&active_only_out.stdout).unwrap();
+    assert_eq!(active_json["prompts"].as_array().unwrap().len(), 1);
+
+    let include_inactive_out = run_prompt_list(&PromptListConfig {
+        url: base_url,
+        admin_token: ADMIN_TOKEN.to_string(),
+        slug: Some("inc-test".to_string()),
+        active_only: false,
+        include_inactive: true,
+    })
+    .await
+    .unwrap();
+    assert!(include_inactive_out.success);
+    let all_json: Value = serde_json::from_str(&include_inactive_out.stdout).unwrap();
+    assert_eq!(all_json["prompts"].as_array().unwrap().len(), 2);
+
+    let _ = std::fs::remove_file(&db_path);
 }

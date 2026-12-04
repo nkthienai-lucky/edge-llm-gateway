@@ -1159,7 +1159,7 @@ async fn scenario_6_sse_edge_cases_tool_calls_errors_and_explicit_route_validati
         Some("MISS")
     );
     let _ = r1.text().await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    wait_for_exact_cache_count(&state, 1).await;
 
     // Query with stream: false to inspect exact L1 cached JSON payload
     let r1_hit = client
@@ -1202,7 +1202,7 @@ async fn scenario_6_sse_edge_cases_tool_calls_errors_and_explicit_route_validati
         .unwrap();
     assert_eq!(tc1.status(), StatusCode::OK);
     let _ = tc1.text().await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    wait_for_exact_cache_count(&state, 2).await;
 
     let tc_hit = client
         .post(format!("{base_url}/v1/chat/completions"))
@@ -1255,7 +1255,7 @@ async fn scenario_6_sse_edge_cases_tool_calls_errors_and_explicit_route_validati
         .unwrap();
     assert_eq!(err1.status(), StatusCode::OK);
     let _ = err1.text().await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    wait_for_request_logs_count(&state, 5).await;
 
     let cache_count_after_err: i64 = state
         .with_db(|conn| conn.query_row("SELECT COUNT(*) FROM exact_cache", [], |r| r.get(0)))
@@ -1277,4 +1277,1065 @@ async fn scenario_6_sse_edge_cases_tool_calls_errors_and_explicit_route_validati
     assert_eq!(bad_explicit.status(), StatusCode::BAD_REQUEST);
     let bad_explicit_json: Value = bad_explicit.json().await.unwrap();
     assert_eq!(bad_explicit_json["error"]["code"], "invalid_request");
+}
+
+async fn wait_for_exact_cache_count(state: &gw_local::AppState, min_count: i64) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+    loop {
+        let count: i64 = state
+            .with_db(|conn| conn.query_row("SELECT COUNT(*) FROM exact_cache", [], |r| r.get(0)))
+            .unwrap_or(0);
+        if count >= min_count || tokio::time::Instant::now() >= deadline {
+            assert!(
+                count >= min_count,
+                "timed out waiting for exact_cache count >= {min_count} (got {count})"
+            );
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_request_logs_count(state: &gw_local::AppState, min_count: i64) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+    loop {
+        let count: i64 = state
+            .with_db(|conn| conn.query_row("SELECT COUNT(*) FROM request_logs", [], |r| r.get(0)))
+            .unwrap_or(0);
+        if count >= min_count || tokio::time::Instant::now() >= deadline {
+            assert!(
+                count >= min_count,
+                "timed out waiting for request_logs count >= {min_count} (got {count})"
+            );
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn scenario_7_bare_model_cache_isolation_and_explicit_whitespace() {
+    let (upstream_url, upstream_hits) = spawn_mock_openai_upstream().await;
+    let (base_url, state) = spawn_gateway(LocalConfig {
+        sqlite_path: ":memory:".to_string(),
+        llm_base_url: upstream_url,
+        llm_model: "Qwen/Qwen3.5-9B".to_string(),
+        mock_upstream: false,
+        admin_token: Some(ADMIN_TOKEN.to_string()),
+        key_pepper: Some(KEY_PEPPER.to_string()),
+        ..LocalConfig::default()
+    })
+    .await;
+
+    let client = Client::new();
+    let created = create_virtual_key(&client, &base_url, "bare-model-key", 100, None).await;
+    let raw_key = created["raw_key"].as_str().unwrap().to_string();
+    let key_id = created["id"].as_str().unwrap().to_string();
+
+    // Key only allowed auto:fastest initially — bare body.model still uses auto:fastest for auth
+    state
+        .with_db(|conn| {
+            conn.execute(
+                "UPDATE api_keys SET allowed_routes = 'auto:fastest' WHERE id = ?1",
+                [&key_id],
+            )
+        })
+        .unwrap();
+
+    let messages = vec![json!({ "role": "user", "content": "same prompt" })];
+
+    let res_a1 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "model": "model-A",
+            "messages": messages,
+            "temperature": 0,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_a1.status(), StatusCode::OK);
+    assert_eq!(res_a1.headers().get("x-gw-cache-status").unwrap(), "MISS");
+    assert_eq!(res_a1.headers().get("x-gw-model-used").unwrap(), "model-A");
+    let body_a1: Value = res_a1.json().await.unwrap();
+    assert_eq!(body_a1["choices"][0]["message"]["content"], "json-reply-1");
+
+    // Different bare model with identical messages must NOT collide in L1 cache
+    let res_b1 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "model": "model-B",
+            "messages": messages,
+            "temperature": 0,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_b1.status(), StatusCode::OK);
+    assert_eq!(res_b1.headers().get("x-gw-cache-status").unwrap(), "MISS");
+    assert_eq!(res_b1.headers().get("x-gw-model-used").unwrap(), "model-B");
+    let body_b1: Value = res_b1.json().await.unwrap();
+    assert_eq!(body_b1["choices"][0]["message"]["content"], "json-reply-2");
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 2);
+
+    // Repeat model-A & model-B -> both HIT-L1 with their own cached replies
+    let res_a2 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "model": "  model-A  ",
+            "messages": messages,
+            "temperature": 0,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_a2.headers().get("x-gw-cache-status").unwrap(), "HIT-L1");
+    let body_a2: Value = res_a2.json().await.unwrap();
+    assert_eq!(body_a2["choices"][0]["message"]["content"], "json-reply-1");
+
+    let res_b2 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "model": "model-B",
+            "messages": messages,
+            "temperature": 0,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res_b2.headers().get("x-gw-cache-status").unwrap(), "HIT-L1");
+    let body_b2: Value = res_b2.json().await.unwrap();
+    assert_eq!(body_b2["choices"][0]["message"]["content"], "json-reply-2");
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 2);
+
+    // Explicit whitespace variants canonicalize to the same L1 cache key
+    state
+        .with_db(|conn| {
+            conn.execute(
+                "UPDATE api_keys SET allowed_routes = 'auto:fastest,explicit' WHERE id = ?1",
+                [&key_id],
+            )
+        })
+        .unwrap();
+
+    let exp1 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .header("x-gw-route", "explicit")
+        .json(&json!({
+            "model": "local : custom-m",
+            "messages": messages,
+            "temperature": 0,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exp1.status(), StatusCode::OK);
+    assert_eq!(exp1.headers().get("x-gw-cache-status").unwrap(), "MISS");
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 3);
+
+    let exp2 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "model": "local:custom-m",
+            "messages": messages,
+            "temperature": 0,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exp2.status(), StatusCode::OK);
+    assert_eq!(exp2.headers().get("x-gw-cache-status").unwrap(), "HIT-L1");
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn scenario_8_cached_sse_tool_calls_index_and_finish_reason() {
+    let tool_cached = gw_local::db::CachedCompletion {
+        cache_key: "ck-tool".to_string(),
+        tenant_id: "ten_default".to_string(),
+        vector_id: None,
+        model_used: "Qwen/Qwen3.5-9B".to_string(),
+        provider: "local-llm".to_string(),
+        response_json: json!({
+            "id": "chatcmpl-tc-cached",
+            "object": "chat.completion",
+            "created": 1700000500,
+            "model": "Qwen/Qwen3.5-9B",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": { "name": "lookup", "arguments": "{}" }
+                    }]
+                }
+            }],
+            "usage": { "prompt_tokens": 8, "completion_tokens": 4, "total_tokens": 12 }
+        })
+        .to_string(),
+        prompt_tokens: 8,
+        completion_tokens: 4,
+        expires_at: 9_999_999_999,
+    };
+
+    let res =
+        gw_local::upstream::build_cache_hit_response(&tool_cached, true, "req-tc-hit", 2, None);
+    assert_eq!(res.status(), StatusCode::OK);
+    let body_bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let sse_text = String::from_utf8(body_bytes.to_vec()).unwrap();
+    let frames: Vec<Value> = sse_text
+        .split("\n\n")
+        .filter_map(|f| f.strip_prefix("data: "))
+        .filter(|p| *p != "[DONE]")
+        .map(|p| serde_json::from_str::<Value>(p).unwrap())
+        .collect();
+
+    assert_eq!(
+        frames[0]["choices"][0]["delta"]["tool_calls"][0]["index"],
+        0
+    );
+    assert_eq!(
+        frames[0]["choices"][0]["delta"]["tool_calls"][0]["id"],
+        "call_1"
+    );
+    assert_eq!(frames[1]["choices"][0]["finish_reason"], "tool_calls");
+
+    // Empty tool_calls array must NOT be emitted in delta, and finish_reason defaults to "stop"
+    let empty_tools_cached = gw_local::db::CachedCompletion {
+        response_json: json!({
+            "id": "chatcmpl-empty-tc",
+            "created": 1700000501,
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "ok",
+                    "tool_calls": []
+                }
+            }]
+        })
+        .to_string(),
+        ..tool_cached
+    };
+    let empty_res = gw_local::upstream::build_cache_hit_response(
+        &empty_tools_cached,
+        true,
+        "req-empty-tc",
+        1,
+        None,
+    );
+    let empty_bytes = axum::body::to_bytes(empty_res.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let empty_sse = String::from_utf8(empty_bytes.to_vec()).unwrap();
+    let empty_frames: Vec<Value> = empty_sse
+        .split("\n\n")
+        .filter_map(|f| f.strip_prefix("data: "))
+        .filter(|p| *p != "[DONE]")
+        .map(|p| serde_json::from_str::<Value>(p).unwrap())
+        .collect();
+    assert!(
+        empty_frames[0]["choices"][0]["delta"]
+            .get("tool_calls")
+            .is_none()
+    );
+    assert_eq!(empty_frames[1]["choices"][0]["finish_reason"], "stop");
+}
+
+#[tokio::test]
+async fn scenario_9_upstream_5xx_large_error_truncation_and_schema_invalid_skip() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let shared_hits = Arc::clone(&hits);
+
+    let upstream_app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(
+                |State(counter): State<Arc<AtomicUsize>>, body: Bytes| async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let parsed: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+                    let user_msg = parsed["messages"][0]["content"]
+                        .as_str()
+                        .unwrap_or("");
+                    if user_msg == "big-500" {
+                        let body_500 = format!(
+                            "err gw_live_secret_key_12345 {} TAIL_MARKER_SHOULD_TRUNCATE",
+                            "Z".repeat(16 * 1024)
+                        );
+                        (StatusCode::INTERNAL_SERVER_ERROR, body_500).into_response()
+                    } else {
+                        // Valid JSON completion whose content violates response_format schema
+                        let payload = json!({
+                            "id": "chatcmpl-bad-schema",
+                            "object": "chat.completion",
+                            "created": 1700000000,
+                            "model": "Qwen/Qwen3.5-9B",
+                            "choices": [{
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "{\"wrong_field\": 123}"
+                                },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9 }
+                        });
+                        (StatusCode::OK, axum::Json(payload)).into_response()
+                    }
+                },
+            ),
+        )
+        .with_state(shared_hits);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+
+    let (base_url, state) = spawn_gateway(LocalConfig {
+        sqlite_path: ":memory:".to_string(),
+        llm_base_url: format!("http://{upstream_addr}/v1"),
+        mock_upstream: false,
+        admin_token: Some(ADMIN_TOKEN.to_string()),
+        key_pepper: Some(KEY_PEPPER.to_string()),
+        ..LocalConfig::default()
+    })
+    .await;
+
+    let client = Client::new();
+    let created = create_virtual_key(&client, &base_url, "err-trunc-key", 100, None).await;
+    let raw_key = created["raw_key"].as_str().unwrap().to_string();
+
+    let err_resp = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "messages": [{ "role": "user", "content": "big-500" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(err_resp.status(), StatusCode::BAD_GATEWAY);
+    let err_json: Value = err_resp.json().await.unwrap();
+    assert_eq!(err_json["error"]["code"], "upstream_error");
+    let msg = err_json["error"]["message"].as_str().unwrap();
+    assert!(!msg.contains("gw_live_secret_key_12345"));
+    assert!(!msg.contains("TAIL_MARKER_SHOULD_TRUNCATE"));
+    assert!(msg.len() <= 350);
+
+    // Schema-invalid completion must skip exact_cache
+    let schema_req = json!({
+        "model": "auto:smart",
+        "messages": [{ "role": "user", "content": "extract" }],
+        "temperature": 0,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "strict_obj",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "required": ["ok"],
+                    "properties": { "ok": { "type": "boolean" } },
+                    "additionalProperties": false
+                }
+            }
+        }
+    });
+    let s1 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&schema_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(s1.status(), StatusCode::OK);
+    assert_eq!(s1.headers().get("x-gw-cache-status").unwrap(), "MISS");
+
+    let cached_rows: i64 = state
+        .with_db(|conn| conn.query_row("SELECT COUNT(*) FROM exact_cache", [], |r| r.get(0)))
+        .unwrap();
+    assert_eq!(cached_rows, 0);
+
+    let s2 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&schema_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(s2.headers().get("x-gw-cache-status").unwrap(), "MISS");
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn scenario_10_sse_usage_tpm_oversized_uncacheable_and_fallback_tokens() {
+    let upstream_app = Router::new().route(
+        "/v1/chat/completions",
+        post(|body: Bytes| async move {
+            let parsed: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+            let mode = parsed["messages"][0]["content"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+
+            let mut frames = Vec::new();
+            if mode == "large-sse" {
+                let big = "a".repeat(4096);
+                for _ in 0..10 {
+                    frames.push(format!(
+                        "data: {}\n\n",
+                        json!({ "choices": [{ "index": 0, "delta": { "content": big } }] })
+                    ));
+                }
+                frames.push(format!(
+                    "data: {}\n\ndata: [DONE]\n\n",
+                    json!({
+                        "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+                        "usage": { "prompt_tokens": 15, "completion_tokens": 500 }
+                    })
+                ));
+            } else if mode == "temp-07" {
+                frames.push(format!(
+                    "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                    json!({ "choices": [{ "index": 0, "delta": { "content": "hi" } }] }),
+                    json!({
+                        "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+                        "usage": { "prompt_tokens": 12, "completion_tokens": 8 }
+                    })
+                ));
+            } else {
+                // No usage frame -> fallback estimated tokens (16 chars / 4 = 4 completion tokens)
+                frames.push(format!(
+                    "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                    json!({ "choices": [{ "index": 0, "delta": { "content": "0123456789abcdef" } }] }),
+                    json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }] })
+                ));
+            }
+
+            let sse = frames.join("");
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream; charset=utf-8")
+                .body(axum::body::Body::from(sse))
+                .unwrap()
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+
+    let (base_url, state) = spawn_gateway(LocalConfig {
+        sqlite_path: ":memory:".to_string(),
+        llm_base_url: format!("http://{upstream_addr}/v1"),
+        mock_upstream: false,
+        admin_token: Some(ADMIN_TOKEN.to_string()),
+        key_pepper: Some(KEY_PEPPER.to_string()),
+        ..LocalConfig::default()
+    })
+    .await;
+
+    let client = Client::new();
+    // Create key with tpm_limit = 600
+    let key_resp = client
+        .post(format!("{base_url}/admin/keys"))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "name": "tpm-stream-key",
+            "rpm_limit": 100,
+            "rpd_limit": 100,
+            "tpm_limit": 600
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(key_resp.status(), StatusCode::CREATED);
+    let key_json: Value = key_resp.json().await.unwrap();
+    let raw_key = key_json["raw_key"].as_str().unwrap().to_string();
+
+    // 1. >32KB SSE stream records 515 tokens in request_logs & TPM, skips exact_cache
+    let r1 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "messages": [{ "role": "user", "content": "large-sse" }],
+            "temperature": 0,
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let _ = r1.text().await.unwrap();
+    wait_for_request_logs_count(&state, 1).await;
+
+    // 2. temperature: 0.7 (uncacheable) SSE stream records 20 tokens
+    let r2 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "messages": [{ "role": "user", "content": "temp-07" }],
+            "temperature": 0.7,
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(r2.headers().get("x-gw-cache-status").unwrap(), "BYPASS");
+    let _ = r2.text().await.unwrap();
+    wait_for_request_logs_count(&state, 2).await;
+
+    // 3. No-usage SSE stream records fallback tokens (est_prompt_tokens + 4)
+    let r3 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "messages": [{ "role": "user", "content": "no-usage" }],
+            "temperature": 0.7,
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    let _ = r3.text().await.unwrap();
+    wait_for_request_logs_count(&state, 3).await;
+
+    let (cache_count, tokens_list): (i64, Vec<(i64, i64)>) = state
+        .with_db(|conn| {
+            let c: i64 = conn.query_row("SELECT COUNT(*) FROM exact_cache", [], |r| r.get(0))?;
+            let mut stmt = conn.prepare(
+                "SELECT prompt_tokens, completion_tokens FROM request_logs ORDER BY rowid ASC",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let mut list = Vec::new();
+            for row in rows {
+                list.push(row?);
+            }
+            Ok((c, list))
+        })
+        .unwrap();
+    assert_eq!(cache_count, 0);
+    assert_eq!(tokens_list[0], (15, 500));
+    assert_eq!(tokens_list[1], (12, 8));
+    assert!(tokens_list[2].0 > 0);
+    assert_eq!(tokens_list[2].1, 4);
+
+    // 4. Total TPM now > 550; next request with large input exceeds tpm_limit = 600 -> 429
+    let r4 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "messages": [{ "role": "user", "content": "b".repeat(400) }],
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r4.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn scenario_11_provider_health_circuit_breaker_and_midstream_error_telemetry() {
+    let step = Arc::new(AtomicUsize::new(0));
+    let shared_step = Arc::clone(&step);
+
+    let upstream_app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(|State(counter): State<Arc<AtomicUsize>>| async move {
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                match n {
+                    // Fail 1 & 2: HTTP 500
+                    1 | 2 => (StatusCode::INTERNAL_SERVER_ERROR, "upstream down").into_response(),
+                    // Fail 3: SSE stream with mid-stream JSON {"error": ...}
+                    3 => Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream; charset=utf-8")
+                        .body(axum::body::Body::from(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\ndata: {\"error\":{\"message\":\"died\"}}\n\ndata: [DONE]\n\n",
+                        ))
+                        .unwrap(),
+                    // Fail 4: HTTP 503
+                    4 => (StatusCode::SERVICE_UNAVAILABLE, "overloaded").into_response(),
+                    // Call 5: Success
+                    _ => (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "id": "chatcmpl-recover",
+                            "object": "chat.completion",
+                            "created": 1700000000,
+                            "model": "Qwen/Qwen3.5-9B",
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": "recovered" },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "prompt_tokens": 6, "completion_tokens": 3, "total_tokens": 9 }
+                        })),
+                    )
+                        .into_response(),
+                }
+            }),
+        )
+        .with_state(shared_step);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+
+    let (base_url, state) = spawn_gateway(LocalConfig {
+        sqlite_path: ":memory:".to_string(),
+        llm_base_url: format!("http://{upstream_addr}/v1"),
+        mock_upstream: false,
+        admin_token: Some(ADMIN_TOKEN.to_string()),
+        key_pepper: Some(KEY_PEPPER.to_string()),
+        ..LocalConfig::default()
+    })
+    .await;
+
+    let client = Client::new();
+    let created = create_virtual_key(&client, &base_url, "cb-key", 100, None).await;
+    let raw_key = created["raw_key"].as_str().unwrap().to_string();
+
+    let read_health = || {
+        state
+            .with_db(|conn| {
+                conn.query_row(
+                    "SELECT circuit_state, consecutive_failures, cooldown_until, daily_requests, last_error_code
+                     FROM provider_health WHERE provider = 'local-llm'",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                        ))
+                    },
+                )
+            })
+            .unwrap()
+    };
+
+    // Failure 1 & 2 -> CLOSED with consecutive_failures = 2, daily_requests = 0
+    for _ in 0..2 {
+        let r = client
+            .post(format!("{base_url}/v1/chat/completions"))
+            .bearer_auth(&raw_key)
+            .json(&json!({ "messages": [{ "role": "user", "content": "hi" }] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+    }
+    let (st2, fail2, cd2, req2, _) = read_health();
+    assert_eq!(st2, "CLOSED");
+    assert_eq!(fail2, 2);
+    assert_eq!(cd2, 0);
+    assert_eq!(req2, 0);
+
+    // Failure 3 (mid-stream SSE error) -> OPEN with consecutive_failures = 3
+    let r3 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({ "messages": [{ "role": "user", "content": "hi" }], "stream": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    let _ = r3.text().await.unwrap();
+    wait_for_request_logs_count(&state, 3).await;
+
+    let (st3, fail3, cd3, req3, err3) = read_health();
+    assert_eq!(st3, "OPEN");
+    assert_eq!(fail3, 3);
+    assert!(cd3 > 0);
+    assert_eq!(req3, 0);
+    assert_eq!(err3.as_deref(), Some("upstream_stream_error"));
+
+    let (log3_status, log3_err): (i64, Option<String>) = state
+        .with_db(|conn| {
+            conn.query_row(
+                "SELECT status_code, error_code FROM request_logs ORDER BY rowid DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(log3_status, 504);
+    assert_eq!(log3_err.as_deref(), Some("upstream_stream_error"));
+
+    // Failure 4 -> OPEN, consecutive_failures = 4, cooldown increases (120s vs 60s)
+    let r4 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({ "messages": [{ "role": "user", "content": "hi" }] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r4.status(), StatusCode::BAD_GATEWAY);
+    let (st4, fail4, cd4, req4, _) = read_health();
+    assert_eq!(st4, "OPEN");
+    assert_eq!(fail4, 4);
+    assert!(cd4 >= cd3 + 50);
+    assert_eq!(req4, 0);
+
+    // Success 5 -> resets to CLOSED, consecutive_failures = 0, cooldown_until = 0, daily_requests = 1
+    let r5 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({ "messages": [{ "role": "user", "content": "hi" }] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r5.status(), StatusCode::OK);
+    let (st5, fail5, cd5, req5, err5) = read_health();
+    assert_eq!(st5, "CLOSED");
+    assert_eq!(fail5, 0);
+    assert_eq!(cd5, 0);
+    assert_eq!(req5, 1);
+    assert!(err5.is_none());
+}
+
+#[tokio::test]
+async fn scenario_12_ttft_and_idle_chunk_timeouts_return_504() {
+    let upstream_app = Router::new().route(
+        "/v1/chat/completions",
+        post(|body: Bytes| async move {
+            let parsed: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+            let mode = parsed["messages"][0]["content"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+
+            if mode == "slow-json" || mode == "slow-ttft-sse" {
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                return (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "id": "late",
+                        "choices": [{ "index": 0, "message": { "role": "assistant", "content": "late" } }]
+                    })),
+                )
+                    .into_response();
+            }
+
+            // slow-idle-sse: first chunk immediately, second chunk stalls beyond idle_chunk_timeout
+            let stream = async_stream_chunks();
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream; charset=utf-8")
+                .body(axum::body::Body::from_stream(stream))
+                .unwrap()
+        }),
+    );
+
+    fn async_stream_chunks()
+    -> impl futures_util::Stream<Item = Result<Bytes, std::convert::Infallible>> + Send + 'static
+    {
+        futures_util::stream::unfold(0u8, |step| async move {
+            match step {
+                0 => Some((
+                    Ok(Bytes::from_static(
+                        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"first\"}}]}\n\n",
+                    )),
+                    1,
+                )),
+                1 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                    Some((Ok(Bytes::from_static(b"data: [DONE]\n\n")), 2))
+                }
+                _ => None,
+            }
+        })
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+
+    let (base_url, state) = spawn_gateway(LocalConfig {
+        sqlite_path: ":memory:".to_string(),
+        llm_base_url: format!("http://{upstream_addr}/v1"),
+        mock_upstream: false,
+        admin_token: Some(ADMIN_TOKEN.to_string()),
+        key_pepper: Some(KEY_PEPPER.to_string()),
+        ttft_timeout_ms: 120,
+        idle_chunk_timeout_ms: 120,
+        ..LocalConfig::default()
+    })
+    .await;
+
+    let client = Client::new();
+    let created = create_virtual_key(&client, &base_url, "timeout-key", 100, None).await;
+    let raw_key = created["raw_key"].as_str().unwrap().to_string();
+
+    // 1. Non-streaming TTFT timeout -> HTTP 504
+    let r_json = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "messages": [{ "role": "user", "content": "slow-json" }],
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_json.status(), StatusCode::GATEWAY_TIMEOUT);
+    let err_json: Value = r_json.json().await.unwrap();
+    assert_eq!(err_json["error"]["code"], "upstream_timeout");
+
+    // 2. Streaming TTFT timeout -> HTTP 504
+    let r_sse_ttft = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "messages": [{ "role": "user", "content": "slow-ttft-sse" }],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_sse_ttft.status(), StatusCode::GATEWAY_TIMEOUT);
+    let err_ttft: Value = r_sse_ttft.json().await.unwrap();
+    assert_eq!(err_ttft["error"]["code"], "upstream_timeout");
+
+    // 3. Streaming idle-chunk timeout -> SSE upstream_timeout frame + 504 telemetry
+    let r_idle = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "messages": [{ "role": "user", "content": "slow-idle-sse" }],
+            "temperature": 0,
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_idle.status(), StatusCode::OK);
+    let idle_text = r_idle.text().await.unwrap();
+    assert!(idle_text.contains("first"));
+    assert!(idle_text.contains("upstream_timeout"));
+    assert!(idle_text.contains("data: [DONE]"));
+
+    wait_for_request_logs_count(&state, 3).await;
+    let (statuses, cache_count): (Vec<(i64, Option<String>)>, i64) = state
+        .with_db(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT status_code, error_code FROM request_logs ORDER BY rowid ASC")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            let c: i64 = conn.query_row("SELECT COUNT(*) FROM exact_cache", [], |r| r.get(0))?;
+            Ok((out, c))
+        })
+        .unwrap();
+    assert_eq!(cache_count, 0);
+    for (st, code) in statuses {
+        assert_eq!(st, 504);
+        assert_eq!(code.as_deref(), Some("upstream_timeout"));
+    }
+}
+
+#[tokio::test]
+async fn scenario_13_prompts_mode_override_conflict_409_and_eval_prompt_invalid() {
+    let (base_url, _) = spawn_gateway(LocalConfig {
+        sqlite_path: ":memory:".to_string(),
+        mock_upstream: true,
+        admin_token: Some(ADMIN_TOKEN.to_string()),
+        key_pepper: Some(KEY_PEPPER.to_string()),
+        ..LocalConfig::default()
+    })
+    .await;
+
+    let client = Client::new();
+    let created = create_virtual_key(&client, &base_url, "prompt-hardening", 100, None).await;
+    let raw_key = created["raw_key"].as_str().unwrap().to_string();
+
+    // 1. POST /admin/prompts duplicate version -> 409 Conflict
+    let p1 = client
+        .post(format!("{base_url}/admin/prompts"))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "slug": "strict-eval",
+            "version": 1,
+            "system_template": "PROMPT_TEMPLATE_SYS"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p1.status(), StatusCode::CREATED);
+
+    let p_dup = client
+        .post(format!("{base_url}/admin/prompts"))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "slug": "strict-eval",
+            "version": 1,
+            "system_template": "DUP"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p_dup.status(), StatusCode::CONFLICT);
+    let dup_json: Value = p_dup.json().await.unwrap();
+    assert_eq!(dup_json["error"]["code"], "conflict");
+
+    // 2. Invalid X-GW-Prompt-Mode -> 400 invalid_request
+    let bad_mode = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .header("x-gw-prompt", "strict-eval")
+        .header("x-gw-prompt-mode", "bogus")
+        .json(&json!({
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_mode.status(), StatusCode::BAD_REQUEST);
+    let bad_mode_json: Value = bad_mode.json().await.unwrap();
+    assert_eq!(bad_mode_json["error"]["code"], "invalid_request");
+
+    // 3. X-GW-Prompt-Mode: override strips caller system messages (verified via inspectable live upstream)
+    let captured_msgs: Arc<std::sync::Mutex<Vec<Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured_msgs);
+    let inspect_upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: Bytes| {
+            let cap = Arc::clone(&cap_clone);
+            async move {
+                let parsed: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+                *cap.lock().unwrap() = parsed["messages"].as_array().cloned().unwrap_or_default();
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "id": "chatcmpl-ovr",
+                        "object": "chat.completion",
+                        "created": 1700000000,
+                        "model": "Qwen/Qwen3.5-9B",
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": "not-json-at-all" },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7 }
+                    })),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, inspect_upstream).await.unwrap();
+    });
+
+    let (live_url, _) = spawn_gateway(LocalConfig {
+        sqlite_path: ":memory:".to_string(),
+        llm_base_url: format!("http://{upstream_addr}/v1"),
+        mock_upstream: false,
+        admin_token: Some(ADMIN_TOKEN.to_string()),
+        key_pepper: Some(KEY_PEPPER.to_string()),
+        ..LocalConfig::default()
+    })
+    .await;
+    let live_key_val = create_virtual_key(&client, &live_url, "live-prompt-key", 100, None).await;
+    let live_key = live_key_val["raw_key"].as_str().unwrap().to_string();
+    client
+        .post(format!("{live_url}/admin/prompts"))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "slug": "strict-eval",
+            "version": 1,
+            "system_template": "PROMPT_TEMPLATE_SYS"
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let ovr_resp = client
+        .post(format!("{live_url}/v1/chat/completions"))
+        .bearer_auth(&live_key)
+        .header("x-gw-prompt", "strict-eval")
+        .header("x-gw-prompt-mode", "override")
+        .json(&json!({
+            "messages": [
+                { "role": "system", "content": "CALLER_SYS_SHOULD_BE_REMOVED" },
+                { "role": "user", "content": "hello" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ovr_resp.status(), StatusCode::OK);
+    let sent_msgs = captured_msgs.lock().unwrap().clone();
+    assert_eq!(sent_msgs.len(), 2);
+    assert_eq!(sent_msgs[0]["role"], "system");
+    assert_eq!(sent_msgs[0]["content"], "PROMPT_TEMPLATE_SYS");
+    assert_eq!(sent_msgs[1]["role"], "user");
+    assert_eq!(sent_msgs[1]["content"], "hello");
+
+    // 4. gateway_eval_prompt returns schema_valid: false when response fails expected_schema
+    let eval_bad = client
+        .post(format!("{live_url}/mcp"))
+        .bearer_auth(&live_key)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "gateway_eval_prompt",
+                "arguments": {
+                    "prompt_slug": "strict-eval@v1",
+                    "sample_input": "hello",
+                    "expected_schema": {
+                        "type": "object",
+                        "required": ["answer"],
+                        "properties": { "answer": { "type": "string" } }
+                    }
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(eval_bad.status(), StatusCode::OK);
+    let eval_json: Value = eval_bad.json().await.unwrap();
+    assert_eq!(eval_json["result"]["isError"], true);
+    assert_eq!(
+        eval_json["result"]["structuredContent"]["schema_valid"],
+        false
+    );
 }

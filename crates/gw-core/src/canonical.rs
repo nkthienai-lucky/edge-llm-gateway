@@ -5,11 +5,16 @@ use std::collections::BTreeMap;
 use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
 
+/// Maximum JSON nesting depth allowed in canonical cache inputs.
+pub const MAX_CANONICAL_DEPTH: usize = 32;
+
 /// Errors produced during canonical cache key computation.
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error("canonical cache input contains a non-finite floating-point number")]
     NonFiniteNumber,
+    #[error("canonical cache input nesting depth exceeds maximum of {MAX_CANONICAL_DEPTH}")]
+    MaxDepthExceeded,
     #[error("failed to serialize canonical JSON: {0}")]
     Serialization(#[from] serde_json::Error),
 }
@@ -54,13 +59,16 @@ fn normalize_f64(f: f64) -> Result<Number, CoreError> {
     }
     // Match JavaScript JSON.stringify: integral values within IEEE-754 safe integer
     // range serialize without a trailing `.0`.
-    if f.fract() == 0.0 && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&f) {
+    if f.fract() == 0.0 && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&f) {
         return Ok(Number::from(f as i64));
     }
     Number::from_f64(f).ok_or(CoreError::NonFiniteNumber)
 }
 
-fn canonicalize_value(val: Value) -> Result<Value, CoreError> {
+fn canonicalize_value(val: Value, depth: usize) -> Result<Value, CoreError> {
+    if depth > MAX_CANONICAL_DEPTH {
+        return Err(CoreError::MaxDepthExceeded);
+    }
     match val {
         Value::Null => Ok(Value::Null),
         Value::Bool(b) => Ok(Value::Bool(b)),
@@ -77,7 +85,7 @@ fn canonicalize_value(val: Value) -> Result<Value, CoreError> {
         Value::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(canonicalize_value(item)?);
+                out.push(canonicalize_value(item, depth + 1)?);
             }
             Ok(Value::Array(out))
         }
@@ -86,7 +94,7 @@ fn canonicalize_value(val: Value) -> Result<Value, CoreError> {
             // regardless of serde_json feature flags.
             let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
             for (k, v) in entries {
-                sorted.insert(normalize_nfc(&k), canonicalize_value(v)?);
+                sorted.insert(normalize_nfc(&k), canonicalize_value(v, depth + 1)?);
             }
             let mut map = Map::new();
             for (k, v) in sorted {
@@ -108,11 +116,11 @@ fn opt_string_value(opt: &Option<String>) -> Value {
 /// ASCII-key-sorted compact JSON representation.
 pub fn canonical_json(input: &CanonicalCacheInput) -> Result<String, CoreError> {
     let messages_val = match &input.messages {
-        Some(msgs) => canonicalize_value(Value::Array(msgs.clone()))?,
+        Some(msgs) => canonicalize_value(Value::Array(msgs.clone()), 0)?,
         None => Value::Null,
     };
     let response_format_val = match &input.response_format {
-        Some(v) => canonicalize_value(v.clone())?,
+        Some(v) => canonicalize_value(v.clone(), 0)?,
         None => Value::Null,
     };
     let temperature_val = match input.temperature {
@@ -120,11 +128,11 @@ pub fn canonical_json(input: &CanonicalCacheInput) -> Result<String, CoreError> 
         None => Value::Null,
     };
     let tool_choice_val = match &input.tool_choice {
-        Some(v) => canonicalize_value(v.clone())?,
+        Some(v) => canonicalize_value(v.clone(), 0)?,
         None => Value::Null,
     };
     let tools_val = match &input.tools {
-        Some(v) => canonicalize_value(v.clone())?,
+        Some(v) => canonicalize_value(v.clone(), 0)?,
         None => Value::Null,
     };
 

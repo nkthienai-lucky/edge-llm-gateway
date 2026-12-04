@@ -129,6 +129,8 @@ pub enum PromptCommands {
         slug: Option<String>,
         #[arg(long)]
         active_only: bool,
+        #[arg(long, conflicts_with = "active_only")]
+        include_inactive: bool,
     },
 }
 
@@ -192,6 +194,7 @@ pub struct PromptListConfig {
     pub admin_token: String,
     pub slug: Option<String>,
     pub active_only: bool,
+    pub include_inactive: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -469,7 +472,9 @@ pub async fn run_prompt_list(cfg: &PromptListConfig) -> Result<CommandOutcome> {
     if let Some(slug) = cfg.slug.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         query.push(("slug", slug));
     }
-    if cfg.active_only {
+    if cfg.include_inactive {
+        query.push(("active_only", "false"));
+    } else if cfg.active_only {
         query.push(("active_only", "true"));
     }
 
@@ -860,12 +865,14 @@ pub async fn execute_command(command: Commands) -> Result<CommandOutcome> {
                 admin_token,
                 slug,
                 active_only,
+                include_inactive,
             } => {
                 run_prompt_list(&PromptListConfig {
                     url,
                     admin_token,
                     slug,
                     active_only,
+                    include_inactive,
                 })
                 .await
             }

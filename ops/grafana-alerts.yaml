@@ -1,0 +1,306 @@
+# Grafana Unified Alerting provisioning rules for Edge LLM Gateway.
+# Prometheus/Loki metric & label names match worker/src/llmops.ts and ops/grafana-dashboard.json:
+#   Metrics: gw_requests_total, gw_ttft_ms, gw_cache_hits_total,
+#            gw_provider_failovers_total, gw_rate_limit_429_total
+#   Labels:  gw_route, gw_provider, gw_cache_status, http_status_code
+#
+# Edge Worker CPU Time Alert (docs/07 §1 & §2.2):
+#   Configured directly in Cloudflare Workers Observability (not emitted by worker/src/llmops.ts):
+#   - Trigger: Cloudflare Worker CPU time P90 >= 8ms over 5m, or any outcome == "exceededCpu" (Error 1102)
+#   - Runbook: docs/08-RUNBOOKS-AND-INCIDENTS.md#rb-02
+
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: edge-llm-gateway-slos
+    folder: Edge LLM Gateway
+    interval: 1m
+    rules:
+      - uid: gw-01-availability-5xx
+        title: "GW-01 Availability 5xx > 2% (5m)"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: ${DS_PROMETHEUS}
+            model:
+              expr: 'sum(rate(gw_requests_total{http_status_code=~"5.."}[5m])) / clamp_min(sum(rate(gw_requests_total[5m])), 1e-9)'
+              instant: true
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: reduce
+              expression: A
+              reducer: last
+              refId: B
+          - refId: C
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    params:
+                      - 0.02
+                    type: gt
+              refId: C
+        noDataState: OK
+        execErrState: Alerting
+        for: 5m
+        annotations:
+          summary: "Edge LLM Gateway 5xx error rate exceeded 2% over 5m"
+          runbook: "docs/08-RUNBOOKS-AND-INCIDENTS.md#rb-01"
+        labels:
+          severity: critical
+          service: edge-llm-gateway
+          rule_id: GW-01
+
+      - uid: gw-02-upstream-ttft-p95
+        title: "GW-02 Upstream TTFT P95 > 2500ms (10m)"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: ${DS_PROMETHEUS}
+            model:
+              expr: 'max by (gw_provider) (quantile_over_time(0.95, gw_ttft_ms{gw_cache_status=~"MISS|BYPASS"}[10m]))'
+              instant: true
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: reduce
+              expression: A
+              reducer: last
+              refId: B
+          - refId: C
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    params:
+                      - 2500
+                    type: gt
+              refId: C
+        noDataState: OK
+        execErrState: Alerting
+        for: 10m
+        annotations:
+          summary: "Upstream TTFT P95 exceeded 2500ms for 10m (gw_ttft_ms MISS|BYPASS)"
+          runbook: "docs/08-RUNBOOKS-AND-INCIDENTS.md#rb-01"
+        labels:
+          severity: warning
+          service: edge-llm-gateway
+          rule_id: GW-02
+
+      - uid: gw-03-cache-hit-p95
+        title: "GW-03 Cache Hit P95 > 200ms (5m)"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: ${DS_PROMETHEUS}
+            model:
+              expr: 'max by (gw_cache_status) (quantile_over_time(0.95, gw_ttft_ms{gw_cache_status=~"HIT-L1|HIT-L2"}[5m]))'
+              instant: true
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: reduce
+              expression: A
+              reducer: last
+              refId: B
+          - refId: C
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    params:
+                      - 200
+                    type: gt
+              refId: C
+        noDataState: OK
+        execErrState: Alerting
+        for: 5m
+        annotations:
+          summary: "L1/L2 cache hit P95 latency exceeded 200ms over 5m"
+          runbook: "docs/08-RUNBOOKS-AND-INCIDENTS.md#rb-03"
+        labels:
+          severity: warning
+          service: edge-llm-gateway
+          rule_id: GW-03
+
+      - uid: gw-04-canary-availability
+        title: "GW-04 Canary Availability < 92% (15m)"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: ${DS_PROMETHEUS}
+            model:
+              expr: 'sum by (gw_provider) (rate(gw_requests_total{gw_route=~"auto:distilled|explicit",http_status_code="200"}[15m])) / clamp_min(sum by (gw_provider) (rate(gw_requests_total{gw_route=~"auto:distilled|explicit"}[15m])), 1e-9) or (0 * sum by (gw_provider) (rate(gw_requests_total{gw_route=~"auto:distilled|explicit"}[15m])))'
+              instant: true
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: reduce
+              expression: A
+              reducer: last
+              refId: B
+          - refId: C
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    params:
+                      - 0.92
+                    type: lt
+              refId: C
+        noDataState: OK
+        execErrState: Alerting
+        for: 15m
+        annotations:
+          summary: "Canary / distilled route HTTP 200 availability fell below 92% over 15m; trigger canary rollback"
+          runbook: "docs/08-RUNBOOKS-AND-INCIDENTS.md#rb-04"
+        labels:
+          severity: critical
+          service: edge-llm-gateway
+          rule_id: GW-04
+
+      - uid: gw-05-provider-failover-spike
+        title: "GW-05 Provider Failover Spike > 30% (5m)"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: ${DS_PROMETHEUS}
+            model:
+              expr: 'sum(rate(gw_provider_failovers_total[5m])) / clamp_min(sum(rate(gw_requests_total[5m])), 1e-9)'
+              instant: true
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: reduce
+              expression: A
+              reducer: last
+              refId: B
+          - refId: C
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    params:
+                      - 0.30
+                    type: gt
+              refId: C
+        noDataState: OK
+        execErrState: Alerting
+        for: 5m
+        annotations:
+          summary: "Provider failover ratio exceeded 30% of requests over 5m"
+          runbook: "docs/08-RUNBOOKS-AND-INCIDENTS.md#rb-01"
+        labels:
+          severity: warning
+          service: edge-llm-gateway
+          rule_id: GW-05
+
+      - uid: gw-06-rate-limit-429-burst
+        title: "GW-06 Rate Limit 429 Burst"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: ${DS_PROMETHEUS}
+            model:
+              expr: 'sum by (gw_route) (increase(gw_rate_limit_429_total[5m]))'
+              instant: true
+              refId: A
+          - refId: B
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: reduce
+              expression: A
+              reducer: last
+              refId: B
+          - refId: C
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator:
+                    params:
+                      - 50
+                    type: gt
+              refId: C
+        noDataState: OK
+        execErrState: Alerting
+        for: 2m
+        annotations:
+          summary: "Burst of HTTP 429 rate-limit rejections (> 50 in 5m)"
+          runbook: "docs/08-RUNBOOKS-AND-INCIDENTS.md#rb-01"
+        labels:
+          severity: warning
+          service: edge-llm-gateway
+          rule_id: GW-06

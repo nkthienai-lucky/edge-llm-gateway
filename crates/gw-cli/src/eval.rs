@@ -550,7 +550,7 @@ fn teacher_chat_url(base_or_full: &str) -> String {
     }
 }
 
-fn validate_path_segment<'a>(label: &str, raw: &'a str) -> Result<&'a str> {
+pub(crate) fn validate_path_segment<'a>(label: &str, raw: &'a str) -> Result<&'a str> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed == "."

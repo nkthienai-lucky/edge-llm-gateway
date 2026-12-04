@@ -1,0 +1,612 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use clap::ValueEnum;
+use gw_core::scrub_pii;
+use reqwest::redirect::Policy;
+use reqwest::{Client, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+use crate::burst::{join_url, percentile, redact_secret};
+use crate::control::{CommandOutcome, sanitize_url_for_error};
+
+/// Traffic profile for `gw-cli load-test`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[clap(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
+pub enum LoadTestMode {
+    Mixed,
+    CacheOnly,
+    HealthModels,
+}
+
+impl LoadTestMode {
+    /// Returns the kebab-case string representation of this mode.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mixed => "mixed",
+            Self::CacheOnly => "cache-only",
+            Self::HealthModels => "health-models",
+        }
+    }
+}
+
+/// Configuration for `run_load_test`.
+#[derive(Debug, Clone)]
+pub struct LoadTestConfig {
+    pub url: String,
+    pub api_key: String,
+    pub vus: usize,
+    pub requests: usize,
+    pub mode: LoadTestMode,
+    pub route: String,
+    pub timeout_secs: f64,
+    pub max_error_rate: f64,
+    pub max_p95_ms: Option<f64>,
+    pub fail_on_1102: bool,
+}
+
+/// Aggregated JSON summary emitted by `gw-cli load-test`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoadTestSummary {
+    pub url: String,
+    pub api_key_redacted: String,
+    pub mode: String,
+    pub route: String,
+    pub vus: usize,
+    pub total_requests: usize,
+    pub ok_2xx: usize,
+    pub rate_limited_429: usize,
+    pub auth_failures_401_403: usize,
+    pub errors_other_status: usize,
+    pub errors_5xx: usize,
+    pub transport_errors: usize,
+    pub error_1102: usize,
+    pub cache_hits_l1: usize,
+    pub cache_hits_l2: usize,
+    pub cache_misses: usize,
+    pub cache_bypasses: usize,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub elapsed_ms: f64,
+    pub rps: f64,
+    pub error_rate: f64,
+    pub passed: bool,
+    pub failures: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheOutcome {
+    None,
+    HitL1,
+    HitL2,
+    Miss,
+    Bypass,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestStatusKind {
+    Ok2xx,
+    RateLimited429,
+    AuthFailure401Or403,
+    Error5xx,
+    OtherStatus,
+    TransportError,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SingleLoadSample {
+    kind: RequestStatusKind,
+    is_1102: bool,
+    cache: CacheOutcome,
+    latency_ms: f64,
+}
+
+enum PlannedRequest {
+    GetHealth,
+    GetModels,
+    PostChat(Value),
+}
+
+fn validate_config(cfg: &LoadTestConfig) -> Result<()> {
+    if cfg.url.trim().is_empty() {
+        bail!("--url must not be empty");
+    }
+    if cfg.api_key.trim().is_empty() {
+        bail!("--api-key must not be empty");
+    }
+    if !(1..=100).contains(&cfg.vus) {
+        bail!("--vus must be between 1 and 100");
+    }
+    if !(1..=10000).contains(&cfg.requests) {
+        bail!("--requests must be between 1 and 10000");
+    }
+    if !cfg.timeout_secs.is_finite() || cfg.timeout_secs <= 0.0 {
+        bail!("--timeout-secs must be a finite positive number");
+    }
+    if !cfg.max_error_rate.is_finite() || !(0.0..=1.0).contains(&cfg.max_error_rate) {
+        bail!("--max-error-rate must be a finite number between 0.0 and 1.0");
+    }
+    if let Some(max_p95) = cfg.max_p95_ms
+        && (!max_p95.is_finite() || max_p95 <= 0.0)
+    {
+        bail!("--max-p95-ms must be a finite positive number");
+    }
+    if cfg.route.trim().is_empty() {
+        bail!("--route must not be empty");
+    }
+    Ok(())
+}
+
+fn plan_request(mode: LoadTestMode, route: &str, idx: usize) -> PlannedRequest {
+    match mode {
+        LoadTestMode::HealthModels => {
+            if idx.is_multiple_of(2) {
+                PlannedRequest::GetHealth
+            } else {
+                PlannedRequest::GetModels
+            }
+        }
+        LoadTestMode::CacheOnly => PlannedRequest::PostChat(json!({
+            "model": route,
+            "temperature": 0,
+            "max_tokens": 16,
+            "stream": false,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Deterministic cache-only load-test probe."
+                }
+            ]
+        })),
+        LoadTestMode::Mixed => {
+            let bucket = idx % 10;
+            if bucket < 4 {
+                // 40% deterministic cacheable chat
+                PlannedRequest::PostChat(json!({
+                    "model": route,
+                    "temperature": 0,
+                    "max_tokens": 16,
+                    "stream": false,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": "Deterministic mixed load-test cacheable prompt."
+                        }
+                    ]
+                }))
+            } else if bucket < 9 {
+                // 50% varied chat prompt
+                PlannedRequest::PostChat(json!({
+                    "model": route,
+                    "temperature": 0.2,
+                    "max_tokens": 24,
+                    "stream": false,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": format!("Summarize load-test probe #{idx} concisely.")
+                        }
+                    ]
+                }))
+            } else {
+                // 10% structured json_schema extraction
+                PlannedRequest::PostChat(json!({
+                    "model": route,
+                    "temperature": 0,
+                    "max_tokens": 32,
+                    "stream": false,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": format!("Return ok=true and item_id={idx} as JSON.")
+                        }
+                    ],
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": "load_test_extract",
+                            "strict": true,
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "ok": { "type": "boolean" },
+                                    "item_id": { "type": "integer" }
+                                },
+                                "required": ["ok", "item_id"],
+                                "additionalProperties": false
+                            }
+                        }
+                    }
+                }))
+            }
+        }
+    }
+}
+
+fn parse_cache_header(header_val: Option<&str>) -> CacheOutcome {
+    let Some(raw) = header_val.map(str::trim) else {
+        return CacheOutcome::None;
+    };
+    if raw.eq_ignore_ascii_case("HIT-L1") {
+        CacheOutcome::HitL1
+    } else if raw.eq_ignore_ascii_case("HIT-L2") {
+        CacheOutcome::HitL2
+    } else if raw.eq_ignore_ascii_case("MISS") {
+        CacheOutcome::Miss
+    } else if raw.eq_ignore_ascii_case("BYPASS") {
+        CacheOutcome::Bypass
+    } else {
+        CacheOutcome::None
+    }
+}
+
+fn is_error_1102(status: StatusCode, body: &str) -> bool {
+    if status.is_success() {
+        return false;
+    }
+    let body_lower = body.to_ascii_lowercase();
+    body.contains("1102") || body_lower.contains("exceededcpu")
+}
+
+async fn execute_single_request(
+    client: Client,
+    base_url: String,
+    api_key: String,
+    mode: LoadTestMode,
+    route: String,
+    idx: usize,
+) -> SingleLoadSample {
+    let planned = plan_request(mode, &route, idx);
+    let req = match planned {
+        PlannedRequest::GetHealth => client.get(join_url(&base_url, "/health")),
+        PlannedRequest::GetModels => client
+            .get(join_url(&base_url, "/v1/models"))
+            .bearer_auth(&api_key),
+        PlannedRequest::PostChat(payload) => client
+            .post(join_url(&base_url, "/v1/chat/completions"))
+            .bearer_auth(&api_key)
+            .json(&payload),
+    };
+
+    let started = Instant::now();
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(_) => {
+            return SingleLoadSample {
+                kind: RequestStatusKind::TransportError,
+                is_1102: false,
+                cache: CacheOutcome::None,
+                latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+            };
+        }
+    };
+
+    let status = resp.status();
+    let cache = parse_cache_header(
+        resp.headers()
+            .get("x-gw-cache-status")
+            .and_then(|v| v.to_str().ok()),
+    );
+
+    let Ok(body) = resp.text().await else {
+        return SingleLoadSample {
+            kind: RequestStatusKind::TransportError,
+            is_1102: false,
+            cache,
+            latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+        };
+    };
+
+    let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let is_1102 = is_error_1102(status, &body);
+    let kind = if status.is_success() {
+        RequestStatusKind::Ok2xx
+    } else if status == StatusCode::TOO_MANY_REQUESTS {
+        RequestStatusKind::RateLimited429
+    } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        RequestStatusKind::AuthFailure401Or403
+    } else if status.is_server_error() {
+        RequestStatusKind::Error5xx
+    } else {
+        RequestStatusKind::OtherStatus
+    };
+
+    SingleLoadSample {
+        kind,
+        is_1102,
+        cache,
+        latency_ms,
+    }
+}
+
+fn round2(val: f64) -> f64 {
+    (val * 100.0).round() / 100.0
+}
+
+fn round4(val: f64) -> f64 {
+    (val * 10000.0).round() / 10000.0
+}
+
+/// Runs a bounded-concurrency load test against the gateway and evaluates pass/fail gates.
+pub async fn execute_load_test(cfg: &LoadTestConfig) -> Result<LoadTestSummary> {
+    validate_config(cfg)?;
+
+    let client = Client::builder()
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs_f64(cfg.timeout_secs))
+        .build()
+        .context("failed to build rustls HTTP client")?;
+
+    let semaphore = Arc::new(Semaphore::new(cfg.vus));
+    let mut set = JoinSet::new();
+    let overall_start = Instant::now();
+
+    for idx in 0..cfg.requests {
+        let permit = Arc::clone(&semaphore)
+            .acquire_owned()
+            .await
+            .context("load-test semaphore closed unexpectedly")?;
+        let client = client.clone();
+        let base_url = cfg.url.clone();
+        let api_key = cfg.api_key.clone();
+        let mode = cfg.mode;
+        let route = cfg.route.clone();
+
+        set.spawn(async move {
+            let _permit = permit;
+            execute_single_request(client, base_url, api_key, mode, route, idx).await
+        });
+    }
+
+    let mut ok_2xx = 0usize;
+    let mut rate_limited_429 = 0usize;
+    let mut auth_failures_401_403 = 0usize;
+    let mut errors_other_status = 0usize;
+    let mut errors_5xx = 0usize;
+    let mut transport_errors = 0usize;
+    let mut error_1102 = 0usize;
+    let mut cache_hits_l1 = 0usize;
+    let mut cache_hits_l2 = 0usize;
+    let mut cache_misses = 0usize;
+    let mut cache_bypasses = 0usize;
+    let mut latencies = Vec::with_capacity(cfg.requests);
+
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(sample) => {
+                latencies.push(sample.latency_ms);
+                if sample.is_1102 {
+                    error_1102 += 1;
+                }
+                match sample.kind {
+                    RequestStatusKind::Ok2xx => ok_2xx += 1,
+                    RequestStatusKind::RateLimited429 => rate_limited_429 += 1,
+                    RequestStatusKind::AuthFailure401Or403 => auth_failures_401_403 += 1,
+                    RequestStatusKind::Error5xx => errors_5xx += 1,
+                    RequestStatusKind::OtherStatus => errors_other_status += 1,
+                    RequestStatusKind::TransportError => transport_errors += 1,
+                }
+                match sample.cache {
+                    CacheOutcome::None => {}
+                    CacheOutcome::HitL1 => cache_hits_l1 += 1,
+                    CacheOutcome::HitL2 => cache_hits_l2 += 1,
+                    CacheOutcome::Miss => cache_misses += 1,
+                    CacheOutcome::Bypass => cache_bypasses += 1,
+                }
+            }
+            Err(_) => {
+                transport_errors += 1;
+            }
+        }
+    }
+
+    let elapsed = overall_start.elapsed();
+    let elapsed_secs = elapsed.as_secs_f64();
+    let elapsed_ms = round2(elapsed_secs * 1000.0);
+    let rps = if elapsed_secs > 0.0 {
+        round2(cfg.requests as f64 / elapsed_secs)
+    } else {
+        0.0
+    };
+
+    latencies.sort_by(f64::total_cmp);
+    let p50_ms = round2(percentile(&latencies, 0.50));
+    let p95_ms = round2(percentile(&latencies, 0.95));
+    let p99_ms = round2(percentile(&latencies, 0.99));
+
+    let error_rate = round4((errors_5xx + transport_errors) as f64 / cfg.requests as f64);
+
+    let mut failures = Vec::new();
+    if cfg.fail_on_1102 && error_1102 > 0 {
+        failures.push(format!("error_1102 ({error_1102}) > 0"));
+    }
+    if error_rate > cfg.max_error_rate + 1e-12 {
+        failures.push(format!(
+            "error_rate ({error_rate:.4}) > max_error_rate ({:.4})",
+            cfg.max_error_rate
+        ));
+    }
+    if let Some(max_p95) = cfg.max_p95_ms
+        && p95_ms > max_p95 + 1e-12
+    {
+        failures.push(format!("p95_ms ({p95_ms:.2}) > max_p95_ms ({max_p95:.2})"));
+    }
+    if auth_failures_401_403 == cfg.requests {
+        failures.push(format!(
+            "all {auth_failures_401_403} requests failed authentication (401/403)"
+        ));
+    } else if ok_2xx == 0 && errors_other_status > 0 && failures.is_empty() {
+        failures.push(format!(
+            "zero 2xx responses; received {errors_other_status} non-2xx responses"
+        ));
+    }
+
+    let passed = failures.is_empty();
+
+    Ok(LoadTestSummary {
+        url: sanitize_url_for_error(&cfg.url),
+        api_key_redacted: redact_secret(&cfg.api_key),
+        mode: cfg.mode.as_str().to_string(),
+        route: cfg.route.clone(),
+        vus: cfg.vus,
+        total_requests: cfg.requests,
+        ok_2xx,
+        rate_limited_429,
+        auth_failures_401_403,
+        errors_other_status,
+        errors_5xx,
+        transport_errors,
+        error_1102,
+        cache_hits_l1,
+        cache_hits_l2,
+        cache_misses,
+        cache_bypasses,
+        p50_ms,
+        p95_ms,
+        p99_ms,
+        elapsed_ms,
+        rps,
+        error_rate,
+        passed,
+        failures,
+    })
+}
+
+/// Runs `gw-cli load-test` and formats the scrubbed JSON `CommandOutcome`.
+pub async fn run_load_test(cfg: &LoadTestConfig) -> Result<CommandOutcome> {
+    let summary = execute_load_test(cfg).await?;
+    let stdout = scrub_pii(&serde_json::to_string_pretty(&summary)?);
+    let stderr = if summary.passed {
+        String::new()
+    } else {
+        scrub_pii(&format!(
+            "load-test gate failed: {}",
+            summary.failures.join("; ")
+        ))
+    };
+
+    Ok(CommandOutcome {
+        success: summary.passed,
+        stdout,
+        stderr,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_plan_distributes_40_50_10() {
+        let mut cacheable = 0usize;
+        let mut chat = 0usize;
+        let mut schema = 0usize;
+        for idx in 0..40 {
+            match plan_request(LoadTestMode::Mixed, "auto:fastest", idx) {
+                PlannedRequest::PostChat(payload) => {
+                    if payload.get("response_format").is_some() {
+                        schema += 1;
+                    } else if payload.get("temperature").and_then(Value::as_f64) == Some(0.0) {
+                        cacheable += 1;
+                    } else {
+                        chat += 1;
+                    }
+                }
+                _ => panic!("expected PostChat for mixed mode"),
+            }
+        }
+        assert_eq!(cacheable, 16);
+        assert_eq!(chat, 20);
+        assert_eq!(schema, 4);
+    }
+
+    #[test]
+    fn error_1102_detection_ignores_2xx_and_generic_500() {
+        assert!(!is_error_1102(StatusCode::OK, "item_id 1102 exceededCpu"));
+        assert!(!is_error_1102(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "generic upstream timeout"
+        ));
+        assert!(is_error_1102(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "error code: 1102"
+        ));
+        assert!(is_error_1102(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"outcome":"exceededCpu"}"#
+        ));
+    }
+
+    #[test]
+    fn validate_config_rejects_out_of_range_inputs() {
+        let base = LoadTestConfig {
+            url: "http://127.0.0.1:8787".to_string(),
+            api_key: "gw_live_test_1234567890".to_string(),
+            vus: 10,
+            requests: 40,
+            mode: LoadTestMode::Mixed,
+            route: "auto:fastest".to_string(),
+            timeout_secs: 30.0,
+            max_error_rate: 0.02,
+            max_p95_ms: None,
+            fail_on_1102: true,
+        };
+
+        assert!(validate_config(&base).is_ok());
+        assert!(
+            validate_config(&LoadTestConfig {
+                vus: 0,
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_config(&LoadTestConfig {
+                vus: 101,
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_config(&LoadTestConfig {
+                requests: 0,
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_config(&LoadTestConfig {
+                requests: 10001,
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_config(&LoadTestConfig {
+                timeout_secs: 0.0,
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_config(&LoadTestConfig {
+                max_error_rate: 1.5,
+                ..base.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_config(&LoadTestConfig {
+                max_p95_ms: Some(-1.0),
+                ..base
+            })
+            .is_err()
+        );
+    }
+}

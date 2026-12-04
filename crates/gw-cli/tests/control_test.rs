@@ -3,16 +3,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
+use axum::extract::{Path, Query};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect};
-use axum::routing::post;
+use axum::routing::{get, patch, post};
 use clap::Parser;
 use gw_cli::control::{
-    CacheCommands, CachePurgeConfig, Cli, Commands, FlywheelCommands, KeyCommands, ModelCommands,
-    PromptCommands, PromptListConfig, PromptPushConfig, execute_command, run_cache_purge,
-    run_mcp_smoke, run_prompt_list, run_prompt_push,
+    CacheCommands, CachePurgeConfig, Cli, Commands, ExperimentAction, ExperimentRollbackConfig,
+    FlywheelCommands, KeyCommands, ModelCommands, PromptCommands, PromptListConfig,
+    PromptPushConfig, PromptRollbackConfig, execute_command, parse_prompt_version, run_cache_purge,
+    run_experiment_rollback, run_mcp_smoke, run_prompt_list, run_prompt_push, run_prompt_rollback,
 };
 use gw_cli::eval::ModelTargetStatus;
+use gw_cli::load_test::LoadTestMode;
 use gw_local::{LocalConfig, build_app};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -1110,4 +1113,423 @@ fn parses_m3_subcommands_and_env_fallbacks() {
         }
         other => panic!("unexpected command: {other:?}"),
     }
+}
+
+#[test]
+fn parses_m4_subcommands_and_version_parser() {
+    let _lock = ENV_LOCK.lock().expect("lock env");
+    let _guard = EnvGuard::set(&[
+        ("GATEWAY_URL", Some("http://127.0.0.1:38787")),
+        ("GATEWAY_ADMIN_TOKEN", Some("env_adm_m4_token")),
+        ("GATEWAY_API_KEY", Some("gw_live_env_m4_key")),
+    ]);
+
+    let prompt_rb =
+        Cli::try_parse_from(["gw-cli", "prompt", "rollback", "json-extract", "--to", "v2"])
+            .expect("parse prompt rollback");
+    match prompt_rb.command {
+        Commands::Prompt {
+            command:
+                PromptCommands::Rollback {
+                    slug,
+                    to,
+                    url,
+                    admin_token,
+                },
+        } => {
+            assert_eq!(slug, "json-extract");
+            assert_eq!(to, "v2");
+            assert_eq!(url, "http://127.0.0.1:38787");
+            assert_eq!(admin_token, "env_adm_m4_token");
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let exp_rb = Cli::try_parse_from(["gw-cli", "experiment", "rollback", "exp_123456"])
+        .expect("parse experiment rollback");
+    match exp_rb.command {
+        Commands::Experiment {
+            action:
+                ExperimentAction::Rollback {
+                    id,
+                    url,
+                    admin_token,
+                },
+        } => {
+            assert_eq!(id, "exp_123456");
+            assert_eq!(url, "http://127.0.0.1:38787");
+            assert_eq!(admin_token, "env_adm_m4_token");
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let load_default = Cli::try_parse_from(["gw-cli", "load-test"]).expect("parse load-test");
+    match load_default.command {
+        Commands::LoadTest {
+            url,
+            api_key,
+            vus,
+            requests,
+            mode,
+            route,
+            timeout_secs,
+            max_error_rate,
+            max_p95_ms,
+            fail_on_1102,
+        } => {
+            assert_eq!(url, "http://127.0.0.1:38787");
+            assert_eq!(api_key, "gw_live_env_m4_key");
+            assert_eq!(vus, 10);
+            assert_eq!(requests, 40);
+            assert_eq!(mode, LoadTestMode::Mixed);
+            assert_eq!(route, "auto:fastest");
+            assert!((timeout_secs - 30.0).abs() < 1e-9);
+            assert!((max_error_rate - 0.02).abs() < 1e-9);
+            assert_eq!(max_p95_ms, None);
+            assert!(fail_on_1102);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let load_override = Cli::try_parse_from([
+        "gw-cli",
+        "load-test",
+        "--mode",
+        "health-models",
+        "--vus",
+        "4",
+        "--requests",
+        "20",
+        "--max-p95-ms",
+        "250.5",
+        "--fail-on-1102",
+        "false",
+    ])
+    .expect("parse load-test overrides");
+    match load_override.command {
+        Commands::LoadTest {
+            mode,
+            vus,
+            requests,
+            max_p95_ms,
+            fail_on_1102,
+            ..
+        } => {
+            assert_eq!(mode, LoadTestMode::HealthModels);
+            assert_eq!(vus, 4);
+            assert_eq!(requests, 20);
+            assert_eq!(max_p95_ms, Some(250.5));
+            assert!(!fail_on_1102);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    assert_eq!(parse_prompt_version("v1").unwrap(), 1);
+    assert_eq!(parse_prompt_version("1").unwrap(), 1);
+    assert_eq!(parse_prompt_version(" V12 ").unwrap(), 12);
+    for bad in ["", "v0", "0", "-1", "v-2", "+1", "abc", "v1.5"] {
+        assert!(
+            parse_prompt_version(bad).is_err(),
+            "expected '{bad}' to be rejected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn prompt_rollback_activates_target_before_deactivating_others_and_is_idempotent() {
+    let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls_patch = Arc::clone(&calls);
+
+    let prompts_payload = Arc::new(Mutex::new(json!({
+        "prompts": [
+            { "id": "prm_v1", "slug": "json-extract", "version": 1, "is_active": false },
+            { "id": "prm_v2", "slug": "json-extract", "version": 2, "is_active": true },
+            { "id": "prm_v3", "slug": "json-extract", "version": 3, "is_active": 1 },
+            { "id": "prm_other", "slug": "other-slug", "version": 1, "is_active": true }
+        ]
+    })));
+    let prompts_get = Arc::clone(&prompts_payload);
+
+    let app = Router::new()
+        .route(
+            "/admin/prompts",
+            get(
+                move |Query(q): Query<std::collections::HashMap<String, String>>| {
+                    let data = Arc::clone(&prompts_get);
+                    async move {
+                        assert_eq!(q.get("active_only").map(String::as_str), Some("false"));
+                        let snapshot = data.lock().unwrap().clone();
+                        (StatusCode::OK, axum::Json(snapshot))
+                    }
+                },
+            ),
+        )
+        .route(
+            "/admin/prompts/{id}",
+            patch(
+                move |Path(id): Path<String>, axum::Json(body): axum::Json<Value>| {
+                    let calls = Arc::clone(&calls_patch);
+                    async move {
+                        calls.lock().unwrap().push((id.clone(), body.clone()));
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "id": id,
+                                "is_active": body["is_active"],
+                            })),
+                        )
+                    }
+                },
+            ),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let base_url = format!("http://{addr}");
+
+    let out = run_prompt_rollback(&PromptRollbackConfig {
+        url: base_url.clone(),
+        admin_token: ADMIN_TOKEN.to_string(),
+        slug: "json-extract".to_string(),
+        to: "v1".to_string(),
+    })
+    .await
+    .expect("prompt rollback succeeds");
+
+    assert!(out.success, "rollback failed: {}", out.stderr);
+    let summary: Value = serde_json::from_str(&out.stdout).expect("json summary");
+    assert_eq!(summary["ok"], true);
+    assert_eq!(summary["slug"], "json-extract");
+    assert_eq!(summary["target_version"], 1);
+    assert_eq!(summary["activated_id"], "prm_v1");
+    assert_eq!(summary["deactivated_ids"], json!(["prm_v2", "prm_v3"]));
+    assert!(summary["elapsed_ms"].as_f64().is_some());
+
+    {
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(
+            recorded[0],
+            ("prm_v1".to_string(), json!({ "is_active": true }))
+        );
+        assert_eq!(
+            recorded[1],
+            ("prm_v2".to_string(), json!({ "is_active": false }))
+        );
+        assert_eq!(
+            recorded[2],
+            ("prm_v3".to_string(), json!({ "is_active": false }))
+        );
+    }
+
+    // Now simulate idempotency when v1 is already the sole active version.
+    *prompts_payload.lock().unwrap() = json!({
+        "prompts": [
+            { "id": "prm_v1", "slug": "json-extract", "version": 1, "is_active": true },
+            { "id": "prm_v2", "slug": "json-extract", "version": 2, "is_active": false }
+        ]
+    });
+    calls.lock().unwrap().clear();
+
+    let idem_out = run_prompt_rollback(&PromptRollbackConfig {
+        url: base_url.clone(),
+        admin_token: ADMIN_TOKEN.to_string(),
+        slug: "json-extract".to_string(),
+        to: "1".to_string(),
+    })
+    .await
+    .expect("idempotent rollback succeeds");
+    assert!(idem_out.success);
+    let idem_summary: Value = serde_json::from_str(&idem_out.stdout).unwrap();
+    assert_eq!(idem_summary["activated_id"], "prm_v1");
+    assert_eq!(idem_summary["deactivated_ids"], json!([]));
+    assert_eq!(calls.lock().unwrap().len(), 1);
+
+    // Unknown version rejected cleanly
+    let unknown_ver = run_prompt_rollback(&PromptRollbackConfig {
+        url: base_url.clone(),
+        admin_token: ADMIN_TOKEN.to_string(),
+        slug: "json-extract".to_string(),
+        to: "v99".to_string(),
+    })
+    .await;
+    assert!(unknown_ver.is_err());
+    assert!(format!("{:#}", unknown_ver.unwrap_err()).contains("json-extract@v99"));
+
+    // Unknown slug rejected cleanly
+    let unknown_slug = run_prompt_rollback(&PromptRollbackConfig {
+        url: base_url.clone(),
+        admin_token: ADMIN_TOKEN.to_string(),
+        slug: "missing-slug".to_string(),
+        to: "v1".to_string(),
+    })
+    .await;
+    assert!(unknown_slug.is_err());
+
+    // Invalid slug traversal rejected before HTTP
+    for bad_slug in ["../etc", "a/b", "json-extract@v1", ""] {
+        let bad = run_prompt_rollback(&PromptRollbackConfig {
+            url: base_url.clone(),
+            admin_token: ADMIN_TOKEN.to_string(),
+            slug: bad_slug.to_string(),
+            to: "v1".to_string(),
+        })
+        .await;
+        assert!(bad.is_err(), "expected slug '{bad_slug}' to fail");
+    }
+}
+
+#[tokio::test]
+async fn prompt_rollback_works_listing_against_gw_local_and_rejects_unknown_version() {
+    let (base_url, db_path) = spawn_local_gateway("prompt_rb_gw_local").await;
+    let client = reqwest::Client::new();
+    let create_res = client
+        .post(format!("{base_url}/admin/prompts"))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "slug": "rb-local",
+            "system_template": "hello v1",
+            "version": 1,
+            "is_active": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+
+    let err = run_prompt_rollback(&PromptRollbackConfig {
+        url: base_url,
+        admin_token: ADMIN_TOKEN.to_string(),
+        slug: "rb-local".to_string(),
+        to: "v42".to_string(),
+    })
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("rb-local@v42"));
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[tokio::test]
+async fn experiment_rollback_sends_rolled_back_payload_validates_id_and_scrubs_errors() {
+    let seen_payloads: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_payloads);
+    let redirect_hits = Arc::new(AtomicUsize::new(0));
+    let redirect_hits_clone = Arc::clone(&redirect_hits);
+
+    let app = Router::new()
+        .route(
+            "/admin/experiments/{id}",
+            patch(
+                move |Path(id): Path<String>, axum::Json(body): axum::Json<Value>| {
+                    let seen = Arc::clone(&seen_clone);
+                    async move {
+                        if id == "exp_err" {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                axum::Json(json!({
+                                    "error": "Bearer super_secret_tok_999 failed for alice@example.com"
+                                })),
+                            );
+                        }
+                        seen.lock().unwrap().push((id.clone(), body.clone()));
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "id": id,
+                                "status": body["status"],
+                                "traffic_pct": body["traffic_pct"],
+                            })),
+                        )
+                    }
+                },
+            ),
+        )
+        .route(
+            "/redir/admin/experiments/{id}",
+            patch(|| async { Redirect::temporary("/redir-target") }),
+        )
+        .route(
+            "/redir-target",
+            patch(move || {
+                let hits = Arc::clone(&redirect_hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let base_url = format!("http://{addr}");
+
+    let ok_out = run_experiment_rollback(&ExperimentRollbackConfig {
+        url: base_url.clone(),
+        admin_token: ADMIN_TOKEN.to_string(),
+        id: "exp_abc123".to_string(),
+    })
+    .await
+    .expect("experiment rollback succeeds");
+    assert!(ok_out.success, "unexpected stderr: {}", ok_out.stderr);
+    let parsed: Value = serde_json::from_str(&ok_out.stdout).unwrap();
+    assert_eq!(parsed["id"], "exp_abc123");
+    assert_eq!(parsed["status"], "rolled_back");
+    assert_eq!(parsed["traffic_pct"], 0);
+
+    {
+        let recorded = seen_payloads.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0],
+            (
+                "exp_abc123".to_string(),
+                json!({ "status": "rolled_back", "traffic_pct": 0 })
+            )
+        );
+    }
+
+    // Invalid ID rejection
+    for bad_id in ["", " ", "..", "a/b", "exp%2f1", "exp?x=1"] {
+        let res = run_experiment_rollback(&ExperimentRollbackConfig {
+            url: base_url.clone(),
+            admin_token: ADMIN_TOKEN.to_string(),
+            id: bad_id.to_string(),
+        })
+        .await;
+        assert!(
+            res.is_err(),
+            "expected bad experiment id '{bad_id}' to fail"
+        );
+    }
+
+    // Non-2xx scrubbed
+    let err_out = run_experiment_rollback(&ExperimentRollbackConfig {
+        url: base_url.clone(),
+        admin_token: ADMIN_TOKEN.to_string(),
+        id: "exp_err".to_string(),
+    })
+    .await
+    .unwrap();
+    assert!(!err_out.success);
+    assert!(!err_out.stderr.contains("super_secret_tok_999"));
+    assert!(!err_out.stderr.contains("alice@example.com"));
+    assert!(err_out.stderr.contains("[REDACTED_TOKEN]"));
+    assert!(err_out.stderr.contains("[REDACTED_EMAIL]"));
+
+    // Redirect blocked by Policy::none()
+    let redir_out = run_experiment_rollback(&ExperimentRollbackConfig {
+        url: format!("{base_url}/redir"),
+        admin_token: ADMIN_TOKEN.to_string(),
+        id: "exp_abc123".to_string(),
+    })
+    .await
+    .unwrap();
+    assert!(!redir_out.success);
+    assert_eq!(redirect_hits.load(Ordering::SeqCst), 0);
 }

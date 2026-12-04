@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-workspace:
+    name: Rust Workspace
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Verify pure-rustls TLS (no OpenSSL/native-tls)
+        run: '! grep -qE "openssl-sys|native-tls" Cargo.lock'
+
+  edge-worker-offline:
+    name: Edge Worker Offline
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: worker/package-lock.json
+
+      - name: Install, typecheck, and test Worker
+        run: |
+          set -euo pipefail
+          cd worker
+          npm ci
+          npm run typecheck
+          npm test
+
+  ui-python-eval-ops:
+    name: UI, Bundle, Python, Eval & Ops Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            ui/package-lock.json
+            worker/package-lock.json
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test and build UI
+        run: |
+          set -euo pipefail
+          cd ui
+          npm ci
+          npm test
+          npm run build
+
+      - name: Dry-run Worker bundle with [assets] and verify 3 MiB gzip limit
+        run: |
+          set -euo pipefail
+          cd worker
+          npm ci
+          npx wrangler deploy --dry-run --env staging --outdir dist
+          wc -c dist/index.js
+          gzip -c dist/index.js | wc -c
+          test "$(gzip -c dist/index.js | wc -c)" -lt 3145728
+          rm -rf dist
+
+      - name: Verify frozen eval checksums
+        run: |
+          set -euo pipefail
+          (cd eval && sha256sum -c SHA256SUMS)
+
+      - name: Run Python stdlib unittest suites
+        run: |
+          set -euo pipefail
+          PYTHONPATH=training/src python3 -B -m unittest discover -s training/tests -v
+          PYTHONPATH=serving python3 -B -m unittest discover -s serving/tests -v
+          python3 -B -m unittest discover -s ops -v
+
+      - name: Verify ops shell scripts syntax and dry-runs
+        run: |
+          set -euo pipefail
+          bash -n ops/runbook-drills.sh ops/provision-prod.sh
+          bash ops/provision-prod.sh --dry-run
+          bash ops/runbook-drills.sh --dry-run

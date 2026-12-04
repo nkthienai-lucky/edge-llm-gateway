@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use gw_core::scrub_pii;
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode};
@@ -15,8 +15,9 @@ use crate::burst::{
 use crate::eval::{
     EvalConfig, FlywheelExportConfig, FlywheelScoreConfig, ModelPromoteConfig, ModelRegisterConfig,
     ModelTargetStatus, run_eval, run_flywheel_export, run_flywheel_score, run_model_promote,
-    run_model_register,
+    run_model_register, validate_path_segment,
 };
+use crate::load_test::{LoadTestConfig, LoadTestMode, run_load_test};
 
 const REQUIRED_MCP_TOOLS: &[&str] = &[
     "gateway_complete",
@@ -114,6 +115,52 @@ pub enum Commands {
     Model {
         #[command(subcommand)]
         command: ModelCommands,
+    },
+    /// Manage A/B and canary experiments
+    Experiment {
+        #[command(subcommand)]
+        action: ExperimentAction,
+    },
+    /// Run bounded-concurrency load tests against the gateway
+    LoadTest {
+        #[arg(long, env = "GATEWAY_URL")]
+        url: String,
+        #[arg(long, env = "GATEWAY_API_KEY")]
+        api_key: String,
+        #[arg(long, default_value_t = 10)]
+        vus: usize,
+        #[arg(long, default_value_t = 40)]
+        requests: usize,
+        #[arg(long, value_enum, ignore_case = true, default_value_t = LoadTestMode::Mixed)]
+        mode: LoadTestMode,
+        #[arg(long, default_value = "auto:fastest")]
+        route: String,
+        #[arg(long, default_value_t = 30.0)]
+        timeout_secs: f64,
+        #[arg(long, default_value_t = 0.02)]
+        max_error_rate: f64,
+        #[arg(long)]
+        max_p95_ms: Option<f64>,
+        #[arg(
+            long,
+            default_value_t = true,
+            action = ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true"
+        )]
+        fail_on_1102: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ExperimentAction {
+    /// Roll back an experiment via PATCH /admin/experiments/{id}
+    Rollback {
+        id: String,
+        #[arg(long, env = "GATEWAY_URL")]
+        url: String,
+        #[arg(long, env = "GATEWAY_ADMIN_TOKEN")]
+        admin_token: String,
     },
 }
 
@@ -264,6 +311,16 @@ pub enum PromptCommands {
         #[arg(long, conflicts_with = "active_only")]
         include_inactive: bool,
     },
+    /// Roll back a prompt slug to a target version (activates target first, then deactivates other active versions)
+    Rollback {
+        slug: String,
+        #[arg(long, value_name = "VERSION")]
+        to: String,
+        #[arg(long, env = "GATEWAY_URL")]
+        url: String,
+        #[arg(long, env = "GATEWAY_ADMIN_TOKEN")]
+        admin_token: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -327,6 +384,21 @@ pub struct PromptListConfig {
     pub slug: Option<String>,
     pub active_only: bool,
     pub include_inactive: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PromptRollbackConfig {
+    pub url: String,
+    pub admin_token: String,
+    pub slug: String,
+    pub to: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExperimentRollbackConfig {
+    pub url: String,
+    pub admin_token: String,
+    pub id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -686,6 +758,225 @@ pub async fn run_prompt_list(cfg: &PromptListConfig) -> Result<CommandOutcome> {
         .map_err(reqwest::Error::without_url)
         .context("failed to read /admin/prompts response body")?;
     Ok(format_response_outcome("prompt list", status, &body, true))
+}
+
+#[derive(Debug, Deserialize)]
+struct PromptListResponse {
+    prompts: Vec<PromptRecordEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromptRecordEntry {
+    id: String,
+    slug: String,
+    version: u64,
+    #[serde(default)]
+    is_active: Value,
+}
+
+fn is_prompt_active(val: &Value) -> bool {
+    val.as_bool()
+        .unwrap_or_else(|| val.as_i64().is_some_and(|n| n != 0))
+}
+
+/// Parses a prompt rollback target version (`v1` or `1`) into a positive integer >= 1.
+pub fn parse_prompt_version(raw: &str) -> Result<u32> {
+    let trimmed = raw.trim();
+    let digits = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("invalid target prompt version '{trimmed}'; expected 'v<N>' or '<N>' with N >= 1");
+    }
+    let parsed: u32 = digits
+        .parse()
+        .with_context(|| format!("invalid target prompt version '{trimmed}'"))?;
+    if parsed < 1 {
+        bail!("target prompt version must be >= 1 (got '{trimmed}')");
+    }
+    Ok(parsed)
+}
+
+async fn patch_prompt_active(
+    client: &Client,
+    base_url: &str,
+    admin_token: &str,
+    prompt_id: &str,
+    is_active: bool,
+    action_label: &str,
+) -> Result<std::result::Result<(), CommandOutcome>> {
+    let patch_url = join_url(base_url, &format!("/admin/prompts/{prompt_id}"));
+    let safe_patch_url = sanitize_url_for_error(&patch_url);
+    let resp = client
+        .patch(&patch_url)
+        .bearer_auth(admin_token)
+        .json(&json!({ "is_active": is_active }))
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("PATCH {safe_patch_url} failed"))?;
+
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("failed to read PATCH {safe_patch_url} response body"))?;
+
+    if !status.is_success() {
+        return Ok(Err(format_response_outcome(
+            action_label,
+            status,
+            &body,
+            true,
+        )));
+    }
+    Ok(Ok(()))
+}
+
+/// Rolls back a prompt slug to `cfg.to`, activating the target version FIRST and then
+/// deactivating all other active versions of the same slug.
+pub async fn run_prompt_rollback(cfg: &PromptRollbackConfig) -> Result<CommandOutcome> {
+    let slug = validate_path_segment("prompt slug", &cfg.slug)?;
+    if slug.contains('@') {
+        bail!("prompt slug '{slug}' must not include '@vN'; pass version via --to");
+    }
+    let target_version = parse_prompt_version(&cfg.to)?;
+    let started = Instant::now();
+
+    let client = build_http_client()?;
+    let list_url = join_url(&cfg.url, "/admin/prompts");
+    let safe_list_url = sanitize_url_for_error(&list_url);
+    let resp = client
+        .get(&list_url)
+        .bearer_auth(&cfg.admin_token)
+        .query(&[("active_only", "false"), ("slug", slug)])
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("GET {safe_list_url} failed"))?;
+
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("failed to read GET {safe_list_url} response body"))?;
+    if !status.is_success() {
+        return Ok(format_response_outcome(
+            "prompt rollback list",
+            status,
+            &body,
+            true,
+        ));
+    }
+
+    let parsed: PromptListResponse = serde_json::from_str(&body)
+        .context("GET /admin/prompts response must be JSON containing 'prompts' array")?;
+
+    let matching: Vec<PromptRecordEntry> = parsed
+        .prompts
+        .into_iter()
+        .filter(|entry| entry.slug == slug)
+        .collect();
+    if matching.is_empty() {
+        bail!("prompt slug '{slug}' not found");
+    }
+
+    let target_entry = matching
+        .iter()
+        .find(|entry| entry.version == u64::from(target_version))
+        .with_context(|| format!("prompt '{slug}@v{target_version}' not found"))?;
+    let target_id = validate_path_segment("prompt id", &target_entry.id)?.to_string();
+
+    let mut other_active_ids = Vec::new();
+    for entry in &matching {
+        if entry.id != target_id && is_prompt_active(&entry.is_active) {
+            let valid_id = validate_path_segment("prompt id", &entry.id)?.to_string();
+            other_active_ids.push(valid_id);
+        }
+    }
+
+    // Activate the target version FIRST so traffic never hits a window with zero active versions.
+    if let Err(outcome) = patch_prompt_active(
+        &client,
+        &cfg.url,
+        &cfg.admin_token,
+        &target_id,
+        true,
+        "prompt rollback activate",
+    )
+    .await?
+    {
+        return Ok(outcome);
+    }
+
+    let mut deactivated_ids = Vec::with_capacity(other_active_ids.len());
+    for other_id in other_active_ids {
+        if let Err(outcome) = patch_prompt_active(
+            &client,
+            &cfg.url,
+            &cfg.admin_token,
+            &other_id,
+            false,
+            "prompt rollback deactivate",
+        )
+        .await?
+        {
+            return Ok(outcome);
+        }
+        deactivated_ids.push(other_id);
+    }
+
+    let elapsed_ms = (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+    let summary = json!({
+        "ok": true,
+        "slug": slug,
+        "target_version": target_version,
+        "activated_id": target_id,
+        "deactivated_ids": deactivated_ids,
+        "elapsed_ms": elapsed_ms,
+    });
+
+    Ok(CommandOutcome {
+        success: true,
+        stdout: serde_json::to_string_pretty(&summary)?,
+        stderr: String::new(),
+    })
+}
+
+/// Rolls back an experiment via `PATCH /admin/experiments/{id}` with `{"status": "rolled_back", "traffic_pct": 0}`.
+pub async fn run_experiment_rollback(cfg: &ExperimentRollbackConfig) -> Result<CommandOutcome> {
+    let exp_id = validate_path_segment("experiment id", &cfg.id)?;
+    let client = build_http_client()?;
+    let target = join_url(&cfg.url, &format!("/admin/experiments/{exp_id}"));
+    let safe_target = sanitize_url_for_error(&target);
+
+    let resp = client
+        .patch(&target)
+        .bearer_auth(&cfg.admin_token)
+        .json(&json!({
+            "status": "rolled_back",
+            "traffic_pct": 0,
+        }))
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("PATCH {safe_target} failed"))?;
+
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("failed to read PATCH {safe_target} response body"))?;
+    Ok(format_response_outcome(
+        "experiment rollback",
+        status,
+        &body,
+        true,
+    ))
 }
 
 /// Purges gateway exact/semantic caches via `POST /admin/cache/purge`.
@@ -1082,6 +1373,20 @@ pub async fn execute_command(command: Commands) -> Result<CommandOutcome> {
                 })
                 .await
             }
+            PromptCommands::Rollback {
+                slug,
+                to,
+                url,
+                admin_token,
+            } => {
+                run_prompt_rollback(&PromptRollbackConfig {
+                    url,
+                    admin_token,
+                    slug,
+                    to,
+                })
+                .await
+            }
         },
         Commands::Cache { command } => match command {
             CacheCommands::Purge {
@@ -1257,5 +1562,45 @@ pub async fn execute_command(command: Commands) -> Result<CommandOutcome> {
                 .await
             }
         },
+        Commands::Experiment { action } => match action {
+            ExperimentAction::Rollback {
+                id,
+                url,
+                admin_token,
+            } => {
+                run_experiment_rollback(&ExperimentRollbackConfig {
+                    url,
+                    admin_token,
+                    id,
+                })
+                .await
+            }
+        },
+        Commands::LoadTest {
+            url,
+            api_key,
+            vus,
+            requests,
+            mode,
+            route,
+            timeout_secs,
+            max_error_rate,
+            max_p95_ms,
+            fail_on_1102,
+        } => {
+            run_load_test(&LoadTestConfig {
+                url,
+                api_key,
+                vus,
+                requests,
+                mode,
+                route,
+                timeout_secs,
+                max_error_rate,
+                max_p95_ms,
+                fail_on_1102,
+            })
+            .await
+        }
     }
 }

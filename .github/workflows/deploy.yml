@@ -1,0 +1,224 @@
+name: Deploy
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      full_eval:
+        description: Run full 64-sample eval suite on staging (default 20-sample smoke)
+        required: false
+        type: boolean
+        default: false
+      deploy_production:
+        description: Promote verified build to production after staging gates pass
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: CI Checks
+    uses: ./.github/workflows/ci.yml
+
+  deploy-staging:
+    name: Deploy Staging
+    needs: ci
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            ui/package-lock.json
+            worker/package-lock.json
+
+      - name: Build Admin UI assets
+        run: |
+          set -euo pipefail
+          cd ui
+          npm ci
+          npm run build
+
+      - name: Apply staging D1 migrations and deploy Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          cd worker
+          npm ci
+          npx wrangler d1 migrations apply DB --remote --env staging
+          npx wrangler deploy --env staging
+
+  staging-eval-and-burst-gate:
+    name: Staging Eval & Burst Gate
+    needs: deploy-staging
+    runs-on: ubuntu-latest
+    environment: staging
+    env:
+      GATEWAY_URL: ${{ vars.STAGING_GATEWAY_URL }}
+      GATEWAY_ADMIN_TOKEN: ${{ secrets.STAGING_ADMIN_TOKEN }}
+      EVAL_LIMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.full_eval && '64' || '20' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build gw-cli
+        run: cargo build --release -p gw-cli
+
+      - name: Create temporary CI virtual keys
+        run: |
+          set -euo pipefail
+          if [ -z "${GATEWAY_URL:-}" ] || [ -z "${GATEWAY_ADMIN_TOKEN:-}" ]; then
+            echo "::error::STAGING_GATEWAY_URL and STAGING_ADMIN_TOKEN must be configured in the 'staging' environment."
+            exit 1
+          fi
+
+          ./target/release/gw-cli key create \
+            --name "ci-eval-gate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --rpm 60 \
+            --rpd 500 \
+            --allowed-routes "auto:fastest,auto:quota,explicit" | python3 -c '
+          import json, os, sys
+          data = json.load(sys.stdin)
+          raw_key = data["raw_key"]
+          key_id = data["id"]
+          print(f"::add-mask::{raw_key}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"EVAL_KEY_ID={key_id}\n")
+              fh.write(f"EVAL_RAW_KEY={raw_key}\n")
+          '
+
+          ./target/release/gw-cli key create \
+            --name "ci-burst-gate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --rpm 10 \
+            --rpd 100 \
+            --allowed-routes "auto:fastest,auto:quota,explicit" | python3 -c '
+          import json, os, sys
+          data = json.load(sys.stdin)
+          raw_key = data["raw_key"]
+          key_id = data["id"]
+          print(f"::add-mask::{raw_key}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"BURST_KEY_ID={key_id}\n")
+              fh.write(f"BURST_RAW_KEY={raw_key}\n")
+          '
+
+      - name: Gate 1 — Health check
+        run: ./target/release/gw-cli health
+
+      - name: Gate 2 — Eval regression check
+        env:
+          GATEWAY_API_KEY: ${{ env.EVAL_RAW_KEY }}
+        run: ./target/release/gw-cli eval --dataset eval/dev.jsonl --limit "$EVAL_LIMIT" --route auto:quota --baseline eval/baseline.json
+
+      - name: Gate 3 — Concurrent burst rate-limit check
+        env:
+          GATEWAY_API_KEY: ${{ env.BURST_RAW_KEY }}
+        run: ./target/release/gw-cli burst-test --count 25 --expect-allowed 10 --path /v1/models --method GET
+
+      - name: Gate 4 — MCP Streamable HTTP smoke check
+        env:
+          GATEWAY_API_KEY: ${{ env.EVAL_RAW_KEY }}
+        run: ./target/release/gw-cli mcp-smoke
+
+      - name: Gate 5 — Load-test smoke check
+        env:
+          GATEWAY_API_KEY: ${{ env.EVAL_RAW_KEY }}
+        run: ./target/release/gw-cli load-test --mode health-models --vus 10 --requests 40
+
+      - name: Cleanup temporary keys and purge cache
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -n "${GATEWAY_URL:-}" ] && [ -n "${GATEWAY_ADMIN_TOKEN:-}" ]; then
+            for key_id in "${EVAL_KEY_ID:-}" "${BURST_KEY_ID:-}"; do
+              if [ -n "$key_id" ]; then
+                curl -fsS -X DELETE \
+                  -H "Authorization: Bearer $GATEWAY_ADMIN_TOKEN" \
+                  "${GATEWAY_URL%/}/admin/keys/${key_id}" >/dev/null || true
+              fi
+            done
+            if [ -x ./target/release/gw-cli ]; then
+              ./target/release/gw-cli cache purge --vectorize >/dev/null || true
+            fi
+          fi
+
+  promote-production:
+    name: Promote Production
+    needs: staging-eval-and-burst-gate
+    runs-on: ubuntu-latest
+    environment: production
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy_production == true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fail fast if production D1 database ID is unprovisioned
+        run: |
+          set -euo pipefail
+          if grep -q "production-placeholder-database-id" worker/wrangler.jsonc; then
+            echo "::error::worker/wrangler.jsonc still contains 'production-placeholder-database-id'. Provision production bindings first."
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            ui/package-lock.json
+            worker/package-lock.json
+
+      - name: Build Admin UI assets
+        run: |
+          set -euo pipefail
+          cd ui
+          npm ci
+          npm run build
+
+      - name: Apply production D1 migrations and deploy Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          cd worker
+          npm ci
+          npx wrangler d1 migrations apply DB --remote --env production
+          npx wrangler deploy --env production
+
+      - name: Verify production /health returns 200
+        env:
+          PRODUCTION_GATEWAY_URL: ${{ vars.PRODUCTION_GATEWAY_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PRODUCTION_GATEWAY_URL:-}" ]; then
+            echo "::error::PRODUCTION_GATEWAY_URL must be configured in the 'production' environment."
+            exit 1
+          fi
+          status=$(curl -sS -o /tmp/prod-health.json -w '%{http_code}' --retry 3 --retry-delay 2 "${PRODUCTION_GATEWAY_URL%/}/health")
+          test "$status" = "200"
+          cat /tmp/prod-health.json

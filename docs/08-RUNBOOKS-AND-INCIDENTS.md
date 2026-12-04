@@ -30,7 +30,7 @@
 - **Xử lý:**
   1. Nếu `cpuTime` tăng đột biến do payload JSON quá lớn hoặc parse regex phức tạp → kiểm tra kích thước max request body (hạ `MAX_REQUEST_BYTES` xuống `64 KB` trong config) và tắt semantic embedding cho prompt quá dài (`> 2,000` ký tự).
   2. Tắt tạm các sink telemetry phụ (`LANGFUSE` / `GRAFANA_OTLP`) bằng secret rỗng hoặc lấy mẫu `TELEMETRY_SAMPLE_RATE=0.2` để giảm CPU stringify trong `waitUntil`.
-  3. Chạy lại `ops/k6-load.js` trên staging để xác nhận CPU median quay về `< 5 ms` trước khi deploy lại production.
+  3. Chạy lại `gw-cli load-test --mode health-models --vus 10 --requests 40` (và `ops/k6-load.js` nếu cần full mixed-traffic profile) trên staging để xác nhận CPU median quay về `< 5 ms` trước khi deploy lại production.
 
 ---
 
@@ -39,11 +39,13 @@
 - **Triệu chứng:** User phản hồi cùng 1 câu trả lời sai lặp lại với header `X-GW-Cache-Status: HIT-L1` hoặc `HIT-L2`.
 - **Xử lý:**
   1. Kiểm tra `X-GW-Request-Id` để xác định `exact_cache_key` và `prompt_ref`.
-  2. Gọi purge ngay trên Admin API:
+  2. Gọi purge ngay qua `gw-cli` hoặc Admin API:
      ```bash
+     gw-cli cache purge --vectorize
+     # Hoặc gọi trực tiếp Admin API (chỉ truyền tenant_id / cache_key / reset_circuit_breakers khi cần thu hẹp phạm vi):
      curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
        -H "Content-Type: application/json" \
-       -d '{"scope":"all","purge_vectorize":true}' \
+       -d '{"purge_vectorize":true}' \
        "$GATEWAY_URL/admin/cache/purge"
      ```
   3. Nếu do 1 câu trả lời lỗi vượt qua validator → kiểm tra lại điều kiện `schema_valid === 1` trước khi ghi `exact_cache` trong Worker, bổ sung test hồi quy vào `eval/dev.jsonl`.
@@ -54,15 +56,19 @@
 
 - **Triệu chứng:** Tỷ lệ `schema_pass_rate` trong Canary/Production tụt `< 92%` hoặc Langfuse xuất hiện loạt score `0` từ feedback.
 - **Xử lý (Rollback trong < 30 giây):**
-  1. Chuyển trạng thái experiment sang `rolled_back`:
+  1. Chuyển trạng thái experiment sang `rolled_back` (`traffic_pct=0`):
      ```bash
-     curl -X PATCH -H "Authorization: Bearer $ADMIN_TOKEN" \
-       -H "Content-Type: application/json" \
-       -d '{"status":"rolled_back","traffic_pct":0}' \
-       "$GATEWAY_URL/admin/experiments/$EXP_ID"
+     gw-cli experiment rollback "$EXP_ID"
      ```
-  2. Nếu là prompt version mới bị lỗi, ghim lại version ổn định trước đó (`is_active=1` cho `v_prev`, tắt `v_bad`) via `gw-cli prompt rollback <slug> --to v1`.
-  3. Xuất các mẫu fail (`schema_valid = 0`) làm mẫu `rejected` cho vòng DPO tiếp theo.
+  2. Nếu là prompt version mới bị lỗi, ghim lại version ổn định trước đó (`is_active=1` cho `v_prev`, tắt `v_bad`):
+     ```bash
+     gw-cli prompt rollback <slug> --to v1
+     ```
+  3. Diễn tập định kỳ các runbook RB-01/RB-03/RB-04/RB-05 trên staging bằng:
+     ```bash
+     bash ops/runbook-drills.sh --target staging
+     ```
+  4. Xuất các mẫu fail (`schema_valid = 0`) làm mẫu `rejected` cho vòng DPO tiếp theo.
 
 ---
 

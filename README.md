@@ -95,7 +95,7 @@ edge-llm-gateway/
 │   ├── gw-cli/                          #   [M1-M3] health, key, prompt, cache, mcp-smoke, burst-test, eval, flywheel, model
 │   └── gw-local/                        #   [M2] Local native Axum server (SQLite + Ollama/llama-server/mock)
 ├── eval/                                # [M3] Frozen bilingual VN/EN datasets (`dev.jsonl`, `held_out.jsonl`, `baseline.json`, `SHA256SUMS`)
-├── training/                            # [M3] Python `gw-train` (`synth_teacher.py`, `train_qlora_local.py`, `train_modal_bf16_dpo.py`, `quant_benchmark.py`)
+├── training/                            # [M3] Python `gw_train` under `training/src/gw_train/` (`common.py`, `synth_teacher.py`, `train_qlora_local.py`, `train_modal_bf16_dpo.py`, `quant_benchmark.py`)
 ├── serving/                             # [M3] Python `gw-serving` (`modal_vllm.py` for vLLM V1+XGrammar+Snapshots, `cf_byo_lora_upload.py`)
 ├── ui/                                  # [M3] Admin Console (React 19 + Vite + TypeScript, served via Wrangler `[assets]` -> `ui/dist`)
 ├── ops/                                 # [M3-M4] `grafana-dashboard.json` (alerts & k6 scripts M4 Planned)
@@ -119,7 +119,7 @@ edge-llm-gateway/
   - `POST /admin/cache/purge` — Xóa L1 `exact_cache` (D1/Upstash), tùy chọn `purge_vectorize` & `reset_circuit_breakers`.
   - `GET /admin/flywheel/samples`, `PATCH /admin/flywheel/samples/:id`, `GET /admin/flywheel/export` — Lọc, chấm điểm/phân split (`train`, `dpo_pref`, `excluded`) và xuất NDJSON flywheel samples đã lọc PII.
   - `POST /admin/feedback` — Ghi feedback (`request_id`, `score` 0..1, optional `comment`) vào `flywheel_samples` và đẩy score bất đồng bộ sang Langfuse (`ctx.waitUntil`).
-  - `GET / POST /admin/models`, `PATCH /admin/models/:id` — Đăng ký Student model (`candidate`) và chuyển trạng thái (`canary`, `active`, `archived`) kèm Promotion Gate kiểm tra `schema_pass_rate >= 0.95`, `field_f1 >= 0.90 * teacher_field_f1`, `abstention_accuracy >= 0.90`, `p95_ttft_ms <= 2000`.
+  - `GET / POST /admin/models`, `PATCH /admin/models/:id` — Đăng ký Student model (`candidate`) và chuyển trạng thái (`canary`, `active`, `archived`) kèm Promotion Gate kiểm tra `schema_pass_rate >= 0.95`, `field_f1 >= 0.90 * teacher_field_f1`, `abstention_accuracy >= 0.90`, `p95_ttft_ms <= 1200`.
 - **Rust CLI (`gw-cli`) & Local Server (`gw-local`):**
   - Biến môi trường `gw-cli`: `GATEWAY_URL`, `GATEWAY_ADMIN_TOKEN`, `GATEWAY_API_KEY`.
   - Lệnh M1–M2: `health`, `key create`, `prompt push`, `prompt list`, `cache purge`, `mcp-smoke`, `burst-test`.

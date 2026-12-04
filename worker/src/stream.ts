@@ -761,6 +761,23 @@ export async function executeWithFailover(
 
         if (!isStream && !(aiResult instanceof ReadableStream)) {
           clearTtftTimer();
+          if (
+            !isPlainObject(aiResult) ||
+            aiResult.error !== undefined ||
+            (!Array.isArray(aiResult.choices) &&
+              typeof aiResult.response !== "string")
+          ) {
+            failedAttempts.push({
+              provider: candidate.provider,
+              errorCode:
+                isPlainObject(aiResult) && aiResult.error !== undefined
+                  ? "upstream_error"
+                  : "invalid_upstream_response",
+              retryAfterSec: null,
+            });
+            lastTimedOut = false;
+            continue;
+          }
           const ttftMs = Date.now() - attemptStartMs;
           const totalMs = Date.now() - requestStartMs;
           const normalized = normalizeWorkersAiJson(

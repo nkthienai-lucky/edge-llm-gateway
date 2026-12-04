@@ -2496,5 +2496,83 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
       const single408Body = (await single408Res.json()) as { error: { code: string } };
       expect(single408Body.error.code).toBe("upstream_timeout");
     });
+
+    it("fails over when Workers AI non-streaming returns { error } or {} instead of returning empty 200 OK", async () => {
+      const chatKey = await createTestVirtualKey({ scopes: ["chat"] });
+
+      for (const badPayload of [
+        { error: { message: "failed" } },
+        {},
+      ] as const) {
+        await env.DB.prepare("DELETE FROM provider_health").run();
+        const aiRunSpy = vi.fn(async () => badPayload);
+        vi.stubGlobal(
+          "fetch",
+          vi.fn(async () =>
+            new Response(
+              JSON.stringify({
+                id: "chatcmpl-workersai-failover",
+                object: "chat.completion",
+                created: 1796300004,
+                model: "openai/gpt-oss-20b",
+                choices: [
+                  {
+                    index: 0,
+                    message: {
+                      role: "assistant",
+                      content: "recovered-from-workers-ai",
+                    },
+                    finish_reason: "stop",
+                  },
+                ],
+                usage: {
+                  prompt_tokens: 4,
+                  completion_tokens: 3,
+                  total_tokens: 7,
+                },
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          ),
+        );
+
+        const res = await callWorker(
+          new Request("http://gateway.local/v1/chat/completions", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${chatKey.rawKey}`,
+              "Content-Type": "application/json",
+              "X-GW-Cache": "bypass",
+            },
+            body: JSON.stringify({
+              model: "workers-ai:@cf/meta/llama-3.1-8b-instruct",
+              messages: [{ role: "user", content: "workers ai error parity" }],
+              stream: false,
+            }),
+          }),
+          {
+            AI: { run: aiRunSpy } as unknown as Ai,
+            CF_WORKERS_AI_CHAT_MODEL: "@cf/meta/llama-3.1-8b-instruct",
+          },
+        );
+
+        expect(res.status).toBe(200);
+        expect(aiRunSpy).toHaveBeenCalledTimes(1);
+        expect(res.headers.get("X-GW-Provider")).toBe("groq");
+        const bodyText = await res.text();
+        expect(bodyText).toContain("recovered-from-workers-ai");
+
+        const waiHealth = await env.DB.prepare(
+          "SELECT consecutive_failures, last_error_code FROM provider_health WHERE provider = 'workers-ai'",
+        ).first<{ consecutive_failures: number; last_error_code: string | null }>();
+        expect(waiHealth).toEqual({
+          consecutive_failures: 1,
+          last_error_code:
+            "error" in badPayload
+              ? "upstream_error"
+              : "invalid_upstream_response",
+        });
+      }
+    });
   });
 });

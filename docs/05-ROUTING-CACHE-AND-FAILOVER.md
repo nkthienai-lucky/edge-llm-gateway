@@ -10,10 +10,10 @@ Router tự động lọc bỏ mọi provider chưa được cấu hình API key
 
 | Route Mode | Ưu tiên lựa chọn & Thứ tự Fallback (12/2026 Standing Free) | Phù hợp cho |
 |---|---|---|
-| `auto:fastest` *(mặc định)* | `Groq` (`openai/gpt-oss-20b` / `qwen/qwen3.8-27b`) → `CF BYO-LoRA` (`0 ms`, nếu có) → `Mistral` → `Gemini 3.5 Flash-Lite` → `NVIDIA NIM` *(chỉ khi `X-Commercial-Safe != true`)* → `Workers AI` → `OpenRouter :free` *(nếu `CEREBRAS_API_KEY` được nạp, ưu tiên tương đương Groq)* | Chat realtime, autocomplete, tool-calling ngắn (`<= 6k` tokens) |
-| `auto:smart` | Nếu `est_tokens > 4000` hoặc `json_schema` phức tạp: `Gemini 3.5/3.8 Flash` → `Mistral` → `SambaNova` (`gpt-oss-120b` / `gemma-4-31B-it`) → `NVIDIA NIM` *(nếu non-commercial)* → `Groq` (`<= 6k` est_tokens) → `OpenRouter :free`. Nếu ngắn (`<= 4000`): `Groq qwen3.8-27b` → `Gemini 3.5 Flash-Lite` → `Mistral` → `OpenRouter :free` | Trích xuất JSON tiếng Việt/song ngữ, phân tích tài liệu |
-| `auto:quota` | Sắp xếp tăng dần theo `daily_requests / soft_daily_cap` (`groq: 900`, `gemini: 800`, `mistral: 800`, `nvidia-nim: 500`, `cerebras-opt: 500`, `workers-ai: 500`, `cf-byo-lora: 300`, `modal-vllm: 200`, `openrouter: 45`, `sambanova: 18`) | Chạy batch eval, nạp flywheel, lưu lượng nền |
-| `auto:distilled` | `CF BYO-LoRA` (`0 ms` cold start) → `Modal vLLM --enable-lora` (chỉ chọn khi warm / snapshot restored `~12s`) → Fallback `Groq` / `Gemini 3.5 Flash-Lite` | Production inference trên Student SLM sau khi đã qua Eval Gate |
+| `auto:fastest` *(mặc định)* | `Groq` (`openai/gpt-oss-20b` / `qwen/qwen3.8-27b`) → `Cerebras Opt` *(nếu có)* → `CF BYO-LoRA` (`0 ms`, nếu có & không có `tools`) → `Mistral` → `Gemini 3.5 Flash-Lite` → `Custom OpenAI` → fallback Tier-1 (`ProxyLLM` `claude-sonnet-5-5`, `NVIDIA NIM` khi `X-Commercial-Safe != true`, `Workers AI`, `OpenRouter :free`) | Chat realtime, autocomplete, tool-calling ngắn (`<= 6k` tokens) |
+| `auto:smart` | Nếu `est_tokens > 4000` hoặc `json_schema` phức tạp: `Gemini` → `Mistral` → `SambaNova` → `Custom OpenAI` → fallback Tier-1 (`ProxyLLM`, `NVIDIA NIM` non-commercial, `Groq`, `OpenRouter :free`, `Workers AI`). Nếu ngắn (`<= 4000`): `Groq qwen3.8-27b` → `Gemini` → `Mistral` → `Custom OpenAI` → fallback Tier-1 (`ProxyLLM`, `OpenRouter`, `SambaNova`, `NVIDIA NIM`, `Workers AI`) | Trích xuất JSON tiếng Việt/song ngữ, phân tích tài liệu |
+| `auto:quota` | Sắp xếp tăng dần theo `daily_requests / soft_daily_cap` (`groq: 900`, `gemini: 800`, `mistral: 800`, `custom-openai: 800`, `nvidia-nim: 500`, `cerebras-opt: 500`, `workers-ai: 150`, `cf-byo-lora: 300`, `modal-vllm: 200`, `openrouter: 45`, `sambanova: 18`; loại `proxyllm` để giữ ổn định batch SLA) | Chạy batch eval, nạp flywheel, lưu lượng nền |
+| `auto:distilled` | `CF BYO-LoRA` (`0 ms` cold start, bỏ qua nếu có `tools`) → `Modal vLLM --enable-lora` (chỉ chọn khi warm / snapshot restored `~12s`) → Fallback `Groq` / `Gemini` / `Mistral` / `Custom OpenAI` / `ProxyLLM` / `Workers AI` / `OpenRouter` | Production inference trên Student SLM sau khi đã qua Eval Gate |
 | `explicit` | Đúng `<provider>:<model>` do client chỉ định (chỉ fallback nếu client không set `X-GW-No-Fallback: true`) | Benchmark cố định 1 model, A/B testing |
 
 ### Quy tắc lọc ứng viên & Adapter Upstream
@@ -22,7 +22,7 @@ Router tự động lọc bỏ mọi provider chưa được cấu hình API key
 3. **Context Window & Groq TPM Guard:** Ước lượng token input `est_tokens = ceil(char_len / 3.2)` (an toàn cho tiếng Việt). Nếu `est_tokens > 6000` → loại `groq` model bị trần `8,000 TPM` để tránh đốt hết quota phút trong 1–2 request (ưu tiên `gemini` hoặc `mistral`). Với mọi prompt dùng lại trên `groq`, luôn đặt **system prompt tĩnh ở đầu** để ăn Groq cached prefix (không tính vào `8k TPM`).
 4. **Structured Output & Adapter Format:**
    - **Gemini API:** sử dụng trực tiếp OpenAI-compatible endpoint của Google (`https://generativelanguage.googleapis.com/v1beta/openai/chat/completions`) để không cần viết translator phức tạp ở Edge (`< 5 ms` CPU).
-   - **Structured Output (`json_schema` / `tools`):** ưu tiên `gemini`, `groq`, `mistral`, `cf-byo-lora`, `modal-vllm` (`XGrammar`); các model chat chung trên `workers-ai` đóng vai trò fallback cuối kèm chỉ dẫn JSON trong system prompt.
+   - **Structured Output (`json_schema` / `tools`):** ưu tiên `gemini`, `groq`, `mistral`, `custom-openai`, `proxyllm` (`claude-sonnet-5-5` pinned), `modal-vllm` (`XGrammar`), và `cf-byo-lora` *(riêng `json_extract`, không dùng cho `tools`)*. Khi `response_format` hoặc `tools` xuất hiện trên tuyến `auto:*`, router tự động **bỏ qua `workers-ai`** (và bỏ qua `cf-byo-lora` khi có `tools`) vì `invokeWorkersAi` không truyền các tham số đó.
 
 ---
 
@@ -39,7 +39,7 @@ Trong đó:
 
 ### 2.2 Máy trạng thái Circuit Breaker (`provider_health`)
 ```text
-             [>= 3 lỗi 429/5xx/timeout liên tiếp trong 60s]
+             [>= 3 lỗi 401/402/403/408/429/5xx/timeout liên tiếp]
   ┌──────────┐ ─────────────────────────────────────────────► ┌──────────┐
   │  CLOSED  │                                                │   OPEN   │
   └──────────┘ ◄───────────────────────────────────────────── └──────────┘
@@ -49,7 +49,7 @@ Trong đó:
                 [Probe lỗi -> quay lại OPEN 120s]             │ HALF_OPEN│
                                                               └──────────┘
 ```
-- **Ngưỡng mở mạch (`CLOSED -> OPEN`):** `3` lỗi liên tiếp (`429`, `500..504`, hoặc TTFT timeout).
+- **Ngưỡng mở mạch (`CLOSED -> OPEN`):** `3` lỗi liên tiếp (`401`, `402`, `403`, `408`, `429`, `>= 500`, hoặc TTFT timeout). Lỗi payload phía client (`400`/`422`) dừng ngay (`400 invalid_request`) và **không** phạt `provider_health`.
 - **Thời gian hạ nhiệt (`cooldown`):** `60 giây` cho lần mở đầu (`429` có `Retry-After` thì lấy `max(60s, Retry-After)`), nhân đôi tối đa `300 giây` nếu `HALF_OPEN` probe tiếp tục thất bại.
 - **Tối ưu CPU trên Edge:** Isolate cache `provider_health` trong RAM tối đa `15 giây` để tránh đọc D1 lặp lại mỗi request; khi có lỗi chuyển mạch mới ghi thẳng D1.
 
@@ -61,7 +61,7 @@ Theo bài học thực tế về SSE (`knowledge-assistant/LESSONS.md`):
 
 1. **Shared First-Byte Timer (`TTFT_TIMEOUT_MS = 8,000 ms` cho Teacher, `15,000 ms` cho Modal vLLM):**
    - Dùng **1 `AbortController` chung** từ lúc bắt đầu `fetch()` cho đến khi đọc được **token/chunk đầu tiên** (không reset timer giữa bước nhận HTTP header và bước đọc byte đầu tiên, tránh nhân đôi thời gian chờ).
-   - Nếu vượt `TTFT_TIMEOUT_MS` hoặc upstream trả HTTP `429`/`5xx` **trước khi gửi byte nào về client** → hủy request cũ và **failover ngay lập tức** sang candidate #2 trong cùng request (tối đa `2` lần thử chuyển mạch để bảo toàn trần subrequest).
+   - Nếu vượt `TTFT_TIMEOUT_MS` hoặc upstream trả HTTP `401`/`402`/`403`/`408`/`429`/`>= 500` **trước khi gửi byte nào về client** → hủy request cũ và **failover ngay lập tức** sang candidate #2 trong cùng request (tối đa `2` lần thử chuyển mạch để bảo toàn trần subrequest).
 2. **Per-Chunk Idle Read Timer (`IDLE_CHUNK_TIMEOUT_MS = 10,000 ms`):**
    - Sau khi đã bắt đầu stream token về client, **chỉ bọc timer quanh mỗi lần `reader.read()`** và dọn timer ngay khi đọc xong chunk để tránh abort nhầm stream khỏe khi client đọc chậm.
    - Nếu đứt gãy giữa chừng sau khi đã gửi SSE về client → gửi sự kiện lỗi chuẩn và kết thúc `[DONE]` sạch sẽ, không rò raw stack trace.
@@ -92,7 +92,7 @@ Request chỉ đi qua L1/L2 Cache khi thỏa mãn **tất cả**:
 - **Giới hạn phạm vi (Single-Turn Only):** Chỉ kích hoạt khi `X-GW-Cache === "default"`, `ENABLE_SEMANTIC_CACHE === "true"`, **chỉ có đúng 1 `user` message** (kèm tối đa 1 `system` message), độ dài `>= 16` ký tự, và không có stateful `tools` — hội thoại nhiều lượt bỏ qua L2 để tránh nhầm ngữ cảnh.
 - **Quy trình:**
   1. Gọi Workers AI `@cf/qwen/qwen3-embedding-0.6b` tạo vector `1024` chiều cho text chuẩn hóa NFC (fallback `@cf/baai/bge-m3`; mỗi 1M tokens chỉ tốn `~1,075` Neurons trong tổng `10,000 Neurons/ngày`).
-  2. Query Vectorize `gw-semantic-cache` với bộ filter bắt buộc (đều đã đánh metadata index): `{ tenant_id, model_group, prompt_ref, schema_hash, experiment_variant }`, `topK: 1`.
+  2. Query Vectorize `gw-semantic-cache` với bộ filter bắt buộc (đều đã đánh metadata index): `{ tenant_id, model_group, prompt_ref, schema_hash, experiment_variant }`, `topK: 5`.
   3. Nếu `match.score >= 0.96` và `expires_at > now` → đọc `exact_cache` theo `match.metadata.exact_cache_key` → trả về `X-GW-Cache-Status: HIT-L2`.
   4. Nếu MISS → sau khi upstream trả lời hợp lệ (`schema_valid !== 0`), ghi vào `exact_cache` (kèm `vector_id`) và `waitUntil(VEC.upsert(...))`.
 - **Chống nhiễm độc cache (Cache Poisoning Prevention):**

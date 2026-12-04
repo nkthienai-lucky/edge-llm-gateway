@@ -4,6 +4,10 @@ import {
   type ExperimentRow,
 } from "./experiments";
 import { listPromptRecords, parsePromptSpec, type PromptRow } from "./prompts";
+import {
+  getPinnedProviderModel,
+  isPinnedProviderModelAllowed,
+} from "./router";
 import type {
   Env,
   ExperimentKind,
@@ -565,12 +569,32 @@ export async function handleAdminExperiments(
     if (kind === "prompt_ab") {
       parsePromptSpec(controlRef);
       parsePromptSpec(treatmentRef);
-    } else if (!parseProviderModelRef(treatmentRef)) {
-      throw new GatewayError(
-        400,
-        "invalid_request",
-        `Experiment kind '${kind}' requires 'treatment_ref' in '<provider>:<model>' format.`,
-      );
+    } else {
+      const parsedTreatment = parseProviderModelRef(treatmentRef);
+      if (!parsedTreatment) {
+        throw new GatewayError(
+          400,
+          "invalid_request",
+          `Experiment kind '${kind}' requires 'treatment_ref' in '<provider>:<model>' format.`,
+        );
+      }
+      if (
+        !isPinnedProviderModelAllowed(
+          parsedTreatment.provider,
+          parsedTreatment.model,
+          env,
+        )
+      ) {
+        const pinnedModel = getPinnedProviderModel(
+          parsedTreatment.provider,
+          env,
+        );
+        throw new GatewayError(
+          400,
+          "invalid_request",
+          `Provider '${parsedTreatment.provider}' is restricted to pinned model '${pinnedModel}'.`,
+        );
+      }
     }
 
     const trafficPct =

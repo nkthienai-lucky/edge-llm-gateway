@@ -135,8 +135,8 @@ jobs:
       - name: Gate 2 — Eval regression check
         env:
           GATEWAY_API_KEY: ${{ steps.ci_keys.outputs.eval_raw_key }}
-        # Streaming SSE eval measures TTFT on auto:fastest (aligned with DEFAULT_ROUTE_MODE) while allowing 2.5x multiplier for US GitHub runner -> edge -> upstream RTT.
-        run: ./target/release/gw-cli eval --dataset eval/dev.jsonl --limit "$EVAL_LIMIT" --route auto:fastest --baseline eval/baseline.json --max-p95-multiplier 2.5 --stream
+        # Streaming SSE eval measures client first-delta TTFT on auto:fastest (includes US runner -> SG RTT + reasoning model preamble + occasional 429->gemini failover).
+        run: ./target/release/gw-cli eval --dataset eval/dev.jsonl --limit "$EVAL_LIMIT" --route auto:fastest --baseline eval/baseline.json --max-p95-multiplier 5.0 --stream
 
       - name: Gate 3 — Concurrent burst rate-limit check
         env:
@@ -162,6 +162,10 @@ jobs:
         run: |
           set -euo pipefail
           cleanup_failed=0
+          if [ -z "${EVAL_KEY_ID:-}" ] && [ -z "${BURST_KEY_ID:-}" ]; then
+            echo "No temporary CI keys to clean up."
+            exit 0
+          fi
           if [ -z "${GATEWAY_URL:-}" ] || [ -z "${GATEWAY_ADMIN_TOKEN:-}" ]; then
             echo "::error::GATEWAY_URL and GATEWAY_ADMIN_TOKEN are required for cleanup."
             exit 1

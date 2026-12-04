@@ -102,13 +102,13 @@ Theo bài học từ `vision-assistant/LESSONS.md`, **mọi giới hạn và cir
 git push / PR
    ├──► Job 1: Rust Workspace (`cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`)
    ├──► Job 2: Edge Worker Offline (`wrangler.test.jsonc`, `tsc --noEmit`, `vitest` — 0 network)
-   ├──► Job 3: UI & Training Lint (`npm run build`, `ruff check`, `pytest`)
+   ├──► Job 3: UI, Python, Eval & Ops Offline (`ui` `npm test && npm run build`, Wrangler `--dry-run` `3 MiB` gzip, `eval/SHA256SUMS`, `python3 -B -m unittest` `training/serving/ops`, `ops/*.sh` bash checks)
    │
    ▼ [Nhánh `main` — sau khi Job 1..3 xanh]
    ├──► Job 4: Deploy Staging (`wrangler d1 migrations apply --env staging` + `wrangler deploy --env staging`)
-   ├──► Job 5: Eval Regression & Burst Gate
-   │      • Chạy `gw-cli eval --dataset eval/dev.jsonl --limit 20 --route auto:quota` (20 mẫu đại diện khi push để không đốt cạn free RPD; full `60+` mẫu chạy khi `workflow_dispatch` hoặc release) đối chiếu với `eval/baseline.json`
-   │      • Chạy `gw-cli burst-test` (bắt buộc qua bằng `ADMIN_TOKEN` / Virtual Key staging)
-   │      ↳ CHẶN DEPLOY nếu `schema_pass < 0.95`, `p95_ttft` tăng >20% so với `eval/baseline.json`, hoặc burst test lọt 429!
+   ├──► Job 5: Eval Regression, Burst, MCP & Load Gates
+   │      • Chạy `gw-cli eval --dataset eval/dev.jsonl --limit "$EVAL_LIMIT" --route auto:fastest --baseline eval/baseline.json --max-p95-multiplier 5.0 --stream` (`EVAL_LIMIT=20` khi push để bảo toàn free RPD; `64` mẫu khi `workflow_dispatch` `full_eval=true` hoặc promote production)
+   │      • Chạy `gw-cli burst-test`, `gw-cli mcp-smoke`, và `gw-cli load-test --mode health-models` (bắt buộc qua bằng `STAGING_ADMIN_TOKEN` tạo key tạm + cleanup `if: always()`)
+   │      ↳ CHẶN DEPLOY nếu `errors > 0`, `schema_pass_rate < 0.95`, `abstention_accuracy < 0.90`, `field_f1 < 0.90 * teacher_field_f1`, `p95_ttft_ms > 5.0 * baseline` (`6,000 ms`, tính cả RTT từ GitHub runner US + reasoning preamble), hoặc burst/mcp/load-test fail!
    └──► Job 6: Promote Production (`wrangler deploy --env production`) + tag release
 ```

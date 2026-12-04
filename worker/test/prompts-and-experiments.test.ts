@@ -1925,4 +1925,135 @@ describe("Task 4: Prompt Registry, A/B & Canary Experiments & Runtime Resolution
     );
     expect(expOccRes.status).toBe(409);
   });
+
+  it("12. enforces ProxyLLM pinned model across /admin/experiments, legacy DB experiment rows, and canary provider deduplication", async () => {
+    const { rawKey } = await createVirtualKey();
+    const proxyEnv: Partial<Env> = {
+      PROXYLLM_BASE_URL: "https://api.proxyllm.eu/v1",
+      PROXYLLM_API_KEY: "pxy_test_exp_key_1234",
+      PROXYLLM_MODEL: "claude-sonnet-5-5",
+    };
+
+    // 12a. POST /admin/experiments rejects non-pinned proxyllm:gpt-5 for model_canary and model_shadow
+    for (const kind of ["model_canary", "model_shadow"] as const) {
+      const badExpRes = await callWorker(
+        new Request("http://gateway.local/admin/experiments", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            name: `Reject unpinned ${kind}`,
+            kind,
+            control_ref: "groq:openai/gpt-oss-20b",
+            treatment_ref: "proxyllm:gpt-5",
+            traffic_pct: 100,
+            status: "active",
+          }),
+        }),
+        proxyEnv,
+      );
+      expect(badExpRes.status).toBe(400);
+      const errBody = (await badExpRes.json()) as { error: { code: string } };
+      expect(errBody.error.code).toBe("invalid_request");
+    }
+
+    // 12b. Legacy DB rows with proxyllm:gpt-5 (both canary and shadow) are ignored cleanly without poisoning provider_health
+    const nowSec = Math.floor(Date.now() / 1000);
+    await env.DB.prepare(
+      `INSERT INTO experiments (id, name, kind, control_ref, treatment_ref, traffic_pct, status, created_at, updated_at)
+       VALUES (?1, ?2, 'model_canary', 'groq:openai/gpt-oss-20b', 'proxyllm:gpt-5', 100, 'active', ?3, ?3)`,
+    )
+      .bind("exp_legacy_canary_proxy", "Legacy Proxy Canary", nowSec)
+      .run();
+    await env.DB.prepare(
+      `INSERT INTO experiments (id, name, kind, control_ref, treatment_ref, traffic_pct, status, created_at, updated_at)
+       VALUES (?1, ?2, 'model_shadow', 'groq:openai/gpt-oss-20b', 'proxyllm:gpt-5', 100, 'active', ?3, ?3)`,
+    )
+      .bind("exp_legacy_shadow_proxy", "Legacy Proxy Shadow", nowSec)
+      .run();
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(makeOpenAiJsonResponse("legacy-ignored-ok"));
+
+    const res = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+          "X-GW-Cache": "bypass",
+        },
+        body: JSON.stringify({
+          model: "auto:fastest",
+          messages: [{ role: "user", content: "Legacy proxyllm experiment" }],
+        }),
+      }),
+      proxyEnv,
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("X-GW-Provider")).toBe("groq");
+    expect(res.headers.get("X-GW-Experiment")).toBeNull();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    const proxyHealth = await env.DB.prepare(
+      "SELECT circuit_state, consecutive_failures FROM provider_health WHERE provider = 'proxyllm'",
+    ).first();
+    expect(proxyHealth).toBeNull();
+
+    // 12c. Canary targeting groq:<alt-model> deduplicates groq in the failover chain (never tries groq twice)
+    await env.DB.prepare(
+      "UPDATE experiments SET status = 'paused' WHERE id IN ('exp_legacy_canary_proxy', 'exp_legacy_shadow_proxy')",
+    ).run();
+    const groqCanaryRes = await callWorker(
+      new Request("http://gateway.local/admin/experiments", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          name: "Groq Alt Model Canary",
+          kind: "model_canary",
+          control_ref: "groq:openai/gpt-oss-20b",
+          treatment_ref: "groq:llama-3.3-70b-versatile",
+          traffic_pct: 100,
+          status: "active",
+        }),
+      }),
+    );
+    expect(groqCanaryRes.status).toBe(201);
+
+    const calledUrls: string[] = [];
+    fetchSpy.mockReset();
+    fetchSpy.mockImplementation(async (input) => {
+      const url = String(input);
+      calledUrls.push(url);
+      if (url.includes("api.groq.com")) {
+        return new Response("groq failed", { status: 503 });
+      }
+      return makeOpenAiJsonResponse("dedup-failover-ok", "mistral-small-latest");
+    });
+
+    const dedupRes = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+          "X-GW-Cache": "bypass",
+        },
+        body: JSON.stringify({
+          model: "auto:fastest",
+          messages: [{ role: "user", content: "Canary dedup test" }],
+        }),
+      }),
+      { GEMINI_API_KEY: "" },
+    );
+    expect(dedupRes.status).toBe(200);
+    expect(calledUrls.filter((u) => u.includes("api.groq.com"))).toHaveLength(1);
+    expect(dedupRes.headers.get("X-GW-Provider")).toBe("mistral");
+  });
 });

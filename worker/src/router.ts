@@ -151,6 +151,35 @@ function nonEmpty(value: string | undefined | null): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+/**
+ * Returns the pinned model identifier for providers locked to a single model
+ * (currently `proxyllm`), or `null` when the provider permits arbitrary models.
+ */
+export function getPinnedProviderModel(
+  provider: ProviderId,
+  env: Env,
+): string | null {
+  if (provider === "proxyllm") {
+    return nonEmpty(env.PROXYLLM_MODEL) ?? "claude-sonnet-5-5";
+  }
+  return null;
+}
+
+/**
+ * Validates that `model` matches the provider's pinned model when applicable.
+ */
+export function isPinnedProviderModelAllowed(
+  provider: ProviderId,
+  model: string,
+  env: Env,
+): boolean {
+  const pinnedModel = getPinnedProviderModel(provider, env);
+  if (pinnedModel === null) {
+    return true;
+  }
+  return model === pinnedModel;
+}
+
 function normalizeModalBaseUrl(env: Env): string | null {
   const raw = nonEmpty(env.MODAL_VLLM_BASE_URL);
   if (!raw) {
@@ -392,15 +421,17 @@ export function resolveRoutingContext(
     );
   }
 
-  if (explicitProvider === "proxyllm") {
-    const pinnedModel = nonEmpty(env.PROXYLLM_MODEL) ?? "claude-sonnet-5-5";
-    if (explicitModel !== pinnedModel) {
-      throw new GatewayError(
-        400,
-        "invalid_request",
-        `Provider 'proxyllm' is restricted to pinned model '${pinnedModel}'.`,
-      );
-    }
+  if (
+    explicitProvider !== undefined &&
+    explicitModel !== undefined &&
+    !isPinnedProviderModelAllowed(explicitProvider, explicitModel, env)
+  ) {
+    const pinnedModel = getPinnedProviderModel(explicitProvider, env);
+    throw new GatewayError(
+      400,
+      "invalid_request",
+      `Provider '${explicitProvider}' is restricted to pinned model '${pinnedModel}'.`,
+    );
   }
 
   const noFallback =
@@ -416,6 +447,9 @@ export function resolveRoutingContext(
     .toLowerCase();
   const commercialSafe =
     commercialHeader === "true" || auth.tenantPlan === "pro";
+  const requiresTools = Boolean(
+    Array.isArray(body.tools) && body.tools.length > 0,
+  );
 
   return {
     routeMode,
@@ -425,10 +459,8 @@ export function resolveRoutingContext(
     privacyMode,
     commercialSafe,
     estInputTokens: estimateInputTokens(body),
-    requiresStructuredOrTools: Boolean(
-      body.response_format ||
-        (Array.isArray(body.tools) && body.tools.length > 0),
-    ),
+    requiresStructuredOrTools: Boolean(body.response_format || requiresTools),
+    requiresTools,
   };
 }
 
@@ -532,6 +564,9 @@ export function isProviderEligible(
     return false;
   }
   if (!hasExplicitModel && ctx.requiresStructuredOrTools && provider === "workers-ai") {
+    return false;
+  }
+  if (!hasExplicitModel && ctx.requiresTools && provider === "cf-byo-lora") {
     return false;
   }
   if (

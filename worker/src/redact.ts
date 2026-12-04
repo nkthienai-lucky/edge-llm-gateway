@@ -10,7 +10,10 @@ export function redactSecrets(text: string): string {
       /\bBearer\s+[A-Za-z0-9._~+/=:-]{6,}(?=\s|$|["',;\)\}\]>])/gi,
       "Bearer [REDACTED]",
     )
-    .replace(/\b(?:gw_live|gsk|sk|pk|gem|mis)_[A-Za-z0-9_-]{6,}/g, "[REDACTED_KEY]")
+    .replace(
+      /\b(?:gw_live|gsk|sk|pk|gem|mis|pxy)_[A-Za-z0-9_-]{6,}/g,
+      "[REDACTED_KEY]",
+    )
     .replace(/\b(?:sk|pk)-lf-[A-Za-z0-9_-]{6,}/g, "[REDACTED_KEY]")
     .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, "[REDACTED_KEY]")
     .replace(/\bAIza[A-Za-z0-9_-]{10,}/g, "[REDACTED_KEY]")

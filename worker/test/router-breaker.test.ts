@@ -1181,5 +1181,72 @@ describe("Task 4: Smart Router, Precedence Matrix, Filters & Circuit Breaker", (
         expect(err).toMatchObject({ status: 400, code: "invalid_request" });
       }
     });
+
+    it("skips cf-byo-lora when tools are present on auto:distilled/auto:fastest while allowing it for json_extract auto:distilled", () => {
+      const nowSec = 1796300000;
+      const loraEnv = makeEnv({
+        AI: {} as Ai,
+        CF_BYO_LORA_ID: "lora_distilled_v1",
+        CF_BYO_LORA_MODEL: "@cf/mistral/mistral-7b-instruct-v0.2-lora",
+      });
+
+      const toolsDistilledCtx = resolveRoutingContext(
+        new Request("https://gw.test/v1/chat/completions", { method: "POST" }),
+        makeBody({
+          model: "auto:distilled",
+          tools: [{ type: "function", function: { name: "get_weather" } }],
+        }),
+        makeAuth(),
+        loraEnv,
+      );
+      expect(toolsDistilledCtx.requiresTools).toBe(true);
+      const toolsDistilledProviders = selectCandidates(
+        toolsDistilledCtx,
+        makeHealthMap({}, nowSec),
+        loraEnv,
+        nowSec,
+      ).map((c) => c.provider);
+      expect(toolsDistilledProviders).not.toContain("cf-byo-lora");
+      expect(toolsDistilledProviders).not.toContain("workers-ai");
+
+      const toolsFastestCtx = resolveRoutingContext(
+        new Request("https://gw.test/v1/chat/completions", { method: "POST" }),
+        makeBody({
+          model: "auto:fastest",
+          tools: [{ type: "function", function: { name: "get_weather" } }],
+        }),
+        makeAuth(),
+        loraEnv,
+      );
+      const toolsFastestProviders = selectCandidates(
+        toolsFastestCtx,
+        makeHealthMap({}, nowSec),
+        loraEnv,
+        nowSec,
+      ).map((c) => c.provider);
+      expect(toolsFastestProviders).not.toContain("cf-byo-lora");
+
+      const jsonDistilledCtx = resolveRoutingContext(
+        new Request("https://gw.test/v1/chat/completions", { method: "POST" }),
+        makeBody({
+          model: "auto:distilled",
+          response_format: {
+            type: "json_schema",
+            json_schema: { name: "extract", schema: { type: "object" } },
+          },
+        }),
+        makeAuth(),
+        loraEnv,
+      );
+      expect(jsonDistilledCtx.requiresTools).toBe(false);
+      expect(jsonDistilledCtx.requiresStructuredOrTools).toBe(true);
+      const jsonDistilledProviders = selectCandidates(
+        jsonDistilledCtx,
+        makeHealthMap({}, nowSec),
+        loraEnv,
+        nowSec,
+      ).map((c) => c.provider);
+      expect(jsonDistilledProviders[0]).toBe("cf-byo-lora");
+    });
   });
 });

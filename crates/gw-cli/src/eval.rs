@@ -17,6 +17,7 @@ use crate::control::{
 };
 
 const MAX_SCHEMA_DEPTH: usize = 16;
+const MAX_SSE_BUFFER_BYTES: usize = 1024 * 1024;
 const PROMOTION_MIN_ABSTENTION_ACCURACY: f64 = 0.90;
 const PROMOTION_MAX_P95_TTFT_MS: f64 = 1200.0;
 /// IEEE-754 comparison tolerance matching `worker/src/admin-flywheel.ts`.
@@ -1128,21 +1129,61 @@ struct SseAccumulator {
     first_delta_ms: Option<f64>,
     saw_choice: bool,
     done: bool,
+    event_name: Option<String>,
+    data_lines: Vec<String>,
+    frame_bytes: usize,
 }
 
-fn process_sse_line(
-    acc: &mut SseAccumulator,
-    line: &str,
-    started: Instant,
-) -> std::result::Result<(), ()> {
-    let line = line.trim_end_matches('\r');
-    if line.is_empty() || line.starts_with(':') {
+fn pop_sse_line(byte_buf: &mut Vec<u8>, eof: bool) -> Option<Vec<u8>> {
+    if let Some(pos) = byte_buf.iter().position(|&b| b == b'\n' || b == b'\r') {
+        if byte_buf[pos] == b'\n' {
+            let mut line: Vec<u8> = byte_buf.drain(..=pos).collect();
+            line.pop();
+            return Some(line);
+        }
+        // `byte_buf[pos] == b'\r'`: do not split `\r\n` if `\r` is the last byte before EOF.
+        if pos + 1 < byte_buf.len() {
+            let drain_end = if byte_buf[pos + 1] == b'\n' {
+                pos + 1
+            } else {
+                pos
+            };
+            let mut line: Vec<u8> = byte_buf.drain(..=drain_end).collect();
+            line.truncate(pos);
+            return Some(line);
+        }
+        if eof {
+            let mut line: Vec<u8> = byte_buf.drain(..=pos).collect();
+            line.pop();
+            return Some(line);
+        }
+        return None;
+    }
+
+    if eof && !byte_buf.is_empty() {
+        return Some(std::mem::take(byte_buf));
+    }
+    None
+}
+
+fn dispatch_sse_frame(acc: &mut SseAccumulator, started: Instant) -> std::result::Result<(), ()> {
+    let event_name = acc.event_name.take();
+    let data_lines = std::mem::take(&mut acc.data_lines);
+    acc.frame_bytes = 0;
+
+    if event_name
+        .as_deref()
+        .is_some_and(|name| name.eq_ignore_ascii_case("error"))
+    {
+        return Err(());
+    }
+
+    if data_lines.is_empty() {
         return Ok(());
     }
-    let Some(raw_data) = line.strip_prefix("data:") else {
-        return Ok(());
-    };
-    let data = raw_data.trim();
+
+    let joined = data_lines.join("\n");
+    let data = joined.trim();
     if data.is_empty() {
         return Ok(());
     }
@@ -1152,7 +1193,7 @@ fn process_sse_line(
     }
 
     let event: Value = serde_json::from_str(data).map_err(|_| ())?;
-    if event.get("error").is_some() && event.get("choices").is_none() {
+    if event.get("error").is_some_and(|v| !v.is_null()) {
         return Err(());
     }
     let Some(choice) = event
@@ -1180,7 +1221,7 @@ fn process_sse_line(
 
     let has_first_token = delta_content.is_some_and(|s| !s.is_empty())
         || delta_refusal.is_some_and(|s| !s.is_empty())
-        || delta_tool_calls.is_some_and(|a| !a.is_empty());
+        || delta_tool_calls.is_some_and(|tcs| tcs.iter().any(|tc| tc.is_object()));
     if has_first_token && acc.first_delta_ms.is_none() {
         acc.first_delta_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
     }
@@ -1193,7 +1234,11 @@ fn process_sse_line(
     }
     if let Some(tcs) = delta_tool_calls {
         for tc in tcs {
-            let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            if !tc.is_object() {
+                continue;
+            }
+            let idx_u64 = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
+            let idx = usize::try_from(idx_u64).unwrap_or(0);
             let entry = acc.tool_calls.entry(idx).or_default();
             if let Some(id) = tc.get("id").and_then(Value::as_str)
                 && !id.is_empty()
@@ -1219,6 +1264,52 @@ fn process_sse_line(
     Ok(())
 }
 
+fn process_sse_line(
+    acc: &mut SseAccumulator,
+    line: &str,
+    started: Instant,
+) -> std::result::Result<(), ()> {
+    if line.is_empty() {
+        return dispatch_sse_frame(acc, started);
+    }
+    if line.starts_with(':') {
+        return Ok(());
+    }
+    if let Some(raw_event) = line.strip_prefix("event:") {
+        let trimmed = raw_event.trim();
+        acc.frame_bytes = acc.frame_bytes.saturating_add(trimmed.len());
+        if acc.frame_bytes > MAX_SSE_BUFFER_BYTES {
+            return Err(());
+        }
+        acc.event_name = Some(trimmed.to_string());
+        return Ok(());
+    }
+    if let Some(raw_data) = line.strip_prefix("data:") {
+        let data = raw_data.trim();
+        if data == "[DONE]" {
+            if !acc.data_lines.is_empty() {
+                dispatch_sse_frame(acc, started)?;
+            }
+            if acc
+                .event_name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case("error"))
+            {
+                return Err(());
+            }
+            acc.event_name = None;
+            acc.done = true;
+            return Ok(());
+        }
+        acc.frame_bytes = acc.frame_bytes.saturating_add(data.len());
+        if acc.frame_bytes > MAX_SSE_BUFFER_BYTES {
+            return Err(());
+        }
+        acc.data_lines.push(data.to_string());
+    }
+    Ok(())
+}
+
 async fn consume_sse_response(
     mut resp: reqwest::Response,
     started: Instant,
@@ -1234,12 +1325,7 @@ async fn consume_sse_response(
             break;
         };
         byte_buf.extend_from_slice(&chunk);
-        while let Some(newline_pos) = byte_buf.iter().position(|&b| b == b'\n') {
-            let mut line_bytes: Vec<u8> = byte_buf.drain(..=newline_pos).collect();
-            line_bytes.pop();
-            if line_bytes.last() == Some(&b'\r') {
-                line_bytes.pop();
-            }
+        while let Some(line_bytes) = pop_sse_line(&mut byte_buf, false) {
             let Ok(line) = String::from_utf8(line_bytes) else {
                 return Err(());
             };
@@ -1248,19 +1334,27 @@ async fn consume_sse_response(
                 break;
             }
         }
-    }
-
-    if !acc.done && !byte_buf.is_empty() {
-        if byte_buf.last() == Some(&b'\r') {
-            byte_buf.pop();
-        }
-        let Ok(line) = String::from_utf8(byte_buf) else {
+        if !acc.done && byte_buf.len() > MAX_SSE_BUFFER_BYTES {
             return Err(());
-        };
-        process_sse_line(&mut acc, &line, started)?;
+        }
     }
 
-    if !acc.saw_choice {
+    if !acc.done {
+        while let Some(line_bytes) = pop_sse_line(&mut byte_buf, true) {
+            let Ok(line) = String::from_utf8(line_bytes) else {
+                return Err(());
+            };
+            process_sse_line(&mut acc, &line, started)?;
+            if acc.done {
+                break;
+            }
+        }
+        if !acc.done {
+            dispatch_sse_frame(&mut acc, started)?;
+        }
+    }
+
+    if !acc.saw_choice || !acc.done {
         return Err(());
     }
 
@@ -1339,7 +1433,7 @@ async fn fetch_eval_row(
         let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
         return match sse_res {
             Ok((msg, first_delta_ms)) => {
-                let ttft_ms = server_ttft_ms.unwrap_or(first_delta_ms.unwrap_or(wall_ms));
+                let ttft_ms = first_delta_ms.unwrap_or_else(|| server_ttft_ms.unwrap_or(wall_ms));
                 (Some(provider), wall_ms, ttft_ms, Some(msg))
             }
             Err(()) => (
@@ -1457,12 +1551,20 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
         wall_latencies_ms.push(wall_ms);
         ttft_latencies_ms.push(ttft_ms);
 
-        if let Some(provider) = maybe_provider {
-            *provider_counts.entry(provider.clone()).or_insert(0) += 1;
-            if let Some(ref expected) = expected_provider
-                && &provider != expected
-            {
-                provider_mismatches += 1;
+        match maybe_provider {
+            Some(provider) => {
+                *provider_counts.entry(provider.clone()).or_insert(0) += 1;
+                if let Some(ref expected) = expected_provider
+                    && &provider != expected
+                {
+                    provider_mismatches += 1;
+                }
+            }
+            None => {
+                *provider_counts.entry("unknown".to_string()).or_insert(0) += 1;
+                if expected_provider.is_some() {
+                    provider_mismatches += 1;
+                }
             }
         }
 
@@ -1587,7 +1689,7 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
         failures: failures.clone(),
     };
 
-    let summary_json = serde_json::to_string_pretty(&summary)?;
+    let summary_json = scrub_pii(&serde_json::to_string_pretty(&summary)?);
     if let Some(out_path) = &cfg.out_metrics {
         ensure_parent_dir(out_path)?;
         std::fs::write(out_path, format!("{summary_json}\n"))
@@ -1597,7 +1699,7 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
     let stderr = if passed {
         String::new()
     } else {
-        format!("eval gate failed: {}", failures.join("; "))
+        scrub_pii(&format!("eval gate failed: {}", failures.join("; ")))
     };
 
     Ok(CommandOutcome {
@@ -1780,5 +1882,93 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pop_sse_line_preserves_split_crlf_and_handles_lone_cr() {
+        let mut buf = b"data: one\r".to_vec();
+        // Trailing `\r` before EOF must wait in case `\n` arrives in the next chunk.
+        assert_eq!(pop_sse_line(&mut buf, false), None);
+        buf.extend_from_slice(b"\ndata: two\r\r");
+        assert_eq!(pop_sse_line(&mut buf, false), Some(b"data: one".to_vec()));
+        assert_eq!(pop_sse_line(&mut buf, false), Some(b"data: two".to_vec()));
+        assert_eq!(pop_sse_line(&mut buf, false), None);
+        assert_eq!(pop_sse_line(&mut buf, true), Some(b"".to_vec()));
+        assert!(buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn consume_sse_response_enforces_max_buffer_and_reassembles_multi_tool_calls() {
+        use tokio::io::AsyncWriteExt;
+
+        // 1. Oversized incomplete SSE event fails cleanly without unbounded buffering.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut req_buf).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let payload = vec![b'a'; MAX_SSE_BUFFER_BYTES + 128];
+            let _ = socket.write_all(b"data: ").await;
+            let _ = socket.write_all(&payload).await;
+        });
+
+        let client = build_http_client().unwrap();
+        let resp = client.get(format!("http://{addr}")).send().await.unwrap();
+        assert!(consume_sse_response(resp, Instant::now()).await.is_err());
+
+        // 2. `tool_calls: [null]` is ignored and `index: 0, 1` with `null` fields reassemble cleanly.
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener2.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut req_buf).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            socket
+                .write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[null]}}]}\n\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            socket
+                .write_all(
+                    concat!(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"second_fn\",\"arguments\":null}},{\"index\":0,\"id\":null,\"type\":null,\"function\":{\"name\":\"first_fn\",\"arguments\":\"{\\\"a\\\":\"}}]}}]}\n\n",
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":null,\"type\":null,\"function\":{\"name\":null,\"arguments\":\"1}\"}},{\"index\":1,\"id\":null,\"type\":null,\"function\":{\"name\":null,\"arguments\":\"{\\\"b\\\":2}\"}}]}}]}\n\n",
+                        "data: [DONE]\n\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let resp2 = client.get(format!("http://{addr2}")).send().await.unwrap();
+        let (msg, first_delta_ms) = consume_sse_response(resp2, Instant::now())
+            .await
+            .expect("multi tool call SSE succeeds");
+        assert!(
+            first_delta_ms.is_some_and(|ms| ms >= 20.0),
+            "tool_calls: [null] must not trigger first_delta_ms early: {first_delta_ms:?}"
+        );
+        let tcs = msg["tool_calls"].as_array().unwrap();
+        assert_eq!(tcs.len(), 2);
+        assert_eq!(tcs[0]["id"], "call_stream");
+        assert_eq!(tcs[0]["function"]["name"], "first_fn");
+        assert_eq!(tcs[0]["function"]["arguments"], "{\"a\":1}");
+        assert_eq!(tcs[1]["id"], "call_1");
+        assert_eq!(tcs[1]["function"]["name"], "second_fn");
+        assert_eq!(tcs[1]["function"]["arguments"], "{\"b\":2}");
     }
 }

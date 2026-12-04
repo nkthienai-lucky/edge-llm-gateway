@@ -131,6 +131,7 @@ export interface RoutingContext {
   commercialSafe: boolean;
   estInputTokens: number;
   requiresStructuredOrTools?: boolean;
+  requiresTools?: boolean;
 }
 
 export interface ProviderHealthRow {

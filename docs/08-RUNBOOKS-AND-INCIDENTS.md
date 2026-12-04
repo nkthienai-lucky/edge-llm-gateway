@@ -78,7 +78,7 @@
 - **Xử lý ngay lập tức:**
   1. **Nếu lộ Virtual API Key (`gw_live_...`):** Thu hồi ngay `DELETE /admin/keys/:id` và cấp key mới.
   2. **Nếu lộ `ADMIN_TOKEN` hoặc `KEY_PEPPER`:** Xoay ngay bằng `npx wrangler secret put ADMIN_TOKEN --env production` (nếu xoay `KEY_PEPPER`, bắt buộc thu hồi và cấp lại toàn bộ Virtual Key đang dùng).
-  3. **Nếu lộ Provider Key (`GROQ_API_KEY`, `GEMINI_API_KEY`, `MISTRAL_API_KEY`, `SAMBANOVA_API_KEY`, `OPENROUTER_API_KEY`, `NVIDIA_NIM_API_KEY`, hoặc optional `CEREBRAS_API_KEY`):** Thu hồi tại dashboard của hãng đó, tạo key mới và cập nhật ngay lên cả `staging` và `production` qua `wrangler secret put`.
+  3. **Nếu lộ Provider Key (`GROQ_API_KEY`, `GEMINI_API_KEY`, `MISTRAL_API_KEY`, `SAMBANOVA_API_KEY`, `OPENROUTER_API_KEY`, `NVIDIA_NIM_API_KEY`, `CUSTOM_OPENAI_API_KEY`, `PROXYLLM_API_KEY`, hoặc optional `CEREBRAS_API_KEY`):** Thu hồi tại dashboard của hãng đó, tạo key mới và cập nhật ngay lên cả `staging` và `production` qua `wrangler secret put`.
   4. Ghi nhận sự cố vào `LESSONS.md` (không bao giờ dán giá trị key mới vào file hay chat).
 
 ---

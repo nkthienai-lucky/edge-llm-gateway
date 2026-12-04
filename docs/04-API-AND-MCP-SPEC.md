@@ -39,7 +39,7 @@
 ### 1.3 Response Diagnostic Headers
 Mọi response thành công từ `/v1/chat/completions` đều trả kèm:
 - `X-GW-Request-Id`: UUID v4 dùng đối chiếu trên Langfuse / Grafana / D1 `request_logs`
-- `X-GW-Provider`: `groq` \| `gemini` \| `mistral` \| `sambanova` \| `nvidia-nim` \| `openrouter` \| `workers-ai` \| `cf-byo-lora` \| `modal-vllm` \| `cerebras-opt` \| `cache`
+- `X-GW-Provider`: `groq` \| `gemini` \| `mistral` \| `sambanova` \| `nvidia-nim` \| `openrouter` \| `workers-ai` \| `cf-byo-lora` \| `modal-vllm` \| `cerebras-opt` \| `custom-openai` \| `proxyllm` \| `cache`
 - `X-GW-Model-Used`: tên model thực tế đã phục vụ
 - `X-GW-Cache-Status`: `HIT-L1` \| `HIT-L2` \| `MISS` \| `BYPASS`
 - `X-GW-TTFT-Ms`: thời gian tới token đầu tiên (ms)
@@ -129,16 +129,16 @@ Tuân thủ đặc tả **MCP Streamable HTTP (stateless JSON-RPC 2.0)** — kh�
 
 | Method & Path | Mô tả |
 |---|---|
-| `GET /health` | Public liveness check: `{"status":"ok","region":"asia-southeast1","version":"..."}` |
+| `GET /health` | Public liveness check: `{"status":"ok","region":"asia-southeast1"}` |
 | `GET /admin/overview` | Thống kê 24h: tổng request, cache hit rate L1/L2, p50/p95 TTFT, trạng thái circuit breaker từng provider |
 | `GET /admin/logs` | Truy vấn `request_logs` gần nhất theo bộ lọc (`tenant_id`, `provider`, `status_code`, `limit <= 100`) |
 | `POST /admin/keys` · `GET /admin/keys` · `DELETE /admin/keys/:id` | Tạo (trả raw key **đúng 1 lần duy nhất**), liệt kê theo prefix, thu hồi Virtual API Key |
-| `POST /admin/prompts` · `GET /admin/prompts` | Tạo/cập nhật version prompt mới (hỗ trợ GitOps sync từ `gw-cli`) |
+| `POST /admin/prompts` · `GET /admin/prompts` · `PATCH /admin/prompts/:id` | Tạo version prompt mới (hỗ trợ GitOps sync từ `gw-cli`), liệt kê hoặc bật/tắt `is_active` |
 | `POST /admin/experiments` · `GET /admin/experiments` · `PATCH /admin/experiments/:id` | Liệt kê, tạo hoặc đổi trạng thái (`active`, `paused`, `promoted`, `rolled_back`) cho A/B & Canary |
 | `GET /admin/flywheel/samples` · `PATCH /admin/flywheel/samples/:id` · `GET /admin/flywheel/export` | Duyệt/chỉnh điểm hoặc xuất `flywheel_samples` (đã ẩn PII, có lọc `schema_valid=1` & `judge_score>=0.85`) dạng JSONL/NDJSON cho Rust CLI |
 | `POST /admin/models` · `GET /admin/models` · `PATCH /admin/models/:id` | Liệt kê, đăng ký version Student model (CF BYO-LoRA / Modal `vLLM`) và cập nhật trạng thái promotion |
 | `POST /admin/cache/purge` | Xóa L1 (`exact_cache`) và gọi `VEC.deleteByIds` cho `vector_id` khi `purge_vectorize: true`; hoặc reset Circuit Breaker |
-| `POST /admin/feedback` | Ghi nhận feedback (`score: 0|1` + `expected_json` nếu sai) cho `request_id` → đẩy vào `flywheel_samples` & Langfuse `SCORE_CREATE` |
+| `POST /admin/feedback` | Ghi nhận feedback (`score: 0.0..1.0` + tùy chọn `expected_json`) cho `request_id` → cập nhật/tạo mẫu `flywheel_samples` (chỉ tạo mới khi có `expected_json` hợp lệ) & đẩy Langfuse `SCORE_CREATE` |
 
 ---
 

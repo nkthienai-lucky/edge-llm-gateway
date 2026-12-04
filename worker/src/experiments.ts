@@ -15,7 +15,10 @@ import {
   invokeWorkersAi,
   isWorkersAiProvider,
 } from "./providers";
-import { isProviderConfigured } from "./router";
+import {
+  isPinnedProviderModelAllowed,
+  isProviderConfigured,
+} from "./router";
 import {
   extractJsonSchemaFromResponseFormat,
   validateJsonAgainstSchema,
@@ -199,7 +202,17 @@ export async function resolvePromptAndExperiment(
       variant === "treatment" ? canaryExp.treatment_ref : canaryExp.control_ref;
 
     if (variant === "treatment") {
-      canaryCandidateSpec = parseProviderModelRef(canaryExp.treatment_ref);
+      const parsedCanary = parseProviderModelRef(canaryExp.treatment_ref);
+      if (
+        parsedCanary &&
+        isPinnedProviderModelAllowed(
+          parsedCanary.provider,
+          parsedCanary.model,
+          env,
+        )
+      ) {
+        canaryCandidateSpec = parsedCanary;
+      }
     }
     if (variant === "control" || canaryCandidateSpec !== null) {
       canaryExperiment = {
@@ -224,7 +237,14 @@ export async function resolvePromptAndExperiment(
 
     if (variant === "treatment") {
       const parsedShadow = parseProviderModelRef(shadowExp.treatment_ref);
-      if (parsedShadow) {
+      if (
+        parsedShadow &&
+        isPinnedProviderModelAllowed(
+          parsedShadow.provider,
+          parsedShadow.model,
+          env,
+        )
+      ) {
         shadowCandidateSpec = {
           provider: parsedShadow.provider,
           model: parsedShadow.model,
@@ -304,7 +324,10 @@ export function runShadowExperimentWaitUntil(
   ) {
     return;
   }
-  if (!isProviderConfigured(shadowSpec.provider, env, true)) {
+  if (
+    !isPinnedProviderModelAllowed(shadowSpec.provider, shadowSpec.model, env) ||
+    !isProviderConfigured(shadowSpec.provider, env, true)
+  ) {
     return;
   }
 

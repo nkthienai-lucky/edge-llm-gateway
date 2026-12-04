@@ -23,6 +23,7 @@ import {
   defaultModelForProvider,
   isModalPrewarmEnabled,
   isModalWarm,
+  isPinnedProviderModelAllowed,
   isProviderConfigured,
   isProviderEligible,
   prewarmModalHealthWaitUntil,
@@ -323,19 +324,30 @@ export async function executeChatPipeline(
   let canaryCandidateSpec = resolved.canaryCandidateSpec;
   let canaryExperiment = resolved.canaryExperiment;
   if (canaryCandidateSpec) {
-    healthMap = await loadProviderHealth(env.DB, nowSec);
     if (
-      !isProviderEligible(
+      !isPinnedProviderModelAllowed(
         canaryCandidateSpec.provider,
-        routingCtx,
-        healthMap,
+        canaryCandidateSpec.model,
         env,
-        nowSec,
-        true,
       )
     ) {
       canaryCandidateSpec = null;
       canaryExperiment = null;
+    } else {
+      healthMap = await loadProviderHealth(env.DB, nowSec);
+      if (
+        !isProviderEligible(
+          canaryCandidateSpec.provider,
+          routingCtx,
+          healthMap,
+          env,
+          nowSec,
+          true,
+        )
+      ) {
+        canaryCandidateSpec = null;
+        canaryExperiment = null;
+      }
     }
   }
 
@@ -343,7 +355,12 @@ export async function executeChatPipeline(
   let shadowExperiment = resolved.shadowExperiment;
   if (
     shadowCandidateSpec &&
-    (routingCtx.privacyMode === "strict" ||
+    (!isPinnedProviderModelAllowed(
+      shadowCandidateSpec.provider,
+      shadowCandidateSpec.model,
+      env,
+    ) ||
+      routingCtx.privacyMode === "strict" ||
       (routingCtx.commercialSafe &&
         shadowCandidateSpec.provider === "nvidia-nim") ||
       !isProviderConfigured(shadowCandidateSpec.provider, env, true))
@@ -548,7 +565,7 @@ export async function executeChatPipeline(
       env,
       nowSec,
     );
-    const canaryCandidate: ProviderCandidate | undefined =
+    const rawCanaryCandidate: ProviderCandidate | undefined =
       pipelineOpts?.canaryOverrideCandidate ??
       (canaryCandidateSpec
         ? {
@@ -557,6 +574,15 @@ export async function executeChatPipeline(
             score: 0,
           }
         : undefined);
+    const canaryCandidate =
+      rawCanaryCandidate &&
+      isPinnedProviderModelAllowed(
+        rawCanaryCandidate.provider,
+        rawCanaryCandidate.model,
+        env,
+      )
+        ? rawCanaryCandidate
+        : undefined;
     let hasCanaryCandidate = false;
     if (
       canaryCandidate &&
@@ -573,11 +599,7 @@ export async function executeChatPipeline(
       hasCanaryCandidate = true;
       candidates = [
         canaryCandidate,
-        ...candidates.filter(
-          (c) =>
-            c.provider !== canaryCandidate.provider ||
-            c.model !== canaryCandidate.model,
-        ),
+        ...candidates.filter((c) => c.provider !== canaryCandidate.provider),
       ];
     }
 

@@ -242,6 +242,16 @@ async fn load_test_mixed_distribution_tracks_cache_headers_and_latencies() {
     assert_eq!(cacheable_count, 16);
     assert_eq!(varied_count, 20);
     assert_eq!(schema_count, 4);
+
+    for b in bodies.iter() {
+        if b.get("response_format").is_some() {
+            assert_eq!(b["max_tokens"], 256, "structured_json max_tokens");
+        } else if b.get("temperature").and_then(Value::as_f64) == Some(0.0) {
+            assert_eq!(b["max_tokens"], 64, "cacheable max_tokens");
+        } else {
+            assert_eq!(b["max_tokens"], 128, "varied max_tokens");
+        }
+    }
 }
 
 #[tokio::test]

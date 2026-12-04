@@ -1064,14 +1064,15 @@ describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)
   it("9. parity-tests redactSecrets/redactPiiText/redactPiiJsonValue, masks PII in sessionId/modelUsed, and emits 429 OTLP for /v1/embeddings and /v1/models", async () => {
     const { redactSecrets, redactPiiText, redactPiiJsonValue } = await import("../src/redact");
 
-    // Bearer ~ and trailing } / >, plus Langfuse pk-lf- / sk-lf-
+    // Bearer ~ and trailing } / >, plus Langfuse pk-lf- / sk-lf- and ProxyLLM pxy_
     const secretSample =
-      '{"auth":"Bearer tok~abc123}","hdr":"<Bearer tok~xyz789>","lf":"pk-lf-pub123456 sk-lf-sec123456"}';
+      '{"auth":"Bearer tok~abc123}","hdr":"<Bearer tok~xyz789>","lf":"pk-lf-pub123456 sk-lf-sec123456","pxy":"pxy_secretToken9876"}';
     const scrubbedSecrets = redactSecrets(secretSample);
     expect(scrubbedSecrets).not.toContain("tok~abc123");
     expect(scrubbedSecrets).not.toContain("tok~xyz789");
     expect(scrubbedSecrets).not.toContain("pk-lf-pub123456");
     expect(scrubbedSecrets).not.toContain("sk-lf-sec123456");
+    expect(scrubbedSecrets).not.toContain("pxy_secretToken9876");
     expect(scrubbedSecrets).toContain("Bearer [REDACTED]}");
     expect(scrubbedSecrets).toContain("Bearer [REDACTED]>");
 

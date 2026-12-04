@@ -1527,3 +1527,399 @@ async fn eval_non_streaming_uses_server_ttft_header_while_preserving_wall_ms() {
 
     let _ = std::fs::remove_file(&dataset_path);
 }
+
+type RawSseChunk = (u64, Vec<u8>);
+type RawSseResponse = (String, Vec<RawSseChunk>);
+
+async fn spawn_raw_sse_server(responses: Vec<RawSseResponse>) -> String {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for (head, chunks) in responses {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let _ = read_http_request_body(&mut socket).await;
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.flush().await.unwrap();
+                for (delay_ms, bytes) in chunks {
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    socket.write_all(&bytes).await.unwrap();
+                    socket.flush().await.unwrap();
+                }
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn eval_stream_sse_error_framing_truncation_ttft_tool_calls_and_transport_errors() {
+    let ok_row = json!({
+        "id": "sse_ok_1",
+        "task_type": "json_extract",
+        "messages": [{"role": "user", "content": "Extract ok"}],
+        "json_schema": {
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" }, "abstain": { "type": "boolean" } },
+            "required": ["ok", "abstain"],
+            "additionalProperties": false
+        },
+        "expected_json": { "ok": true, "abstain": false },
+        "should_abstain": false
+    });
+    let abstain_row = json!({
+        "id": "sse_abstain_1",
+        "task_type": "json_extract",
+        "messages": [{"role": "user", "content": "Abstain on missing fields"}],
+        "json_schema": {
+            "type": "object",
+            "properties": { "abstain": { "type": "boolean" } },
+            "required": ["abstain"],
+            "additionalProperties": false
+        },
+        "expected_json": { "abstain": true },
+        "should_abstain": true
+    });
+    let tool_abstain_row = json!({
+        "id": "sse_tool_abstain_1",
+        "task_type": "tool_call",
+        "messages": [{"role": "user", "content": "Missing parameters"}],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": { "type": "object", "properties": { "city": { "type": "string" } }, "required": ["city"] }
+            }
+        }],
+        "should_abstain": true
+    });
+    let tool_row = json!({
+        "id": "sse_tool_multi_1",
+        "task_type": "tool_call",
+        "messages": [{"role": "user", "content": "Weather in Hue"}],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "city": { "type": "string" } },
+                    "required": ["city"],
+                    "additionalProperties": false
+                }
+            }
+        }],
+        "expected_tool_call": {
+            "name": "get_weather",
+            "arguments": { "city": "Hue" }
+        },
+        "should_abstain": false
+    });
+
+    let ok_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-GW-Provider: modal-vllm\r\nConnection: close\r\n\r\n".to_string();
+
+    // 1. SSE "error" event with "choices": [] fails even on should_abstain: true rows
+    let ds_err_choices = temp_path("sse_err_choices", "jsonl");
+    std::fs::write(&ds_err_choices, format!("{abstain_row}\n")).unwrap();
+    let url_err_choices = spawn_raw_sse_server(vec![(
+        ok_head.clone(),
+        vec![(
+            0,
+            b"data: {\"error\":{\"message\":\"upstream failure\"},\"choices\":[]}\n\ndata: [DONE]\n\n".to_vec(),
+        )],
+    )])
+    .await;
+    let out_err_choices = run_eval(&EvalConfig {
+        dataset: ds_err_choices.clone(),
+        limit: None,
+        route: "auto:distilled".to_string(),
+        url: url_err_choices,
+        api_key: "gw_live_test_12345".to_string(),
+        baseline: None,
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.0,
+        min_f1_ratio: 0.90,
+        stream: true,
+        require_provider: None,
+        out_metrics: None,
+    })
+    .await
+    .unwrap();
+    assert!(!out_err_choices.success);
+    let json_err_choices: Value = serde_json::from_str(&out_err_choices.stdout).unwrap();
+    assert_eq!(json_err_choices["errors"], 1);
+    assert_eq!(json_err_choices["passed"], false);
+    let _ = std::fs::remove_file(&ds_err_choices);
+
+    // 2. Multi-line `data:` block in one `\n\n` frame succeeds, `event: error` flat JSON fails,
+    //    and lone `\r` delimited SSE frames succeed.
+    let ds_frames = temp_path("sse_frames", "jsonl");
+    std::fs::write(&ds_frames, format!("{ok_row}\n{ok_row}\n")).unwrap();
+    let url_frames = spawn_raw_sse_server(vec![
+        (
+            ok_head.clone(),
+            vec![(
+                0,
+                concat!(
+                    ": keep-alive comment\n",
+                    "event: message\n",
+                    "data: {\n",
+                    "data:   \"choices\": [{\n",
+                    "data:     \"index\": 0,\n",
+                    "data:     \"delta\": {\"content\": \"{\\\"ok\\\":true,\\\"abstain\\\":false}\"}\n",
+                    "data:   }]\n",
+                    "data: }\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .as_bytes()
+                .to_vec(),
+            )],
+        ),
+        (
+            ok_head.clone(),
+            vec![(
+                0,
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"ok\\\":true,\\\"abstain\\\":false}\"}}]}\r\rdata: [DONE]\r\r".to_vec(),
+            )],
+        ),
+    ])
+    .await;
+    let out_frames = run_eval(&EvalConfig {
+        dataset: ds_frames.clone(),
+        limit: None,
+        route: "auto:distilled".to_string(),
+        url: url_frames,
+        api_key: "gw_live_test_12345".to_string(),
+        baseline: None,
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.0,
+        min_f1_ratio: 0.90,
+        stream: true,
+        require_provider: None,
+        out_metrics: None,
+    })
+    .await
+    .unwrap();
+    assert!(
+        out_frames.success,
+        "expected multi-line and lone-CR frames to pass: {}",
+        out_frames.stderr
+    );
+    let json_frames: Value = serde_json::from_str(&out_frames.stdout).unwrap();
+    assert_eq!(json_frames["schema_pass_rate"], 1.0);
+    assert_eq!(json_frames["errors"], 0);
+    let _ = std::fs::remove_file(&ds_frames);
+
+    // 2b. `event: error` with flat JSON payload (no `"error"` key) fails cleanly.
+    let ds_evt_err = temp_path("sse_evt_err", "jsonl");
+    std::fs::write(&ds_evt_err, format!("{ok_row}\n")).unwrap();
+    let url_evt_err = spawn_raw_sse_server(vec![(
+        ok_head.clone(),
+        vec![(
+            0,
+            b"event: error\ndata: {\"message\":\"upstream overload\"}\n\n".to_vec(),
+        )],
+    )])
+    .await;
+    let out_evt_err = run_eval(&EvalConfig {
+        dataset: ds_evt_err.clone(),
+        limit: None,
+        route: "auto:distilled".to_string(),
+        url: url_evt_err,
+        api_key: "gw_live_test_12345".to_string(),
+        baseline: None,
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.0,
+        min_f1_ratio: 0.90,
+        stream: true,
+        require_provider: None,
+        out_metrics: None,
+    })
+    .await
+    .unwrap();
+    assert!(!out_evt_err.success);
+    let json_evt_err: Value = serde_json::from_str(&out_evt_err.stdout).unwrap();
+    assert_eq!(json_evt_err["errors"], 1);
+    let _ = std::fs::remove_file(&ds_evt_err);
+
+    // 3. Truncated SSE stream missing [DONE] fails (`errors == 1`).
+    let ds_trunc = temp_path("sse_trunc", "jsonl");
+    std::fs::write(&ds_trunc, format!("{ok_row}\n")).unwrap();
+    let url_trunc = spawn_raw_sse_server(vec![(
+        ok_head.clone(),
+        vec![(
+            0,
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"ok\\\":true,\\\"abstain\\\":false}\"}}]}\n\n".to_vec(),
+        )],
+    )])
+    .await;
+    let out_trunc = run_eval(&EvalConfig {
+        dataset: ds_trunc.clone(),
+        limit: None,
+        route: "auto:distilled".to_string(),
+        url: url_trunc,
+        api_key: "gw_live_test_12345".to_string(),
+        baseline: None,
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.0,
+        min_f1_ratio: 0.90,
+        stream: true,
+        require_provider: None,
+        out_metrics: None,
+    })
+    .await
+    .unwrap();
+    assert!(!out_trunc.success);
+    let json_trunc: Value = serde_json::from_str(&out_trunc.stdout).unwrap();
+    assert_eq!(json_trunc["errors"], 1);
+    let _ = std::fs::remove_file(&ds_trunc);
+
+    // 4. --stream prefers client-measured first_delta_ms over X-GW-TTFT-Ms (delayed delta trips gate).
+    let ds_ttft = temp_path("sse_ttft_prio", "jsonl");
+    let tight_baseline = temp_path("sse_ttft_baseline", "json");
+    std::fs::write(&ds_ttft, format!("{ok_row}\n")).unwrap();
+    std::fs::write(
+        &tight_baseline,
+        json!({ "teacher_field_f1": 0.90, "p95_ttft_ms": 20.0 }).to_string(),
+    )
+    .unwrap();
+    let ttft_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-GW-Provider: modal-vllm\r\nX-GW-TTFT-Ms: 4.0\r\nConnection: close\r\n\r\n".to_string();
+    let url_ttft = spawn_raw_sse_server(vec![(
+        ttft_head,
+        vec![
+            (
+                0,
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n".to_vec(),
+            ),
+            (
+                60,
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"ok\\\":true,\\\"abstain\\\":false}\"}}]}\n\ndata: [DONE]\n\n".to_vec(),
+            ),
+        ],
+    )])
+    .await;
+    let out_ttft = run_eval(&EvalConfig {
+        dataset: ds_ttft.clone(),
+        limit: None,
+        route: "auto:distilled".to_string(),
+        url: url_ttft,
+        api_key: "gw_live_test_12345".to_string(),
+        baseline: Some(tight_baseline.clone()),
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.0,
+        min_f1_ratio: 0.90,
+        stream: true,
+        require_provider: None,
+        out_metrics: None,
+    })
+    .await
+    .unwrap();
+    assert!(!out_ttft.success);
+    assert!(out_ttft.stderr.contains("p95_ttft_ms"));
+    let json_ttft: Value = serde_json::from_str(&out_ttft.stdout).unwrap();
+    assert!(json_ttft["p95_ttft_ms"].as_f64().unwrap() >= 50.0);
+    let _ = std::fs::remove_file(&ds_ttft);
+    let _ = std::fs::remove_file(&tight_baseline);
+
+    // 5. `tool_calls: [null]` ignored without phantom tool call, and multiple `tool_calls`
+    //    (`index: 0, 1`) with `null` fields reassembled cleanly.
+    let ds_tcs = temp_path("sse_tcs", "jsonl");
+    std::fs::write(&ds_tcs, format!("{tool_abstain_row}\n{tool_row}\n")).unwrap();
+    let url_tcs = spawn_raw_sse_server(vec![
+        (
+            ok_head.clone(),
+            vec![(
+                0,
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Cannot call tool.\",\"tool_calls\":[null]}}]}\n\ndata: [DONE]\n\n".to_vec(),
+            )],
+        ),
+        (
+            ok_head,
+            vec![(
+                0,
+                concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[null,{\"index\":1,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":null}},{\"index\":0,\"id\":null,\"type\":null,\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":null,\"type\":null,\"function\":{\"name\":null,\"arguments\":\"\\\"Hue\\\"}\"}},{\"index\":1,\"id\":null,\"type\":null,\"function\":{\"name\":null,\"arguments\":\"{\\\"city\\\":\\\"Da Nang\\\"}\"}}]}}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .as_bytes()
+                .to_vec(),
+            )],
+        ),
+    ])
+    .await;
+    let out_tcs = run_eval(&EvalConfig {
+        dataset: ds_tcs.clone(),
+        limit: None,
+        route: "auto:distilled".to_string(),
+        url: url_tcs,
+        api_key: "gw_live_test_12345".to_string(),
+        baseline: None,
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.0,
+        min_f1_ratio: 0.90,
+        stream: true,
+        require_provider: None,
+        out_metrics: None,
+    })
+    .await
+    .unwrap();
+    assert!(
+        out_tcs.success,
+        "expected tool_calls null handling to pass: {}",
+        out_tcs.stderr
+    );
+    let json_tcs: Value = serde_json::from_str(&out_tcs.stdout).unwrap();
+    assert_eq!(json_tcs["schema_pass_rate"], 1.0);
+    assert_eq!(json_tcs["tool_accuracy"], 1.0);
+    assert_eq!(json_tcs["abstention_accuracy"], 1.0);
+    let _ = std::fs::remove_file(&ds_tcs);
+
+    // 6. Transport error under `--require-provider` records `"unknown"`, increments
+    //    `provider_mismatches`, and scrubs PII/keys from serialized stdout summary.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+
+    let pii_dir = std::env::temp_dir().join(format!(
+        "gw_cli_eval_scrub_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let nested_dir = pii_dir.join("gw_live_secret_leak_987654");
+    std::fs::create_dir_all(&nested_dir).unwrap();
+    let ds_transport = nested_dir.join("ds.jsonl");
+    std::fs::write(&ds_transport, format!("{ok_row}\n")).unwrap();
+
+    let out_transport = run_eval(&EvalConfig {
+        dataset: ds_transport,
+        limit: None,
+        route: "auto:distilled".to_string(),
+        url: format!("http://{closed_addr}"),
+        api_key: "gw_live_test_12345".to_string(),
+        baseline: None,
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.0,
+        min_f1_ratio: 0.90,
+        stream: false,
+        require_provider: Some("modal-vllm".to_string()),
+        out_metrics: None,
+    })
+    .await
+    .unwrap();
+    assert!(!out_transport.success);
+    assert!(!out_transport.stdout.contains("gw_live_secret_leak_987654"));
+    assert!(out_transport.stdout.contains("[REDACTED_API_KEY]"));
+    let json_transport: Value = serde_json::from_str(&out_transport.stdout).unwrap();
+    assert_eq!(json_transport["errors"], 1);
+    assert_eq!(json_transport["provider_counts"], json!({ "unknown": 1 }));
+    assert_eq!(json_transport["provider_mismatches"], 1);
+    assert!(out_transport.stderr.contains("provider"));
+    let _ = std::fs::remove_dir_all(&pii_dir);
+}

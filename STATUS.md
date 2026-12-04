@@ -1,36 +1,43 @@
 # STATUS — edge-llm-gateway
 
-Last updated: 2026-12-04 (Hardened M1+M2 deployed & live-verified on Cloudflare Staging `622cc006-f3f7-4e08-a93c-20140d9bc8e6` from `main` code commit `dfc92a0`; M3 planned)
+Last updated: 2026-12-04 (M1 + M2 + M3 implemented, 4-stack verified offline, and live-deployed on Cloudflare Staging `3bfd54fe-015e-48cd-8bb8-f1f8a3856a6a`)
 
-## Current State: M1 + M2 Hardened & Live on Cloudflare Staging (Production & M3–M4 Pending)
+## Current State: M1 + M2 + M3 Implemented & Live on Cloudflare Staging (M4 & Live GPU/Telemetry Credentials Pending)
 
-Core M1 edge gateway plus all M2 capabilities (`worker/` L1/L2 cache, embeddings, JSON schema validator, Prompt Registry & A/B/Canary/Shadow experiments, Stateless Streamable HTTP `POST /mcp`, cache purge; `crates/gw-core`; `crates/gw-cli`; and native Rust `crates/gw-local` Axum server) are implemented, hardened against the 3-agent M1+M2 security/parity audit (`850dfd3` + `dfc92a0`), verified offline (`107/107` Worker, `40/40` Rust), and redeployed live to Cloudflare Staging (`622cc006-f3f7-4e08-a93c-20140d9bc8e6`):
+Core M1 edge gateway, M2 capabilities (2-tier L1/L2 cache, embeddings, JSON schema validator, Prompt Registry/A-B, Stateless Streamable HTTP `POST /mcp`, native Rust `gw-local`), and all M3 modules (Data Flywheel & Model Registry control plane, `X-GW-Session`, 3-target Langfuse + Grafana OTLP telemetry, Modal `vLLM` health prewarm, frozen bilingual `eval/` suite, `training/` QLoRA/BF16-LoRA/DPO/quantization pipelines, `serving/` Modal vLLM + CF BYO-LoRA specs, React 19 Admin Console `ui/` via Wrangler `[assets]`, `ops/grafana-dashboard.json`, and `gw-cli` M3 subcommands) are implemented, verified offline across all 4 stacks, and deployed live to Cloudflare Staging (`3bfd54fe-015e-48cd-8bb8-f1f8a3856a6a`):
 
-- **Cloudflare Staging Deployment (`--env staging`, hardened `dfc92a0`):**
-  - **Worker URL:** `https://edge-llm-gateway-staging.khackho01125.workers.dev` (Version ID `622cc006-f3f7-4e08-a93c-20140d9bc8e6`, `placement: { "region": "gcp:asia-southeast1" }`, cron trigger `0 */6 * * *` -> `scheduled()`).
-  - **D1 Database:** `gw-staging-db` (`fd6a6184-0d24-474c-854c-f7a37d0f0388`, region `APAC`), remote migrations `0001`–`0004` applied (`11` tables, `ten_default` verified). Note: `m2-smoke-prompt@v1` created during M2 staging verification remains in D1 `prompts` (no prompt delete endpoint exists).
-  - **Vectorize Index:** `gw-semantic-cache-staging` (`1024` dimensions, `cosine`), 5 string metadata indexes created (`tenant_id`, `model_group`, `prompt_ref`, `schema_hash`, `experiment_variant`).
-  - **Secrets & Active Providers on Staging:** `ADMIN_TOKEN`, `KEY_PEPPER`, `GEMINI_API_KEY` (`gemini-3.5-flash-lite` via AI Studio OpenAI-compat), and `CUSTOM_OPENAI_API_KEY` (`CUSTOM_OPENAI_BASE_URL=https://api.vilao.ai/v1`, `CUSTOM_OPENAI_MODEL=jpt/gpt-5.6-luna`) configured as Cloudflare staging secrets (local tokens in `.env.staging`, gitignored); `CF_WORKERS_AI_CHAT_MODEL = "@cf/meta/llama-3.1-8b-instruct-fast"` and `CF_EMBEDDING_MODEL = "@cf/qwen/qwen3-embedding-0.6b"` active via `env.AI`.
+- **Cloudflare Staging Deployment (`--env staging`, M3):**
+  - **Worker URL:** `https://edge-llm-gateway-staging.khackho01125.workers.dev` (Version ID `3bfd54fe-015e-48cd-8bb8-f1f8a3856a6a`, `placement: { "region": "gcp:asia-southeast1" }`, cron trigger `0 */6 * * *` -> `scheduled()`).
+  - **Admin Console SPA (`/`):** Served directly from `ui/dist` via Wrangler `[assets]` (`not_found_handling: "single-page-application"`, `run_worker_first` for `/v1/*`, `/mcp`, `/sse`, `/admin/*`, `/health`).
+  - **D1 Database:** `gw-staging-db` (`fd6a6184-0d24-474c-854c-f7a37d0f0388`, region `APAC`), remote migrations `0001`–`0005` applied (`0005_m3_flywheel_registry.sql` added `abstention_accuracy` and `teacher_field_f1` to `model_versions`). Note: `m2-smoke-prompt@v1` created during M2 staging verification remains in D1 `prompts` (can now be deactivated via `PATCH /admin/prompts/:id` `{ "is_active": false }`).
+  - **Vectorize Index:** `gw-semantic-cache-staging` (`1024` dimensions, `cosine`), 5 string metadata indexes (`tenant_id`, `model_group`, `prompt_ref`, `schema_hash`, `experiment_variant`).
+  - **Secrets & Active Providers on Staging:** `ADMIN_TOKEN`, `KEY_PEPPER`, `GEMINI_API_KEY` (`gemini-3.5-flash-lite`), and `CUSTOM_OPENAI_API_KEY` (`https://api.vilao.ai/v1`, `jpt/gpt-5.6-luna`) configured as Cloudflare staging secrets; `CF_WORKERS_AI_CHAT_MODEL = "@cf/meta/llama-3.1-8b-instruct-fast"` and `CF_EMBEDDING_MODEL = "@cf/qwen/qwen3-embedding-0.6b"` active via `env.AI`.
 - **Cloudflare Worker (`worker/`):**
-  - **M1 Core:** Fail-closed `503 service_misconfigured` & `401`-before-`404`/`405`, HMAC-SHA256 Virtual Keys (`/admin/keys`), atomic conditional D1 RPM/RPD/TPM/shadow-budget rate limiting (zero RPD burn on `429`), Late-2026 tiered router + atomic SQL `provider_health`, OpenAI-normalized JSON/SSE pass-through & failover with SSRF/`redirect: "error"`/4 MiB cap/secret redaction, `ctx.waitUntil` telemetry, `GET /v1/models`, `GET /admin/overview`, `GET /admin/logs`, and bounded `scheduled()` cron retention.
-  - **M2 Features:** `POST /v1/embeddings` (`embeddings.ts`), L1 Exact Cache in D1/Upstash (`cache.ts`), L2 Vectorize Semantic Cache (`semantic-cache.ts`, cosine `>= 0.96`, single-turn `>= 16` chars, isolated by `tenant_id`/`model_group`/`prompt_ref`/`schema_hash`/`experiment_variant`), JSON Schema validator (`schema-check.ts`), Prompt Registry + deterministic FNV-1a A/B & Canary/Shadow experiments (`prompts.ts`, `experiments.ts`, `admin-prompts.ts`), `POST /admin/cache/purge` with chunked Vectorize `deleteByIds` (`admin-cache.ts`), and Stateless Streamable HTTP `POST /mcp` (`mcp.ts`; `GET /sse` returns `410 Gone`).
+  - **M1–M2 Core:** Fail-closed `503`/`401`-before-`404`/`405`, HMAC-SHA256 Virtual Keys, atomic conditional D1 RPM/RPD/TPM/shadow-budget rate limiting, Late-2026 Smart Router + atomic `provider_health`, OpenAI-normalized JSON/SSE pass-through & failover, `POST /v1/embeddings`, L1 Exact Cache + L2 Vectorize Semantic Cache, JSON Schema validator, Prompt Registry + A/B/Canary/Shadow, `POST /admin/cache/purge`, and Stateless `POST /mcp`.
+  - **M3 Additions:** `PATCH /admin/prompts/:id` (immutable template, `is_active` toggle only), `/admin/flywheel/samples`, `PATCH /admin/flywheel/samples/:id`, `GET /admin/flywheel/export` (PII-scrubbed NDJSON), `POST /admin/feedback`, `GET / POST /admin/models`, `PATCH /admin/models/:id` (Promotion Gate enforcing `schema_pass_rate >= 0.95`, `field_f1 >= 0.90 * teacher_field_f1`, `abstention_accuracy >= 0.90`, `p95_ttft_ms <= 2000`), `X-GW-Session` validation, `ctx.waitUntil` Langfuse Batch Ingestion + Grafana OTLP HTTP/JSON (`llmops.ts`), and `auto:distilled` / `explicit` Modal health prewarm (`router.ts`).
 - **Rust Workspace (`crates/`):**
-  - `gw-core`: NFC + deterministic JSON canonical cache key SHA-256 (`test-vectors/canonical-cache-vectors.json` parity with `worker/src/canonical.ts`) and Vietnamese-safe PII scrubber.
-  - `gw-cli`: Pure-`rustls` CLI (`health`, `key create`, `prompt push`, `prompt list`, `cache purge`, `mcp-smoke`, `burst-test`) with zero `openssl-sys` or `native-tls` dependencies in `Cargo.lock`.
-  - `gw-local`: Offline-capable native Rust Axum gateway server backed by bundled SQLite (`LOCAL_MOCK_UPSTREAM`, Ollama, or `llama-server`), supporting `/health`, `/v1/models`, `/v1/chat/completions` (JSON + SSE + L1 exact cache), `/mcp` (`GET /mcp` -> `405`, `GET /sse` -> `410`), and `/admin/{keys,keys/:id,overview,logs,prompts,cache/purge}` with atomic SQLite rate limiting.
+  - `gw-core`: Canonical NFC/JSON SHA-256 + Vietnamese-safe PII/API-key scrubber (`test-vectors/canonical-cache-vectors.json` parity).
+  - `gw-cli`: Pure-`rustls` CLI with M1–M2 (`health`, `key create`, `prompt push`, `prompt list`, `cache purge`, `mcp-smoke`, `burst-test`) and M3 (`eval`, `flywheel export`, `flywheel score`, `model register`, `model promote`) subcommands.
+  - `gw-local`: Offline-capable native Rust Axum gateway server backed by SQLite (`LOCAL_MOCK_UPSTREAM`, Ollama, or `llama-server`).
+- **Eval, Python Training/Serving, UI & Ops (`eval/`, `training/`, `serving/`, `ui/`, `ops/`):**
+  - `eval/`: Frozen bilingual VN/EN datasets (`dev.jsonl` `64` rows, `held_out.jsonl` `44` rows, `baseline.json`, `SHA256SUMS`).
+  - `training/`: Python 3.14 stdlib-compatible `gw-train` (`synth_teacher.py` with leakage guard against `held_out.jsonl`, `train_qlora_local.py` for RTX 5060 `8 GB`, `train_modal_bf16_dpo.py` for Modal L4 `24 GB` & Track C CF BYO-LoRA, `quant_benchmark.py` for NVFP4/GGUF/AWQ/FP8 evaluation).
+  - `serving/`: `modal_vllm.py` (`vLLM V1 + --enable-lora + --enable-sleep-mode + XGrammar + GPU Memory Snapshots` + local `1.5s` `/health` probe) and `cf_byo_lora_upload.py` (unquantized `r <= 32`, `< 300 MiB`, `model_type` validator + Cloudflare Workers AI upload).
+  - `ui/` & `ops/`: React 19 + Vite Admin Console (`Overview`, `ControlPlane`, `LogsFeedback`, `FlywheelModels`, `sessionStorage`-only `ADMIN_TOKEN`) and `ops/grafana-dashboard.json` (`15` panels across 5 row groups).
 
 ## Verified Measurements & Test Results (Checked 2026-12-04)
 
 | Check | Result | Observed Details |
 |---|---|---|
-| **Worker Unit/Integration (`cd worker && npm test`)** | **PASS (`11` files, `107/107` tests)** | `canonical.test.ts` (4), `health-and-gate.test.ts` (7), `ratelimit.test.ts` (7), `auth-keys.test.ts` (6), `router-breaker.test.ts` (23), `chat-stream-failover.test.ts` (25), `embeddings-and-schema.test.ts` (6), `l1-cache-and-purge.test.ts` (8), `l2-semantic-cache.test.ts` (6), `prompts-and-experiments.test.ts` (10), `mcp.test.ts` (5) via `vitest-pool-workers` |
+| **Worker Unit/Integration (`cd worker && npm test`)** | **PASS (`14` files, `129/129` tests)** | Includes M1–M2 (`107`) + M3 `flywheel-and-models.test.ts` (8), `llmops-telemetry.test.ts` (8), `modal-prewarm.test.ts` (6) via `vitest-pool-workers` |
 | **Worker Typecheck (`cd worker && npm run typecheck`)** | **PASS (`0` errors)** | `tsc --noEmit -p tsconfig.json` |
-| **Staging Deploy & Dry-Run (`npx wrangler deploy --env staging`)** | **PASS** | Uploaded `224.03 KiB` raw / `48.64 KiB` gzip (`dist/index.js`: `229,411` B raw / `49,653` B gzipped via `gzip -c`), `Version ID: 622cc006-f3f7-4e08-a93c-20140d9bc8e6`, `~1.55%` of Cloudflare Free `3 MiB` (`3,145,728` B) limit |
-| **Rust Format & Lint (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`)** | **PASS (`0` warnings)** | `gw-core`, `gw-cli`, and `gw-local` clean |
-| **Rust Tests (`cargo test --workspace`)** | **PASS (`40/40` tests)** | `gw-cli` unit (`4` + `3`), `gw-cli` integration (`burst_test` `4` + `control_test` `6`), `gw-core` (`6`), `gw-local` unit (`4`) + integration (`13`) |
-| **TLS Dependency Gate (`! grep -qE "openssl-sys\|native-tls" Cargo.lock`)** | **PASS (`0` matches)** | Pure `rustls` verified |
-| **Local `gw-local` Live E2E (`127.0.0.1:18788`, `LOCAL_MOCK_UPSTREAM=true`, M2 baseline snapshot)** | **PASS (exit `0`)** | Ran prior to final offline hardening fixes (`dfc92a0`; hardened `gw-local` behaviors verified by `13` Rust integration tests): `gw-cli health` -> `200 {"region":"local","status":"ok"}`; `POST /v1/chat/completions` (`temperature: 0`, `stream: false`) #1 `200` `X-GW-Cache-Status: MISS` (`X-GW-Provider: local-mock`) -> #2 `200` `X-GW-Cache-Status: HIT-L1` (`X-GW-Provider: cache`); `gw-cli mcp-smoke` -> `PASS` (`initialize=ok`, `initialized=202`, `tools/list=4/4`, `gateway_provider_status=ok`, `providers=1`); `gw-cli burst-test --count 15 --expect-allowed 5 --path /v1/models --method GET` -> `PASS` (`ok=5`, `429=10`, `other_errors=0`, `p50=3.98ms`, `p95=4.66ms`) |
-| **Live Cloudflare Staging M2 E2E (`https://edge-llm-gateway-staging.khackho01125.workers.dev`)** | **PASS (exit `0`)** | Verified live on hardened `622cc006-f3f7-4e08-a93c-20140d9bc8e6`: `gw-cli health` -> `200 {"status":"ok","region":"asia-southeast1"}`; `POST /v1/embeddings` (`@cf/qwen/qwen3-embedding-0.6b`) -> `200` (`dims=1024`, `total_tokens=13`); `POST /v1/chat/completions` (`workers-ai:@cf/meta/llama-3.1-8b-instruct-fast`, `temperature: 0`, `stream: false`) #1 `200` `X-GW-Cache-Status: MISS` (`X-GW-Provider: workers-ai`) -> #2 `200` `X-GW-Cache-Status: HIT-L1` (`X-GW-Provider: cache`); `gw-cli mcp-smoke` -> `PASS` (`initialize=ok`, `initialized=202`, `tools/list=4/4`, `gateway_provider_status=ok`, `providers=11`); `gw-cli cache purge --vectorize` -> `purged_rows=1, purged_vectors=1`; `DELETE /admin/keys/...` -> `200` + subsequent `GET /v1/models` -> `401` (prior snapshot `ed96072b-d904-4ba5-bb18-dad7a09268a9` also verified `POST /admin/prompts` -> `201` + `X-GW-Prompt: m2-smoke-prompt` -> `200` and Vectorize `purged_vectors=3`) |
+| **UI Tests & Build (`cd ui && npm test && npm run build`)** | **PASS (`4/4` tests, `0` TS errors)** | `src/App.test.tsx` (4); Vite build -> `ui/dist` (`276,470` B total: `index.html` `0.59 kB`, CSS `5.22 kB`, JS `270.66 kB`) |
+| **Eval Checksums & Grafana JSON** | **PASS** | `cd eval && sha256sum -c SHA256SUMS` (`dev.jsonl: OK`, `held_out.jsonl: OK`); `ops/grafana-dashboard.json` valid JSON (`15` panels) |
+| **Staging Dry-Run & Live Deploy (`npx wrangler deploy --env staging`)** | **PASS** | `Read 4 files` from `ui/dist` (`3` uploaded); Total Upload `284.94 KiB` / gzip `60.33 KiB`; `dist/index.js`: `291,778` B raw / `61,583` B gzipped via `gzip -c` (`~1.96%` of Cloudflare Free `3 MiB` limit); `0005_m3_flywheel_registry.sql` applied (`3` cmds in `1.13ms`); `Version ID: 3bfd54fe-015e-48cd-8bb8-f1f8a3856a6a` |
+| **Rust Format, Lint & TLS Gate** | **PASS (`0` warnings, `0` OpenSSL)** | `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `! grep -qE "openssl-sys\|native-tls" Cargo.lock` |
+| **Rust Workspace Tests (`cargo test --workspace`)** | **PASS (`48/48` tests)** | `gw-cli` unit (`4` + `3`), `gw-cli` integration (`burst_test` `4` + `control_test` `7` + `eval_test` `6`), `gw-core` (`6`), `gw-local` unit (`4`) + integration (`14`) |
+| **Python Suites (`training/` + `serving/`)** | **PASS (`28/28` tests)** | `training/tests`: `19/19` (`test_quant_benchmark.py` `5` + `test_training_pipeline.py` `14`) in `3.473s`; `serving/tests`: `9/9` (`test_serving_specs.py`) in `0.154s` |
+| **Live Cloudflare Staging M3 E2E (`https://edge-llm-gateway-staging.khackho01125.workers.dev`)** | **PASS (verified & cleaned up)** | `GET /` -> `200 text/html` (`594` B, SPA title verified); `GET /health` -> `200 {"status":"ok","region":"asia-southeast1"}`; `POST /v1/chat/completions` (`X-GW-Session: m3-smoke-session`) -> `200` (`gemini-3.5-flash-lite`, `837ms`); `gw-cli eval --limit 5 --route auto:fastest --baseline eval/baseline.json` -> `sample_count=5`, `schema_pass_rate=1.0`, `field_f1=0.9464`, `tool_accuracy=1.0`, `abstention_accuracy=1.0`, `errors=0`, `p50=2200.15ms`, `p95=2588.8ms` (exited `1` as expected on E2E latency > `1440ms` baseline max); `POST /admin/feedback` -> `200` (`judge_score=0.94`); `gw-cli flywheel export --min-score 0.85` -> `exported=1` scrubbed NDJSON; `gw-cli model register` (`m3-smoke-gate-test`, `schema_pass_rate=0.80`) -> `201`, followed by `gw-cli model promote --target canary --baseline eval/baseline.json` -> rejected with `HTTP 400` (`exit=1`); cleanup verified (`DELETE /admin/keys/...` -> `200`, `GET /v1/models` -> `401`, `cache purge --vectorize` -> `purged_rows=6, purged_vectors=6`, D1 temp rows deleted) |
 
 ## Verified Local Environment & Hardware (Checked 2026-12-03)
 
@@ -39,42 +46,41 @@ Core M1 edge gateway plus all M2 capabilities (`worker/` L1/L2 cache, embeddings
 | **GPU** | `NVIDIA GeForce RTX 5060` (`8,151 MiB` VRAM, Blackwell `sm_120`, CUDA `13.3`) | QLoRA 4-bit `Qwen3.5-4B` (`~5–6 GB` VRAM), inference `NVFP4` / `Dynamic 2.0 GGUF`, hybrid `--n-cpu-moe` cho `Inkling-2-Mini-GSQ-RCO` / `Qwen3.6-35B-A3B` |
 | **CPU / RAM / Disk** | `Intel Core i7-10700` (`8C/16T`), `23 GiB` RAM (`12 GiB` available), `767 GB` trống | Đủ giữ MoE experts + `0.93 GB` BF16 embedding cho `llama-server b12611+` và chạy `gw-local` Axum |
 | **Rust Toolchain** | `rustc 1.100.0`, `cargo 1.100.0`, target `wasm32-unknown-unknown`, `worker-build 0.9.0` | Không có `libssl-dev` / `sudo` trong WSL → bắt buộc dùng `rustls` |
-| **Node / Python** | `node v22.23.5`, `npm 10.9.9`, `python3` | Đủ chạy Worker TS, React UI, Vitest, và training pipeline |
+| **Node / Python** | `node v22.23.5`, `npm 10.9.9`, `python3` (`3.14`) | Đủ chạy Worker TS, React UI, Vitest, và stdlib `unittest` training/serving suites |
 
 ## Open / Unverified
 
-- **Remaining Free-Tier Provider Secrets & Production Provisioning:** `GROQ_API_KEY`, `MISTRAL_API_KEY`, `SAMBANOVA_API_KEY`, `OPENROUTER_API_KEY`, and optional `NVIDIA_NIM_API_KEY` are not yet added to `staging`; `production` still holds `production-placeholder-database-id` in `worker/wrangler.jsonc`.
-- **Live L2 `HIT-L2` Settling, Edge CPU ms & Cron Schedule Runtime:** Live staging verified L2 Vectorize upserts (`purged_vectors=3` on `cache purge --vectorize`), while an immediate 5-second paraphrase returned `MISS` because Vectorize async indexing takes ~1–2 minutes to become queryable; live `HIT-L2` after index settling, Cloudflare PoP `asia-southeast1` per-request CPU ms, and real 6-hour cron execution (`scheduled()`) await longer-window live observation.
-- **Prompt Deactivation/Delete Admin Endpoint:** `POST /admin/prompts` creates immutable versions and `GET /admin/prompts` lists them, but no `PATCH`/`DELETE /admin/prompts` route exists yet (so `m2-smoke-prompt@v1` remains active on staging).
-- **M3–M4 Components:** `eval/`, `training/`, `ui/`, `ops/`, and `.github/workflows/` (Data Flywheel Curator, QLoRA/BF16-LoRA/DPO, `NVFP4`/`GGUF`/`AWQ`, CF BYO-LoRA + Modal `vLLM + XGrammar + GPU Snapshots`, Langfuse + Grafana OTLP, Admin UI, and GitHub Actions Eval Gate) are not yet implemented.
+- **Real GPU Training & Quantization Run (Local RTX 5060 & Modal L4):** `training/` scripts and `serving/` Modal/CF BYO-LoRA specs passed offline unit tests (`28/28`) and dry-run spec checks, but actual local RTX 5060 QLoRA/GGUF weights training (`Qwen3.5-4B`) and real `Inkling-2-Mini-GSQ-RCO` / `Qwen3.6` teacher synthesis have not been executed on live GPU weights yet.
+- **Live Modal `vllm serve` GPU Container & CF BYO-LoRA Adapter Deploy:** `MODAL_VLLM_BASE_URL`, `MODAL_VLLM_AUTH_TOKEN`, `CF_BYO_LORA_ID`, `CF_ACCOUNT_ID`, and `CF_API_TOKEN` are not yet provisioned on staging, so live Modal `~12s` GPU Memory Snapshot wakeups and live `0 ms` BYO-LoRA inference remain unverified end-to-end.
+- **Live Langfuse Cloud & Grafana Cloud Ingestion:** `llmops.ts` 3-target telemetry passed offline Worker tests (`8/8`), but live `LANGFUSE_PUBLIC_KEY`/`LANGFUSE_SECRET_KEY` and `GRAFANA_INSTANCE_ID`/`GRAFANA_API_TOKEN` secrets are not yet configured on staging, so live ingestion into Langfuse/Grafana Cloud awaits credentials.
+- **M4 Production Provisioning & CI/CD:** `.github/workflows/`, `ops/` k6 scripts & alert rules, `production` D1/Vectorize IDs in `worker/wrangler.jsonc` (`production-placeholder-database-id`), remaining free-tier provider secrets (`GROQ_API_KEY`, `MISTRAL_API_KEY`, `SAMBANOVA_API_KEY`, `OPENROUTER_API_KEY`, `NVIDIA_NIM_API_KEY`), settled L2 `HIT-L2` timing, and 6h cron runtime verification remain pending for M4.
 
 ## How to Re-test & Dry-Run Locally
 
 ```bash
-# 1. Worker tests, typecheck, and staging bundle dry-run
+# 1. Build UI (required before Worker [assets] dry-run/deploy) & verify eval + Grafana JSON
+cd ui && npm test && npm run build && cd ..
+(cd eval && sha256sum -c SHA256SUMS)
+python3 -c 'import json; json.load(open("ops/grafana-dashboard.json"))'
+
+# 2. Worker tests, typecheck, and staging bundle dry-run
 cd worker
 npm test && npm run typecheck
 npx wrangler deploy --dry-run --env staging --outdir dist
 wc -c dist/index.js && gzip -c dist/index.js | wc -c
+rm -rf dist
 
-# 2. Rust formatting, lint, tests, and OpenSSL exclusion
+# 3. Rust formatting, lint, workspace tests, and pure-rustls check
 cd ..
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ! grep -qE "openssl-sys|native-tls" Cargo.lock
 
-# 3. Local native gw-local server + gw-cli M2 smoke & burst test
-TMP_DB=$(mktemp /tmp/gw-local-smoke.XXXXXX.db)
-LOCAL_MOCK_UPSTREAM=true ADMIN_TOKEN=local-m2-admin-token KEY_PEPPER=local-m2-pepper-0123456789abcdef \
-  cargo run -p gw-local -- --listen 127.0.0.1:18788 --sqlite-path "$TMP_DB"
-# (In another shell)
-cargo run -p gw-cli -- health --url http://127.0.0.1:18788
-RAW_KEY=$(cargo run -q -p gw-cli -- key create --url http://127.0.0.1:18788 --admin-token local-m2-admin-token --name m2-smoke --rpm 20 --rpd 500 --allowed-routes auto:fastest,explicit | python3 -c 'import sys,json; print(json.load(sys.stdin)["raw_key"])')
-cargo run -p gw-cli -- mcp-smoke --url http://127.0.0.1:18788 --api-key "$RAW_KEY"
-BURST_KEY=$(cargo run -q -p gw-cli -- key create --url http://127.0.0.1:18788 --admin-token local-m2-admin-token --name m2-burst --rpm 5 --rpd 500 --allowed-routes auto:fastest,explicit | python3 -c 'import sys,json; print(json.load(sys.stdin)["raw_key"])')
-cargo run -p gw-cli -- burst-test --url http://127.0.0.1:18788 --api-key "$BURST_KEY" --count 15 --expect-allowed 5 --path /v1/models --method GET
+# 4. Python training & serving unittest suites
+PYTHONPATH=training/src python3 -B -m unittest discover -s training/tests -v
+PYTHONPATH=serving python3 -B -m unittest discover -s serving/tests -v
 
-# 4. Apply remote migrations & redeploy Cloudflare Staging (requires CLOUDFLARE_API_TOKEN)
+# 5. Apply remote migrations & redeploy Cloudflare Staging (requires ui/dist built & Wrangler auth)
 cd worker
 npx wrangler d1 migrations apply DB --remote --env staging
 npx wrangler deploy --env staging
@@ -82,5 +88,4 @@ npx wrangler deploy --env staging
 
 ## Ranked Next Steps
 
-1. **M3 — Flywheel, QLoRA/DPO, Quantization, Serving & LLMOps:** Build frozen bilingual/Vietnamese JSON & Tool datasets (`eval/`), run domain distillation/quantization benchmarks (`training/` on RTX 5060 & Modal L4), deploy BYO-LoRA / Modal `vLLM --enable-lora`, and integrate Langfuse + Grafana OTLP + Admin UI (`ui/`).
-2. **M4 — Production Hardening & CI/CD:** Provision Cloudflare `production` D1/Vectorize bindings and free-tier provider secrets, verify settled Vectorize `HIT-L2`, measure live PoP `asia-southeast1` CPU/TTFT, enable GitHub Actions Eval Gate (`.github/workflows/`), run k6/Rust load tests (`ops/`), and drill Runbooks.
+1. **M4 — Production Hardening, CI/CD & Live GPU/Telemetry Credentials:** Provision Cloudflare `production` D1/Vectorize bindings and free-tier teacher + Langfuse/Grafana Cloud secrets, execute real RTX 5060 QLoRA + Modal L4 BF16-LoRA/DPO + `vllm serve` GPU Snapshot & CF BYO-LoRA runs, add `.github/workflows/` CI/Eval Regression Gate and `ops/` k6 load tests + alert rules, and drill Runbooks (`docs/08`).

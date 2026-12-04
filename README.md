@@ -47,9 +47,9 @@ flowchart LR
 
 ---
 
-## Cấu trúc Repository (M1–M2 Implemented; M3–M4 Planned)
+## Cấu trúc Repository (M1–M3 Implemented; M4 Planned)
 
-> **Trạng thái hiện tại:** **M1 — Core Edge Gateway** và **M2 — 2-Tier Cache, Prompt Registry/A-B, Stateless MCP & Local `gw-local`** đã hoàn tất (`worker/`, `crates/gw-core`, `crates/gw-cli`, `crates/gw-local`, `test-vectors/`). Các thành phần M3–M4 (`ui/`, `training/`, `eval/`, `ops/`, `.github/workflows/`) đang ở trạng thái planned theo lộ trình bên dưới.
+> **Trạng thái hiện tại:** **M1 — Core Edge Gateway**, **M2 — 2-Tier Cache, Prompt Registry/A-B, Stateless MCP & Local `gw-local`**, và **M3 — Data Flywheel, QLoRA/BF16-LoRA/DPO, Quantization, Dual Serving, Eval Gate & LLMOps UI** đã hoàn tất (`worker/`, `crates/`, `eval/`, `training/`, `serving/`, `ui/`, `ops/grafana-dashboard.json`). M4 (`.github/workflows/`, k6/load test hardening & Cloudflare production provisioning) đang ở trạng thái planned.
 
 ```text
 edge-llm-gateway/
@@ -58,8 +58,8 @@ edge-llm-gateway/
 ├── LESSONS.md
 ├── .env.example
 ├── .gitignore
-├── Cargo.toml                           # [M1-M2] Rust workspace (gw-core, gw-cli, gw-local)
-├── docs/                                # Tài liệu chuẩn production (Phase 0 — ĐÃ CÓ)
+├── Cargo.toml                           # [M1-M3] Rust workspace (gw-core, gw-cli, gw-local)
+├── docs/                                # Tài liệu chuẩn production (Phase 0)
 │   ├── 01-PRD-AND-SCOPE.md
 │   ├── 02-ARCHITECTURE.md
 │   ├── 03-DATA-MODEL.md
@@ -70,53 +70,65 @@ edge-llm-gateway/
 │   ├── 08-RUNBOOKS-AND-INCIDENTS.md
 │   ├── 09-MODEL-AND-HARDWARE-RESEARCH.md
 │   └── adr/                             # Architecture Decision Records (ADR-001..006)
-├── test-vectors/                        # [M1] Shared cross-language canonical SHA-256 vectors (ĐÃ CÓ)
-├── worker/                              # [M1-M2] Edge Hot Path (TypeScript / Cloudflare Workers — ĐÃ CÓ)
-│   ├── migrations/                      #   D1 SQLite migrations (0001..0004)
+├── test-vectors/                        # [M1] Shared cross-language canonical SHA-256 vectors
+├── worker/                              # [M1-M3] Edge Hot Path (TypeScript / Cloudflare Workers + [assets])
+│   ├── migrations/                      #   D1 SQLite migrations (0001..0005)
 │   └── src/
-│       ├── index.ts                     #   Entrypoint, fail-closed auth gates, scheduled() cron
+│       ├── index.ts                     #   Entrypoint, fail-closed auth gates, scheduled() cron, SPA asset routing
 │       ├── auth.ts / admin-keys.ts      #   HMAC-SHA256 Virtual Keys & /admin/keys CRUD
 │       ├── ratelimit.ts                 #   Atomic D1 RPM/RPD/TPM/shadow rate limiting
-│       ├── router.ts / providers.ts     #   Late-2026 Smart Router & upstream adapters
+│       ├── router.ts / providers.ts     #   Late-2026 Smart Router, Modal health prewarm & upstream adapters
 │       ├── circuit-breaker.ts           #   Atomic D1 provider_health & monotonic OPEN cooldowns
-│       ├── chat.ts / stream.ts          #   /v1/chat/completions, SSE pass-through, /admin/overview, /admin/logs
-│       ├── canonical.ts / errors.ts     #   NFC/JSON canonical SHA-256 & standard error envelope
-│       ├── telemetry.ts / types.ts      #   ctx.waitUntil D1 rollups & shared TypeScript types
+│       ├── chat.ts / stream.ts          #   /v1/chat/completions, X-GW-Session, SSE pass-through, /admin/overview, /admin/logs
+│       ├── canonical.ts / redact.ts     #   NFC/JSON canonical SHA-256 & unified PII/secret redaction
+│       ├── telemetry.ts / llmops.ts     #   ctx.waitUntil D1 rollups, Langfuse Batch Ingestion & Grafana OTLP HTTP/JSON
 │       ├── schema-check.ts              #   [M2] JSON Schema draft validator for structured outputs
 │       ├── embeddings.ts                #   [M2] POST /v1/embeddings (@cf/qwen/qwen3-embedding-0.6b 1024d)
 │       ├── cache.ts / semantic-cache.ts #   [M2] L1 Exact Cache (D1/Upstash) + L2 Vectorize Semantic Cache
 │       ├── prompts.ts / experiments.ts  #   [M2] Prompt Registry lookup, X-GW-Prompt & deterministic A/B/Canary
-│       ├── admin-prompts.ts             #   [M2] /admin/prompts & /admin/experiments* management
+│       ├── admin-prompts.ts             #   [M2-M3] /admin/prompts, PATCH /admin/prompts/:id & /admin/experiments*
 │       ├── admin-cache.ts               #   [M2] POST /admin/cache/purge & chunked Vectorize purge
+│       ├── admin-flywheel.ts            #   [M3] /admin/flywheel/*, /admin/feedback & /admin/models* promotion gate
 │       └── mcp.ts                       #   [M2] Stateless Streamable HTTP JSON-RPC 2.0 POST /mcp
 ├── crates/                              # [M1-M3] Rust Workspace (pure rustls, zero openssl-sys)
-│   ├── gw-core/                         #   [M1] Canonical NFC/JSON hash, VN-safe PII scrub (ĐÃ CÓ)
-│   ├── gw-cli/                          #   [M1-M2] health, key create, prompt push/list, cache purge, mcp-smoke, burst-test (ĐÃ CÓ)
-│   └── gw-local/                        #   [M2] Local native Axum server (SQLite + Ollama/llama-server/mock) (ĐÃ CÓ)
-├── ui/                                  # [M3 Planned] Admin Console (React + Vite + TypeScript)
-├── training/                            # [M3 Planned] QLoRA/BF16-LoRA/DPO + NVFP4/GGUF/AWQ + Modal vLLM
-├── eval/                                # [M2-M3 Planned] Frozen Vietnamese/bilingual JSON & Tool datasets
-├── ops/                                 # [M3-M4 Planned] Grafana dashboard JSON, alerts, k6 scripts
+│   ├── gw-core/                         #   [M1] Canonical NFC/JSON hash, VN-safe PII scrub
+│   ├── gw-cli/                          #   [M1-M3] health, key, prompt, cache, mcp-smoke, burst-test, eval, flywheel, model
+│   └── gw-local/                        #   [M2] Local native Axum server (SQLite + Ollama/llama-server/mock)
+├── eval/                                # [M3] Frozen bilingual VN/EN datasets (`dev.jsonl`, `held_out.jsonl`, `baseline.json`, `SHA256SUMS`)
+├── training/                            # [M3] Python `gw-train` (`synth_teacher.py`, `train_qlora_local.py`, `train_modal_bf16_dpo.py`, `quant_benchmark.py`)
+├── serving/                             # [M3] Python `gw-serving` (`modal_vllm.py` for vLLM V1+XGrammar+Snapshots, `cf_byo_lora_upload.py`)
+├── ui/                                  # [M3] Admin Console (React 19 + Vite + TypeScript, served via Wrangler `[assets]` -> `ui/dist`)
+├── ops/                                 # [M3-M4] `grafana-dashboard.json` (alerts & k6 scripts M4 Planned)
 └── .github/workflows/                   # [M4 Planned] CI/CD + Eval Regression Gate
 ```
 
-### API Endpoints & `gw-cli` Commands (M1 + M2)
+### API Endpoints & `gw-cli` Commands (M1–M3)
 
+- **Admin Console SPA (`/` & client routes):** Served từ `ui/dist` qua Cloudflare Wrangler `[assets]` (`not_found_handling: "single-page-application"`, `run_worker_first` cho `/v1/*`, `/mcp`, `/sse`, `/admin/*`, `/health`).
 - **Data Plane (`/v1/*` & `/mcp`, yêu cầu Virtual Key + atomic rate limit):**
-  - `GET /health` — Kiểm tra trạng thái gateway (`200 { status: "ok" }`, không cần key).
+  - `GET /health` — Kiểm tra trạng thái gateway (`200 { status: "ok", region: "asia-southeast1" }`, không cần key).
   - `GET /v1/models` — Danh sách model khả dụng và trạng thái health.
-  - `POST /v1/chat/completions` — OpenAI-compatible chat/SSE streaming, 2-tier L1/L2 cache, request header `X-GW-Prompt` (với response headers `X-GW-Prompt-Version`, `X-GW-Experiment`, `X-GW-Cache-Status`), `json_schema` validation.
+  - `POST /v1/chat/completions` — OpenAI-compatible chat/SSE streaming, 2-tier L1/L2 cache, request headers `X-GW-Prompt`, `X-GW-Session` (1–128 printable ASCII chars không whitespace cho Langfuse session correlation), `X-Data-Privacy`, `X-Commercial-Safe` (response headers `X-GW-Prompt-Version`, `X-GW-Experiment`, `X-GW-Cache-Status`), `json_schema` validation.
   - `POST /v1/embeddings` — OpenAI-compatible embeddings qua Workers AI `@cf/qwen/qwen3-embedding-0.6b` (`1024d`, fallback `@cf/baai/bge-m3`).
   - `POST /mcp` — Stateless Streamable HTTP MCP (JSON-RPC 2.0: `initialize`, `tools/list`, `tools/call` với `gateway_complete`, `gateway_extract_json`, `gateway_provider_status`, `gateway_eval_prompt`; `GET /sse` trả `410 Gone`).
 - **Control Plane (`/admin/*`, yêu cầu `ADMIN_TOKEN`):**
   - `GET / POST /admin/keys`, `DELETE /admin/keys/:id` — Quản lý Virtual Keys.
   - `GET /admin/overview`, `GET /admin/logs` — Thống kê tổng quan & log gần nhất.
-  - `GET / POST /admin/prompts` — Đăng ký & liệt kê Prompt Registry có version (`slug@vN`, optional `json_schema`, `default_route`).
+  - `GET / POST /admin/prompts`, `PATCH /admin/prompts/:id` — Đăng ký, liệt kê và bật/tắt `is_active` cho Prompt Registry có version (`slug@vN`, template giữ immutable).
   - `GET / POST /admin/experiments`, `PATCH /admin/experiments/:id` — Quản lý experiment `prompt_ab`, `model_canary`, `model_shadow`.
   - `POST /admin/cache/purge` — Xóa L1 `exact_cache` (D1/Upstash), tùy chọn `purge_vectorize` & `reset_circuit_breakers`.
+  - `GET /admin/flywheel/samples`, `PATCH /admin/flywheel/samples/:id`, `GET /admin/flywheel/export` — Lọc, chấm điểm/phân split (`train`, `dpo_pref`, `excluded`) và xuất NDJSON flywheel samples đã lọc PII.
+  - `POST /admin/feedback` — Ghi feedback (`request_id`, `score` 0..1, optional `comment`) vào `flywheel_samples` và đẩy score bất đồng bộ sang Langfuse (`ctx.waitUntil`).
+  - `GET / POST /admin/models`, `PATCH /admin/models/:id` — Đăng ký Student model (`candidate`) và chuyển trạng thái (`canary`, `active`, `archived`) kèm Promotion Gate kiểm tra `schema_pass_rate >= 0.95`, `field_f1 >= 0.90 * teacher_field_f1`, `abstention_accuracy >= 0.90`, `p95_ttft_ms <= 2000`.
 - **Rust CLI (`gw-cli`) & Local Server (`gw-local`):**
   - Biến môi trường `gw-cli`: `GATEWAY_URL`, `GATEWAY_ADMIN_TOKEN`, `GATEWAY_API_KEY`.
-  - Lệnh `gw-cli`: `health`, `key create`, `prompt push`, `prompt list`, `cache purge`, `mcp-smoke`, `burst-test`.
+  - Lệnh M1–M2: `health`, `key create`, `prompt push`, `prompt list`, `cache purge`, `mcp-smoke`, `burst-test`.
+  - Lệnh M3 (`gw-cli`):
+    - `eval --dataset <PATH> [--limit N] [--route auto:quota] [--baseline eval/baseline.json] [--min-schema-pass 0.95] [--max-p95-multiplier 1.2] [--min-f1-ratio 0.90] [--out-metrics PATH]`
+    - `flywheel export --out <PATH> [--min-score 0.85] [--allow-unscored] [--task-type TYPE] [--split SPLIT] [--limit 500]`
+    - `flywheel score --input <PATH> --out <PATH> [--teacher-url URL] [--teacher-api-key KEY] [--teacher-model MODEL] [--push-to-gateway]`
+    - `model register --id ID --base-model MODEL --method METHOD --quantization QUANT --serving-target TARGET --artifact-uri URI --artifact-sha256 HEX --eval-dataset-sha256 HEX --schema-pass-rate F --field-f1 F --abstention-accuracy F --p95-ttft-ms MS [--teacher-field-f1 F]`
+    - `model promote --id ID --target <candidate|canary|active|archived> [--baseline eval/baseline.json] [--teacher-field-f1 F]`
   - Server offline `gw-local`: chạy trên SQLite cục bộ + `llama-server` / Ollama hoặc `LOCAL_MOCK_UPSTREAM=true` (`LISTEN_ADDR`, `LOCAL_SQLITE_PATH`, `LOCAL_LLM_BASE_URL`, `LOCAL_LLM_MODEL`, `ADMIN_TOKEN`/`GATEWAY_ADMIN_TOKEN`, `KEY_PEPPER`, `INTERNAL_TOKEN`, `MAX_REQUEST_BYTES`).
 
 ---

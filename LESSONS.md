@@ -131,4 +131,29 @@ Append-only log. Format mỗi mục: ngày, phân loại (`SUCCESS` / `WARNING` 
 - **Why:** Deploying hardened `dfc92a0` immediately after audit verification ensures live staging matches the audited `main` branch (`850dfd3`/`dfc92a0`) ahead of M3 development.
 - **Next time:** Drafted M3 implementation plan (`docs/superpowers/plans/2026-12-04-m3-flywheel-qlora-quant-llmops.md`, gitignored); keep staging re-deployed and smoke-tested with temporary keys + `--vectorize` cache cleanup on every milestone transition.
 
+## 2026-12-04 WARNING: Python 3.14 environment lacks `pytest`/`modal` — keep `training/` & `serving/` stdlib `unittest`-clean
+
+- **What happened:** The local Python `3.14` environment runs without third-party test runners or ML packages (`pytest`, `modal`, `httpx`, `torch`), so any top-level third-party import or pytest-only fixture would fail offline verification.
+- **Why:** Training/serving packages target GPU/Modal containers (`pyproject.toml`), while local CI and offline dev need fast deterministic validation of leakage guards, schemas, CLI builders, and specs.
+- **Next time:** Keep top-level modules in `training/` and `serving/` zero-third-party-import (lazy imports inside GPU/live functions), write tests with stdlib `unittest` (`test_zero_top_level_third_party_imports`), and run `PYTHONPATH=training/src python3 -B -m unittest discover -s training/tests -v` and `PYTHONPATH=serving python3 -B -m unittest discover -s serving/tests -v` (`28/28` total).
+
+## 2026-12-04 WARNING: Wrangler `[assets]` dry-run/deploy requires `ui/dist` built first, and `wrangler.test.jsonc` must remain isolated
+
+- **What happened:** Enabling `[assets]` (`"directory": "../ui/dist"`) in `worker/wrangler.jsonc` means `npx wrangler deploy --dry-run --env staging` and `wrangler deploy --env staging` fail if `ui/dist` has not been built first, while `worker/wrangler.test.jsonc` continues omitting `[assets]`, `ai`, and `fetch_redirect_error` so `vitest-pool-workers` runs offline (`14` files, `129/129`).
+- **Why:** Wrangler validates the asset directory eagerly during config/bundle resolution, whereas `workerd` local test pool should not require frontend build artifacts or remote AI sessions.
+- **Next time:** Always run `cd ui && npm test && npm run build` before `cd worker && npx wrangler deploy --dry-run --env staging --outdir dist` or live `wrangler deploy`, and clean `worker/dist` afterwards.
+
+## 2026-12-04 WARNING: Modal `vllm serve` prewarm must be route-scoped with a `1.5s` `/health` probe
+
+- **What happened:** Without route scoping and a short-lived warm cache, probing Modal on every request would add latency to teacher routes (`auto:fastest`), and cold Modal wakeups exceed Worker CPU/TTFT budgets unless handled separately.
+- **Why:** Modal `vLLM` with GPU Memory Snapshots still needs `~12s` on cold wake (`503` while loading) and should only be prewarmed for `auto:distilled` or explicit `modal-vllm` routes.
+- **Next time:** Keep `MODAL_HEALTH_PREWARM` scoped strictly to `auto:distilled` and explicit `modal-vllm` (`1,500 ms` probe timeout, `30,000 ms` warm-state cache TTL in `worker/src/router.ts`, and `1.5s` `probe_local_vllm_health` in `serving/modal_vllm.py`).
+
+## 2026-12-04 SUCCESS: M3 full 4-stack verification & live Cloudflare Staging smoke (`3bfd54fe-015e-48cd-8bb8-f1f8a3856a6a`, `60.33 KiB` gzip)
+
+- **What happened:** Verified all 4 stacks offline (`ui` `4/4` + `276,470` B `ui/dist`, `eval/SHA256SUMS` OK, `ops/grafana-dashboard.json` `15` panels valid, `worker` `14` files `129/129` + `0` TS errors + `61,583` B gzipped `dist/index.js`, Rust `48/48` + `0` clippy warnings + pure `rustls`, Python `training` `19/19` + `serving` `9/9`), applied D1 `0005_m3_flywheel_registry.sql`, deployed staging (`Version ID: 3bfd54fe-015e-48cd-8bb8-f1f8a3856a6a`, `284.94 KiB` / `60.33 KiB` gzip), and verified live M3 smoke (`GET /` `200` SPA, `X-GW-Session` `200` at `837ms`, `gw-cli eval --limit 5` `schema_pass_rate=1.0` / `field_f1=0.9464` / `errors=0`, `POST /admin/feedback` `200`, `gw-cli flywheel export` `1` NDJSON row, `gw-cli model register` `201` + `gw-cli model promote` gate rejection `HTTP 400`, plus full key/cache/D1 cleanup).
+- **Why:** Note that `gw-cli eval --limit 5` measured end-to-end client-to-edge-to-Gemini latency (`p50=2200.15ms`, `p95=2588.8ms`), triggering the `baseline.json` `1.2 * 1200ms = 1440ms` latency regression gate (`exit=1`) even though schema/F1/tool/abstention hit `1.0`/`0.9464`/`1.0`/`1.0`.
+- **Next time:** When running `gw-cli eval` from a remote client against `eval/baseline.json`, account for round-trip non-streaming generation time vs TTFT in `--max-p95-multiplier` or `baseline.json`, and run live GPU/Modal/Langfuse/Grafana verification once those M4 credentials are provisioned.
+
+
 

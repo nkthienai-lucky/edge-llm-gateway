@@ -6,6 +6,7 @@ import {
   handleChatCompletions,
   handleListModels,
 } from "./chat";
+import { handleEmbeddings } from "./embeddings";
 import { GatewayError, errorResponse } from "./errors";
 import type { Env } from "./types";
 
@@ -128,6 +129,18 @@ export default {
             );
           }
           const res = await handleChatCompletions(req, env, ctx, auth, requestId);
+          return withRequestId(res, requestId);
+        }
+
+        if (pathname === "/v1/embeddings") {
+          if (req.method !== "POST") {
+            throw new GatewayError(
+              405,
+              "method_not_allowed",
+              `Method ${req.method} is not allowed on /v1/embeddings.`,
+            );
+          }
+          const res = await handleEmbeddings(req, env, ctx, auth, requestId);
           return withRequestId(res, requestId);
         }
 

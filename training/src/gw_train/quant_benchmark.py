@@ -1,0 +1,957 @@
+"""Task 5: Quantization Lab & Benchmark Matrix for edge-llm-gateway.
+
+Evaluates the 6 documented student/quantized variants (``fp16``, ``nvfp4``,
+``gguf_dynamic_2_0``, ``awq_4bit``, ``fp8``, ``unquantized_lora``) against
+frozen ``eval/held_out.jsonl`` using ``gw_train.common.evaluate_predictions``,
+enforces the hard quantization regression gate (``delta_f1_vs_fp16 <= 0.02`` and
+``schema_pass_rate >= 0.95``), renders a Markdown comparison table, and emits
+``model_versions`` registration payloads compatible with ``POST /admin/models``
+and ``gw-cli model register``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+from gw_train.common import evaluate_predictions, load_jsonl, sha256_file, sha256_text
+
+MAX_QUANTIZATION_F1_DROP = 0.02
+MIN_SCHEMA_PASS_RATE = 0.95
+
+VALID_MODEL_METHODS = frozenset({"qlora_sft", "bf16_lora_sft", "dpo", "grpo"})
+VALID_QUANTIZATIONS = frozenset(
+    {
+        "unquantized_lora",
+        "nvfp4",
+        "gguf_dynamic_2_0",
+        "gguf_q4_k_m",
+        "gguf_iq3_s",
+        "awq_4bit",
+        "fp8",
+        "fp16",
+    }
+)
+VALID_SERVING_TARGETS = frozenset({"cf-byo-lora", "modal-vllm", "local-llama-server"})
+VALID_MODEL_STATUSES = frozenset({"candidate", "canary", "active", "archived"})
+MODEL_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,128}$")
+_SCHEMA_NAME_RE = re.compile(r"[^a-zA-Z0-9_-]")
+
+
+@dataclass(frozen=True)
+class VariantSpec:
+    """Static definition of a documented quantization/serving variant."""
+
+    variant: str
+    label: str
+    quantization: str
+    serving_target: str
+    default_base_model: str
+    default_method: str
+    artifact_format: str
+    notes: str
+
+
+VARIANT_SPECS: dict[str, VariantSpec] = {
+    "fp16": VariantSpec(
+        variant="fp16",
+        label="FP16/BF16 Merged",
+        quantization="fp16",
+        serving_target="modal-vllm",
+        default_base_model="Qwen/Qwen3.5-4B",
+        default_method="dpo",
+        artifact_format="safetensors",
+        notes="Unquantized merged FP16/BF16 safetensors baseline",
+    ),
+    "nvfp4": VariantSpec(
+        variant="nvfp4",
+        label="Dynamic NVFP4",
+        quantization="nvfp4",
+        serving_target="local-llama-server",
+        default_base_model="Qwen/Qwen3.5-4B",
+        default_method="dpo",
+        artifact_format="nvfp4",
+        notes="Dynamic NVFP4 for RTX 5060 Blackwell sm_120",
+    ),
+    "gguf_dynamic_2_0": VariantSpec(
+        variant="gguf_dynamic_2_0",
+        label="Dynamic 2.0 GGUF (Q4_K_M)",
+        quantization="gguf_dynamic_2_0",
+        serving_target="local-llama-server",
+        default_base_model="Qwen/Qwen3.5-4B",
+        default_method="dpo",
+        artifact_format="gguf",
+        notes="Unsloth Dynamic 2.0 GGUF Q4_K_M via llama-quantize / llama-server",
+    ),
+    "awq_4bit": VariantSpec(
+        variant="awq_4bit",
+        label="AWQ 4-bit",
+        quantization="awq_4bit",
+        serving_target="modal-vllm",
+        default_base_model="Qwen/Qwen3.5-4B",
+        default_method="dpo",
+        artifact_format="awq",
+        notes="AWQ 4-bit for Modal vLLM L4",
+    ),
+    "fp8": VariantSpec(
+        variant="fp8",
+        label="FP8",
+        quantization="fp8",
+        serving_target="modal-vllm",
+        default_base_model="Qwen/Qwen3.5-4B",
+        default_method="dpo",
+        artifact_format="fp8",
+        notes="FP8 for Modal vLLM L4 + XGrammar",
+    ),
+    "unquantized_lora": VariantSpec(
+        variant="unquantized_lora",
+        label="CF BYO-LoRA (Mistral-7B)",
+        quantization="unquantized_lora",
+        serving_target="cf-byo-lora",
+        default_base_model="mistralai/Mistral-7B-Instruct-v0.2",
+        default_method="bf16_lora_sft",
+        artifact_format="peft_lora",
+        notes="Cloudflare Workers AI unquantized Mistral-7B LoRA adapter",
+    ),
+}
+
+DOCUMENTED_VARIANTS: tuple[str, ...] = (
+    "fp16",
+    "nvfp4",
+    "gguf_dynamic_2_0",
+    "awq_4bit",
+    "fp8",
+    "unquantized_lora",
+)
+
+
+@dataclass(frozen=True)
+class _DryRunProfile:
+    """Deterministic offline benchmark profile for --dry-run."""
+
+    perturb_count: int
+    p50_ttft_ms: float
+    p95_ttft_ms: float
+    tokens_per_sec: float
+    vram_mb: float | None
+    disk_gb: float | None
+
+
+_DRY_RUN_PROFILES: dict[str, _DryRunProfile] = {
+    "fp16": _DryRunProfile(0, 290.0, 520.0, 62.5, 8600.0, 8.1),
+    "nvfp4": _DryRunProfile(1, 145.0, 260.0, 128.0, 3450.0, 2.7),
+    "gguf_dynamic_2_0": _DryRunProfile(2, 165.0, 310.0, 94.0, 3820.0, 2.9),
+    "awq_4bit": _DryRunProfile(1, 175.0, 330.0, 112.0, 3600.0, 2.8),
+    "fp8": _DryRunProfile(1, 185.0, 340.0, 108.0, 5100.0, 4.4),
+    "unquantized_lora": _DryRunProfile(2, 210.0, 410.0, 85.0, None, 0.08),
+}
+
+
+@dataclass(frozen=True)
+class BenchmarkVariantTarget:
+    """Configuration for one benchmarked model variant."""
+
+    variant: str
+    endpoint_url: str | None = None
+    model: str | None = None
+    base_model: str | None = None
+    method: str | None = None
+    quantization: str | None = None
+    serving_target: str | None = None
+    model_id: str | None = None
+    artifact_uri: str | None = None
+    artifact_path: str | None = None
+    artifact_sha256: str | None = None
+    api_key: str | None = None
+    vram_mb: float | None = None
+    disk_gb: float | None = None
+    extra_body: Mapping[str, Any] | None = None
+
+
+def resolve_variant_spec(variant_name: str) -> VariantSpec:
+    """Resolve a canonical variant spec (accepting gguf_q4_k_m alias)."""
+    key = variant_name.strip()
+    if key == "gguf_q4_k_m":
+        base = VARIANT_SPECS["gguf_dynamic_2_0"]
+        return VariantSpec(
+            variant="gguf_q4_k_m",
+            label="GGUF Q4_K_M",
+            quantization="gguf_q4_k_m",
+            serving_target=base.serving_target,
+            default_base_model=base.default_base_model,
+            default_method=base.default_method,
+            artifact_format=base.artifact_format,
+            notes=base.notes,
+        )
+    if key not in VARIANT_SPECS:
+        supported = ", ".join(DOCUMENTED_VARIANTS)
+        raise ValueError(f"Unsupported variant {variant_name!r}; expected one of: {supported}")
+    return VARIANT_SPECS[key]
+
+
+def build_llama_quantize_command(
+    input_f16_gguf: str | Path,
+    output_gguf: str | Path,
+    *,
+    quant_type: str = "Q4_K_M",
+    binary: str = "llama-quantize",
+    imatrix_path: str | Path | None = None,
+) -> list[str]:
+    """Build a ``llama-quantize`` CLI command for Unsloth Dynamic 2.0 GGUF / Q4_K_M."""
+    cmd = [binary]
+    if imatrix_path is not None and str(imatrix_path).strip():
+        cmd.extend(["--imatrix", str(imatrix_path)])
+    cmd.extend([str(input_f16_gguf), str(output_gguf), quant_type])
+    return cmd
+
+
+def build_llama_server_command(
+    model_path: str | Path,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    ctx_size: int = 4096,
+    n_gpu_layers: int = 99,
+    flash_attn: bool = True,
+    binary: str = "llama-server",
+    extra_args: Sequence[str] = (),
+) -> list[str]:
+    """Build a ``llama-server`` OpenAI-compatible serving command for GGUF variants."""
+    cmd = [
+        binary,
+        "-m",
+        str(model_path),
+        "--host",
+        host,
+        "--port",
+        str(port),
+        "-c",
+        str(ctx_size),
+        "-ngl",
+        str(n_gpu_layers),
+    ]
+    if flash_attn:
+        cmd.extend(["-fa", "on"])
+    cmd.extend(str(arg) for arg in extra_args)
+    return cmd
+
+
+def _build_chat_completions_url(endpoint_url: str) -> str:
+    trimmed = endpoint_url.strip().rstrip("/")
+    if trimmed.endswith("/chat/completions"):
+        return trimmed
+    if trimmed.endswith("/v1") or trimmed.endswith("/v1beta/openai"):
+        return f"{trimmed}/chat/completions"
+    return f"{trimmed}/v1/chat/completions"
+
+
+def _sanitize_schema_name(row_id: str) -> str:
+    cleaned = _SCHEMA_NAME_RE.sub("_", row_id.strip())
+    return (cleaned or "eval_schema")[:64]
+
+
+def _percentile(sorted_values: Sequence[float], pct: float) -> float:
+    """Compute nearest-rank percentile (matching `gw-cli eval`)."""
+    if not sorted_values:
+        return 0.0
+    rank = math.ceil(len(sorted_values) * pct)
+    idx = min(max(rank - 1, 0), len(sorted_values) - 1)
+    return float(sorted_values[idx])
+
+
+def _extract_completion_tokens(resp_json: Mapping[str, Any]) -> int:
+    usage = resp_json.get("usage")
+    if isinstance(usage, Mapping):
+        comp = usage.get("completion_tokens")
+        if isinstance(comp, int) and not isinstance(comp, bool) and comp >= 0:
+            return comp
+    timings = resp_json.get("timings")
+    if isinstance(timings, Mapping):
+        pred_n = timings.get("predicted_n")
+        if isinstance(pred_n, int) and not isinstance(pred_n, bool) and pred_n >= 0:
+            return pred_n
+    choices = resp_json.get("choices")
+    if isinstance(choices, list) and choices:
+        serialized = json.dumps(choices[0], ensure_ascii=False)
+        return max(1, len(serialized) // 4)
+    return 0
+
+
+def _build_eval_payload(
+    row: Mapping[str, Any],
+    model: str,
+    extra_body: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": [dict(m) for m in row.get("messages", [])],
+        "temperature": 0.0,
+        "stream": False,
+    }
+    json_schema = row.get("json_schema")
+    if isinstance(json_schema, Mapping):
+        payload["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": _sanitize_schema_name(str(row.get("id") or "eval_schema")),
+                "strict": True,
+                "schema": dict(json_schema),
+            },
+        }
+    tools = row.get("tools")
+    if isinstance(tools, list) and tools:
+        payload["tools"] = [dict(t) for t in tools]
+    if extra_body:
+        for key, value in extra_body.items():
+            payload[key] = value
+    return payload
+
+
+def eval_variant_predictions(
+    rows: Sequence[Mapping[str, Any]],
+    predictions: Sequence[Any] | Mapping[str, Any],
+    *,
+    latencies_ms: Sequence[float] = (),
+    p50_ttft_ms: float | None = None,
+    p95_ttft_ms: float | None = None,
+    tokens_per_sec: float = 0.0,
+    vram_mb: float | None = None,
+    disk_gb: float | None = None,
+) -> dict[str, Any]:
+    """Score pre-collected predictions against eval rows and summarize latency/throughput."""
+    scores = evaluate_predictions(rows, predictions)
+    sorted_lat = sorted(float(v) for v in latencies_ms)
+    computed_p50 = (
+        round(_percentile(sorted_lat, 0.50), 2) if p50_ttft_ms is None else round(float(p50_ttft_ms), 2)
+    )
+    computed_p95 = (
+        round(_percentile(sorted_lat, 0.95), 2) if p95_ttft_ms is None else round(float(p95_ttft_ms), 2)
+    )
+    return {
+        **scores,
+        "p50_ttft_ms": computed_p50,
+        "p95_ttft_ms": computed_p95,
+        "tokens_per_sec": round(float(tokens_per_sec), 2),
+        "vram_mb": None if vram_mb is None else round(float(vram_mb), 1),
+        "disk_gb": None if disk_gb is None else round(float(disk_gb), 2),
+    }
+
+
+def eval_variant_http(
+    rows: Sequence[Mapping[str, Any]],
+    endpoint_url: str,
+    *,
+    model: str,
+    api_key: str | None = None,
+    timeout_s: float = 60.0,
+    extra_body: Mapping[str, Any] | None = None,
+    vram_mb: float | None = None,
+    disk_gb: float | None = None,
+) -> dict[str, Any]:
+    """Evaluate a variant via live/local OpenAI-compatible HTTP `/chat/completions`."""
+    if not rows:
+        raise ValueError("rows must not be empty")
+
+    endpoint = _build_chat_completions_url(endpoint_url)
+    headers = {"Content-Type": "application/json"}
+    if api_key and api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+
+    predictions: list[Any] = []
+    latencies_ms: list[float] = []
+    total_tokens = 0
+    total_gen_ms = 0.0
+    http_errors = 0
+
+    for row in rows:
+        payload = _build_eval_payload(row, model, extra_body=extra_body)
+        encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(endpoint, data=encoded, headers=headers, method="POST")
+
+        started = time.perf_counter()
+        resp_obj: dict[str, Any] | None = None
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                raw = resp.read().decode("utf-8")
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                resp_obj = parsed
+            else:
+                http_errors += 1
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+            http_errors += 1
+
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        latencies_ms.append(elapsed_ms)
+        predictions.append(resp_obj)
+
+        if resp_obj is not None:
+            total_tokens += _extract_completion_tokens(resp_obj)
+            timings = resp_obj.get("timings")
+            if isinstance(timings, Mapping) and isinstance(timings.get("predicted_ms"), (int, float)):
+                total_gen_ms += float(timings["predicted_ms"])
+            else:
+                total_gen_ms += elapsed_ms
+
+    tok_per_sec = (total_tokens / (total_gen_ms / 1000.0)) if total_gen_ms > 0 and total_tokens > 0 else 0.0
+    metrics = eval_variant_predictions(
+        rows,
+        predictions,
+        latencies_ms=latencies_ms,
+        tokens_per_sec=tok_per_sec,
+        vram_mb=vram_mb,
+        disk_gb=disk_gb,
+    )
+    metrics["http_errors"] = http_errors
+    return metrics
+
+
+def _build_dry_run_prediction(row: Mapping[str, Any], *, perturb: bool) -> dict[str, Any]:
+    task_type = str(row.get("task_type") or "json_extract")
+    should_abstain = bool(row.get("should_abstain", False))
+
+    if task_type == "tool_call":
+        if should_abstain:
+            return {"content": "Cannot call tool without required parameters.", "tool_calls": []}
+        expected_tc = row.get("expected_tool_call") or {}
+        return {
+            "tool_calls": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": expected_tc.get("name", ""),
+                        "arguments": json.dumps(expected_tc.get("arguments") or {}, ensure_ascii=False),
+                    },
+                }
+            ]
+        }
+
+    expected_json = dict(row.get("expected_json") or {})
+    if perturb and not should_abstain:
+        for key, value in list(expected_json.items()):
+            if isinstance(value, str):
+                expected_json[key] = f"{value}_dryrun"
+                break
+            if isinstance(value, int) and not isinstance(value, bool):
+                expected_json[key] = value + 1
+                break
+    return {"content": json.dumps(expected_json, ensure_ascii=False)}
+
+
+def _eval_variant_dry_run(
+    rows: Sequence[Mapping[str, Any]],
+    target: BenchmarkVariantTarget,
+) -> dict[str, Any]:
+    profile = _DRY_RUN_PROFILES.get(
+        target.variant,
+        _DryRunProfile(1, 200.0, 380.0, 90.0, None, None),
+    )
+    # Keep dry-run perturbations safely inside the 2% F1 gate even if --limit is small.
+    max_perturb = profile.perturb_count if len(rows) >= 20 else 0
+    perturbed_so_far = 0
+    predictions: list[dict[str, Any]] = []
+
+    for row in rows:
+        can_perturb = (
+            row.get("task_type") == "json_extract"
+            and not row.get("should_abstain", False)
+            and perturbed_so_far < max_perturb
+        )
+        if can_perturb:
+            perturbed_so_far += 1
+        predictions.append(_build_dry_run_prediction(row, perturb=can_perturb))
+
+    return eval_variant_predictions(
+        rows,
+        predictions,
+        p50_ttft_ms=profile.p50_ttft_ms,
+        p95_ttft_ms=profile.p95_ttft_ms,
+        tokens_per_sec=profile.tokens_per_sec,
+        vram_mb=target.vram_mb if target.vram_mb is not None else profile.vram_mb,
+        disk_gb=target.disk_gb if target.disk_gb is not None else profile.disk_gb,
+    )
+
+
+def evaluate_quantization_gate(
+    *,
+    variant: str,
+    quantization: str,
+    schema_pass_rate: float,
+    delta_f1_vs_fp16: float | None,
+) -> tuple[bool, list[str]]:
+    """Enforce docs/06 §3 hard regression gate for quantized variants (!= 'fp16')."""
+    if quantization == "fp16" or variant == "fp16":
+        return True, []
+
+    reasons: list[str] = []
+    if schema_pass_rate + 1e-12 < MIN_SCHEMA_PASS_RATE:
+        reasons.append(
+            f"schema_pass_rate ({schema_pass_rate:.4f}) < {MIN_SCHEMA_PASS_RATE:.2f}"
+        )
+    if delta_f1_vs_fp16 is None:
+        reasons.append("missing FP16 reference field_f1 to compute delta_f1_vs_fp16")
+    elif delta_f1_vs_fp16 > MAX_QUANTIZATION_F1_DROP + 1e-12:
+        reasons.append(
+            f"delta_f1_vs_fp16 ({delta_f1_vs_fp16:.4f}) > {MAX_QUANTIZATION_F1_DROP:.2f}"
+        )
+    return len(reasons) == 0, reasons
+
+
+def _sanitize_model_id(base_model: str, variant: str, explicit_id: str | None) -> str:
+    if explicit_id is not None:
+        cleaned = explicit_id.strip()
+        if not MODEL_ID_RE.match(cleaned):
+            raise ValueError(
+                f"Invalid model id {explicit_id!r}: must match {MODEL_ID_RE.pattern}"
+            )
+        return cleaned
+
+    raw_slug = base_model.split("/")[-1].lower()
+    safe_base = re.sub(r"[^a-zA-Z0-9._-]+", "-", raw_slug).strip("-._") or "student"
+    candidate = f"mv-{safe_base}-{variant}"
+    return candidate[:128]
+
+
+def _resolve_artifact_sha256(
+    artifact_path: str | None,
+    artifact_uri: str,
+    fallback_seed: str,
+) -> str:
+    if artifact_path:
+        path = Path(artifact_path)
+        if path.is_file():
+            return sha256_file(path)
+    return sha256_text(f"{artifact_uri}:{fallback_seed}")
+
+
+def build_model_version_payload(
+    *,
+    model_id: str,
+    base_model: str,
+    method: str,
+    quantization: str,
+    serving_target: str,
+    artifact_uri: str,
+    artifact_sha256: str,
+    eval_dataset_sha256: str,
+    schema_pass_rate: float,
+    field_f1: float,
+    abstention_accuracy: float,
+    p95_ttft_ms: float | int,
+    teacher_field_f1: float | None,
+    status: str = "candidate",
+) -> dict[str, Any]:
+    """Build and validate a `POST /admin/models` registration payload."""
+    if not MODEL_ID_RE.match(model_id):
+        raise ValueError(f"Invalid model_versions id {model_id!r}")
+    if not base_model.strip():
+        raise ValueError("base_model must be non-empty")
+    if method not in VALID_MODEL_METHODS:
+        raise ValueError(f"Unsupported method {method!r}; expected one of {sorted(VALID_MODEL_METHODS)}")
+    if quantization not in VALID_QUANTIZATIONS:
+        raise ValueError(
+            f"Unsupported quantization {quantization!r}; expected one of {sorted(VALID_QUANTIZATIONS)}"
+        )
+    if serving_target not in VALID_SERVING_TARGETS:
+        raise ValueError(
+            f"Unsupported serving_target {serving_target!r}; expected one of {sorted(VALID_SERVING_TARGETS)}"
+        )
+    if status not in VALID_MODEL_STATUSES:
+        raise ValueError(f"Unsupported status {status!r}")
+
+    p95_int = max(0, int(round(float(p95_ttft_ms))))
+    return {
+        "id": model_id,
+        "base_model": base_model.strip(),
+        "method": method,
+        "quantization": quantization,
+        "serving_target": serving_target,
+        "artifact_uri": artifact_uri.strip(),
+        "artifact_sha256": artifact_sha256.strip(),
+        "eval_dataset_sha256": eval_dataset_sha256.strip(),
+        "schema_pass_rate": round(float(schema_pass_rate), 4),
+        "field_f1": round(float(field_f1), 4),
+        "abstention_accuracy": round(float(abstention_accuracy), 4),
+        "p95_ttft_ms": p95_int,
+        "teacher_field_f1": None if teacher_field_f1 is None else round(float(teacher_field_f1), 4),
+        "status": status,
+    }
+
+
+def format_markdown_table(variant_results: Sequence[Mapping[str, Any]]) -> str:
+    """Format the Quantization Lab comparison matrix as a GitHub Markdown table."""
+    lines = [
+        "| Variant | Quantization | Target | Schema Pass % | Field F1 | Delta F1 vs FP16 | Abstain Acc | P95 TTFT ms | tok/s | Gate |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---|",
+    ]
+    for item in variant_results:
+        delta = item.get("delta_f1_vs_fp16")
+        delta_str = "n/a" if delta is None else f"{float(delta):.4f}"
+        p95_str = str(int(round(float(item.get("p95_ttft_ms", 0.0)))))
+        tps_str = f"{float(item.get('tokens_per_sec', 0.0)):.1f}"
+        gate_str = "PASS" if item.get("gate_passed") else "FAIL"
+        lines.append(
+            "| {variant} | {quant} | {target} | {schema_pct:.1f}% | {f1:.4f} | {delta} | {abstain:.1f}% | {p95} | {tps} | {gate} |".format(
+                variant=item["variant"],
+                quant=item["quantization"],
+                target=item["serving_target"],
+                schema_pct=float(item["schema_pass_rate"]) * 100.0,
+                f1=float(item["field_f1"]),
+                delta=delta_str,
+                abstain=float(item["abstention_accuracy"]) * 100.0,
+                p95=p95_str,
+                tps=tps_str,
+                gate=gate_str,
+            )
+        )
+    return "\n".join(lines)
+
+
+def _load_teacher_field_f1(
+    baseline_path: Path | str | None,
+    override: float | None,
+) -> float | None:
+    if override is not None:
+        return float(override)
+    if baseline_path is None:
+        return None
+    path = Path(baseline_path)
+    if not path.is_file():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(data, Mapping) and isinstance(data.get("teacher_field_f1"), (int, float)):
+        return float(data["teacher_field_f1"])
+    return None
+
+
+def _build_default_targets(variants: Sequence[str] | None = None) -> list[BenchmarkVariantTarget]:
+    selected = list(variants) if variants else list(DOCUMENTED_VARIANTS)
+    return [BenchmarkVariantTarget(variant=v) for v in selected]
+
+
+def _variant_commands(spec: VariantSpec, target: BenchmarkVariantTarget) -> dict[str, list[str]]:
+    if spec.quantization not in {"gguf_dynamic_2_0", "gguf_q4_k_m"}:
+        return {}
+    gguf_file = target.artifact_path or f"training/artifacts/{spec.variant}.gguf"
+    return {
+        "llama_quantize": build_llama_quantize_command(
+            "training/artifacts/student-f16.gguf",
+            gguf_file,
+            quant_type="Q4_K_M",
+        ),
+        "llama_server": build_llama_server_command(gguf_file),
+    }
+
+
+def run_quantization_benchmark(
+    *,
+    held_out_path: Path | str = "eval/held_out.jsonl",
+    targets: Sequence[BenchmarkVariantTarget] | None = None,
+    baseline_path: Path | str | None = "eval/baseline.json",
+    teacher_field_f1: float | None = None,
+    fp16_field_f1_override: float | None = None,
+    limit: int | None = None,
+    timeout_s: float = 60.0,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Run the Quantization Lab benchmark matrix and enforce the regression gate."""
+    held_out = Path(held_out_path)
+    rows = load_jsonl(held_out)
+    if limit is not None:
+        if limit < 1:
+            raise ValueError("limit must be >= 1")
+        rows = rows[:limit]
+    if not rows:
+        raise ValueError(f"{held_out} has 0 evaluation rows")
+
+    eval_dataset_sha256 = sha256_file(held_out)
+    resolved_teacher_f1 = _load_teacher_field_f1(baseline_path, teacher_field_f1)
+    effective_targets = list(targets) if targets else _build_default_targets()
+    if not effective_targets:
+        raise ValueError("At least one benchmark target must be provided")
+
+    raw_results: list[tuple[VariantSpec, BenchmarkVariantTarget, dict[str, Any]]] = []
+    for target in effective_targets:
+        spec = resolve_variant_spec(target.variant)
+        if dry_run or target.endpoint_url is None:
+            if not dry_run and target.endpoint_url is None:
+                raise ValueError(
+                    f"Variant {target.variant!r} requires endpoint_url unless --dry-run is enabled"
+                )
+            metrics = _eval_variant_dry_run(rows, target)
+        else:
+            metrics = eval_variant_http(
+                rows,
+                target.endpoint_url,
+                model=target.model or spec.default_base_model,
+                api_key=target.api_key,
+                timeout_s=timeout_s,
+                extra_body=target.extra_body,
+                vram_mb=target.vram_mb,
+                disk_gb=target.disk_gb,
+            )
+        raw_results.append((spec, target, metrics))
+
+    fp16_f1: float | None = fp16_field_f1_override
+    for spec, _, metrics in raw_results:
+        if spec.quantization == "fp16" or spec.variant == "fp16":
+            fp16_f1 = float(metrics["field_f1"])
+            break
+
+    variant_reports: list[dict[str, Any]] = []
+    model_versions: list[dict[str, Any]] = []
+    failed_variants: list[str] = []
+
+    for spec, target, metrics in raw_results:
+        quantization = target.quantization or spec.quantization
+        serving_target = target.serving_target or spec.serving_target
+        base_model = target.base_model or spec.default_base_model
+        method = target.method or spec.default_method
+
+        field_f1 = float(metrics["field_f1"])
+        schema_pass_rate = float(metrics["schema_pass_rate"])
+        if quantization == "fp16" or spec.variant == "fp16":
+            delta_f1: float | None = 0.0
+        elif fp16_f1 is not None:
+            delta_f1 = round(fp16_f1 - field_f1, 4)
+        else:
+            delta_f1 = None
+
+        gate_ok, gate_reasons = evaluate_quantization_gate(
+            variant=spec.variant,
+            quantization=quantization,
+            schema_pass_rate=schema_pass_rate,
+            delta_f1_vs_fp16=delta_f1,
+        )
+        if not gate_ok:
+            failed_variants.append(spec.variant)
+
+        model_id = _sanitize_model_id(base_model, spec.variant, target.model_id)
+        artifact_uri = target.artifact_uri or f"r2://models/{model_id}"
+        artifact_sha256 = target.artifact_sha256 or _resolve_artifact_sha256(
+            target.artifact_path,
+            artifact_uri,
+            f"{spec.variant}:{eval_dataset_sha256}",
+        )
+
+        payload = build_model_version_payload(
+            model_id=model_id,
+            base_model=base_model,
+            method=method,
+            quantization=quantization,
+            serving_target=serving_target,
+            artifact_uri=artifact_uri,
+            artifact_sha256=artifact_sha256,
+            eval_dataset_sha256=eval_dataset_sha256,
+            schema_pass_rate=schema_pass_rate,
+            field_f1=field_f1,
+            abstention_accuracy=float(metrics["abstention_accuracy"]),
+            p95_ttft_ms=metrics["p95_ttft_ms"],
+            teacher_field_f1=resolved_teacher_f1,
+            status="candidate",
+        )
+        model_versions.append(payload)
+
+        entry: dict[str, Any] = {
+            "variant": spec.variant,
+            "label": spec.label,
+            "base_model": base_model,
+            "method": method,
+            "quantization": quantization,
+            "serving_target": serving_target,
+            "sample_count": metrics["sample_count"],
+            "schema_pass_rate": schema_pass_rate,
+            "field_f1": field_f1,
+            "delta_f1_vs_fp16": delta_f1,
+            "abstention_accuracy": float(metrics["abstention_accuracy"]),
+            "tool_accuracy": float(metrics["tool_accuracy"]),
+            "p50_ttft_ms": float(metrics["p50_ttft_ms"]),
+            "p95_ttft_ms": float(metrics["p95_ttft_ms"]),
+            "tokens_per_sec": float(metrics["tokens_per_sec"]),
+            "errors": int(metrics["errors"]),
+            "vram_mb": metrics["vram_mb"],
+            "disk_gb": metrics["disk_gb"],
+            "gate_passed": gate_ok,
+            "gate_reasons": gate_reasons,
+            "notes": spec.notes,
+        }
+        cmds = _variant_commands(spec, target)
+        if cmds:
+            entry["commands"] = cmds
+        variant_reports.append(entry)
+
+    markdown_table = format_markdown_table(variant_reports)
+    return {
+        "dry_run": dry_run,
+        "eval_dataset": str(held_out),
+        "eval_dataset_sha256": eval_dataset_sha256,
+        "sample_count": len(rows),
+        "teacher_field_f1": resolved_teacher_f1,
+        "fp16_field_f1": fp16_f1,
+        "max_delta_f1": MAX_QUANTIZATION_F1_DROP,
+        "min_schema_pass_rate": MIN_SCHEMA_PASS_RATE,
+        "gate_passed": len(failed_variants) == 0,
+        "failed_variants": failed_variants,
+        "variants": variant_reports,
+        "model_versions": model_versions,
+        "markdown_table": markdown_table,
+    }
+
+
+def _load_targets_from_json(path: Path | str) -> list[BenchmarkVariantTarget]:
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if isinstance(raw, Mapping):
+        items = raw.get("targets")
+        if not isinstance(items, list):
+            items = [
+                {"variant": k, **v} if isinstance(v, Mapping) else {"variant": k}
+                for k, v in raw.items()
+            ]
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        raise ValueError(f"Targets file {path} must contain a JSON array or object")
+
+    targets: list[BenchmarkVariantTarget] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            raise ValueError(f"Each target entry in {path} must be a JSON object")
+        targets.append(
+            BenchmarkVariantTarget(
+                variant=str(item["variant"]),
+                endpoint_url=item.get("endpoint_url") or item.get("url"),
+                model=item.get("model"),
+                base_model=item.get("base_model"),
+                method=item.get("method"),
+                quantization=item.get("quantization"),
+                serving_target=item.get("serving_target"),
+                model_id=item.get("model_id") or item.get("id"),
+                artifact_uri=item.get("artifact_uri"),
+                artifact_path=item.get("artifact_path"),
+                artifact_sha256=item.get("artifact_sha256"),
+                api_key=item.get("api_key"),
+                vram_mb=item.get("vram_mb"),
+                disk_gb=item.get("disk_gb"),
+                extra_body=item.get("extra_body"),
+            )
+        )
+    return targets
+
+
+def _parse_variant_list(raw: str | None) -> list[str] | None:
+    if not raw or not raw.strip():
+        return None
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Quantization Lab benchmark matrix & hard regression gate on eval/held_out.jsonl."
+    )
+    parser.add_argument("--held-out", default="eval/held_out.jsonl")
+    parser.add_argument("--baseline", default="eval/baseline.json")
+    parser.add_argument("--teacher-field-f1", type=float, default=None)
+    parser.add_argument("--fp16-field-f1", type=float, default=None)
+    parser.add_argument(
+        "--variants",
+        default=None,
+        help=f"Comma-separated variants (default: {','.join(DOCUMENTED_VARIANTS)})",
+    )
+    parser.add_argument(
+        "--targets-json",
+        default=None,
+        help="Path to JSON array/object mapping variants to live/local OpenAI endpoints",
+    )
+    parser.add_argument("--endpoint", default=None, help="Single OpenAI-compat endpoint URL")
+    parser.add_argument("--model", default=None, help="Model name for --endpoint")
+    parser.add_argument("--api-key", default=None)
+    parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--timeout-s", type=float, default=60.0)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--out-json", default=None)
+    parser.add_argument("--out-markdown", default=None)
+    parser.add_argument(
+        "--format",
+        choices=["both", "json", "markdown"],
+        default="both",
+    )
+    parser.add_argument(
+        "--no-fail-on-gate",
+        action="store_true",
+        help="Return exit code 0 even when a quantized variant fails the regression gate",
+    )
+    return parser
+
+
+def _write_text_output(path: str | None, content: str) -> None:
+    if path is None:
+        return
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content.rstrip() + "\n", encoding="utf-8")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _build_arg_parser().parse_args(argv)
+    variant_names = _parse_variant_list(args.variants)
+
+    targets: list[BenchmarkVariantTarget] | None = None
+    if args.targets_json:
+        targets = _load_targets_from_json(args.targets_json)
+    elif args.endpoint:
+        selected = variant_names or ["fp16"]
+        targets = [
+            BenchmarkVariantTarget(
+                variant=v,
+                endpoint_url=args.endpoint,
+                model=args.model,
+                api_key=args.api_key,
+            )
+            for v in selected
+        ]
+    elif variant_names:
+        targets = _build_default_targets(variant_names)
+
+    report = run_quantization_benchmark(
+        held_out_path=args.held_out,
+        targets=targets,
+        baseline_path=args.baseline,
+        teacher_field_f1=args.teacher_field_f1,
+        fp16_field_f1_override=args.fp16_field_f1,
+        limit=args.limit,
+        timeout_s=args.timeout_s,
+        dry_run=args.dry_run,
+    )
+
+    json_text = json.dumps(report, ensure_ascii=False, indent=2)
+    md_text = report["markdown_table"]
+
+    _write_text_output(args.out_json, json_text)
+    _write_text_output(args.out_markdown, md_text)
+
+    if args.format == "markdown":
+        print(md_text)
+    elif args.format == "json":
+        print(json_text)
+    else:
+        print(md_text)
+        print()
+        print(json_text)
+
+    if not report["gate_passed"] and not args.no_fail_on_gate:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

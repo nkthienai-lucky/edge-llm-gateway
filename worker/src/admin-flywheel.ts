@@ -1,5 +1,5 @@
 import { GatewayError, parseJsonBody } from "./errors";
-import { exportLangfuseScoreWaitUntil } from "./llmops";
+import { exportLangfuseScoreWaitUntil, isLangfuseConfigured } from "./llmops";
 import { redactPiiText } from "./redact";
 import type { Env } from "./types";
 
@@ -335,8 +335,12 @@ export function enqueueFeedbackScoreWaitUntil(
     score: number;
     comment: string | null;
   },
-): void {
-  ctx.waitUntil(exportLangfuseScoreWaitUntil(env, input).catch(() => {}));
+): boolean {
+  const configured = isLangfuseConfigured(env);
+  if (configured) {
+    ctx.waitUntil(exportLangfuseScoreWaitUntil(env, input).catch(() => {}));
+  }
+  return configured;
 }
 
 /**
@@ -741,57 +745,89 @@ async function handleFeedback(
   }
 
   const existingSample = await env.DB.prepare(
-    `SELECT id, output_json
+    `SELECT id
      FROM flywheel_samples
      WHERE request_id = ?1
      ORDER BY created_at DESC, id ASC
      LIMIT 1`,
   )
     .bind(requestId)
-    .first<{ id: string; output_json: string }>();
+    .first<{ id: string }>();
 
-  const schemaValid = score >= 0.85 ? 1 : 0;
-  let flywheelSampleId: string;
+  let flywheelSampleId: string | null = null;
 
   if (existingSample) {
     flywheelSampleId = existingSample.id;
-    const nextOutputJson =
-      redactedExpectedJson !== null
-        ? redactedExpectedJson
-        : existingSample.output_json;
-    await env.DB.prepare(
-      `UPDATE flywheel_samples
-       SET judge_score = ?1, schema_valid = ?2, output_json = ?3
-       WHERE id = ?4`,
-    )
-      .bind(score, schemaValid, nextOutputJson, flywheelSampleId)
-      .run();
-  } else {
-    flywheelSampleId = `flw_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
+    if (redactedExpectedJson === null) {
+      await env.DB.prepare(
+        `UPDATE flywheel_samples
+         SET judge_score = ?1
+         WHERE id = ?2`,
+      )
+        .bind(score, flywheelSampleId)
+        .run();
+    } else {
+      await env.DB.prepare(
+        `UPDATE flywheel_samples
+         SET judge_score = ?1, output_json = ?2, schema_valid = 1
+         WHERE id = ?3`,
+      )
+        .bind(score, redactedExpectedJson, flywheelSampleId)
+        .run();
+    }
+  } else if (redactedExpectedJson !== null) {
+    const candidateId = `flw_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
     const createdAt = Math.floor(Date.now() / 1000);
-    await env.DB.prepare(
+    const insertResult = await env.DB.prepare(
       `INSERT INTO flywheel_samples (
          id, request_id, tenant_id, task_type, prompt_slug,
          teacher_provider, teacher_model, input_redacted_json, output_json,
          schema_valid, judge_score, split, created_at
-       ) VALUES (?1, ?2, ?3, 'json_extract', ?4, ?5, ?6, '[]', ?7, ?8, ?9, 'unassigned', ?10)`,
+       )
+       SELECT ?1, ?2, ?3, 'json_extract', ?4, ?5, ?6, '[]', ?7, 1, ?8, 'unassigned', ?9
+       WHERE NOT EXISTS (
+         SELECT 1 FROM flywheel_samples WHERE request_id = ?2
+       )`,
     )
       .bind(
-        flywheelSampleId,
+        candidateId,
         requestId,
         logRow.tenant_id,
         extractPromptSlugFromRef(logRow.prompt_ref),
         logRow.provider,
         logRow.model_used,
-        redactedExpectedJson ?? "{}",
-        schemaValid,
+        redactedExpectedJson,
         score,
         createdAt,
       )
       .run();
+
+    if (Number(insertResult.meta?.changes ?? 0) > 0) {
+      flywheelSampleId = candidateId;
+    } else {
+      const winner = await env.DB.prepare(
+        `SELECT id
+         FROM flywheel_samples
+         WHERE request_id = ?1
+         ORDER BY created_at DESC, id ASC
+         LIMIT 1`,
+      )
+        .bind(requestId)
+        .first<{ id: string }>();
+      if (winner) {
+        flywheelSampleId = winner.id;
+        await env.DB.prepare(
+          `UPDATE flywheel_samples
+           SET judge_score = ?1, output_json = ?2, schema_valid = 1
+           WHERE id = ?3`,
+        )
+          .bind(score, redactedExpectedJson, flywheelSampleId)
+          .run();
+      }
+    }
   }
 
-  enqueueFeedbackScoreWaitUntil(ctx, env, {
+  const langfuseQueued = enqueueFeedbackScoreWaitUntil(ctx, env, {
     requestId,
     score,
     comment,
@@ -803,6 +839,7 @@ async function handleFeedback(
       request_id: requestId,
       flywheel_sample_id: flywheelSampleId,
       judge_score: score,
+      langfuse_queued: langfuseQueued,
     },
     200,
   );

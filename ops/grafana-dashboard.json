@@ -59,12 +59,27 @@
           "thresholds": {
             "mode": "absolute",
             "steps": [
-              { "color": "green", "value": null },
-              { "color": "red", "value": 0.02 }
+              { "color": "green", "value": null }
             ]
           }
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": { "id": "byFrameRefID", "options": "C" },
+            "properties": [
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    { "color": "green", "value": null },
+                    { "color": "red", "value": 0.02 }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
       },
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 1 },
       "id": 102,
@@ -116,17 +131,17 @@
       "id": 201,
       "targets": [
         {
-          "expr": "quantile_over_time(0.50, gw_ttft_ms{gw_cache_status=\"MISS\"}[5m]) by (gw_provider)",
+          "expr": "max by (gw_provider) (quantile_over_time(0.50, gw_ttft_ms{gw_cache_status=\"MISS\"}[5m]))",
           "legendFormat": "P50 {{gw_provider}}",
           "refId": "A"
         },
         {
-          "expr": "quantile_over_time(0.95, gw_ttft_ms{gw_cache_status=\"MISS\"}[10m]) by (gw_provider)",
+          "expr": "max by (gw_provider) (quantile_over_time(0.95, gw_ttft_ms{gw_cache_status=\"MISS\"}[10m]))",
           "legendFormat": "P95 {{gw_provider}} (SLO < 1200ms, Alert > 2500ms)",
           "refId": "B"
         },
         {
-          "expr": "quantile_over_time(0.99, gw_ttft_ms{gw_cache_status=\"MISS\"}[10m]) by (gw_provider)",
+          "expr": "max by (gw_provider) (quantile_over_time(0.99, gw_ttft_ms{gw_cache_status=\"MISS\"}[10m]))",
           "legendFormat": "P99 {{gw_provider}}",
           "refId": "C"
         }
@@ -136,7 +151,7 @@
     },
     {
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "description": "SLO: Cache Hit Latency P95 < 80 ms (Alert > 200 ms); Edge CPU Time Median < 5 ms, Max < 9 ms (Alert P90 >= 8 ms).",
+      "description": "SLO: Cache Hit Latency P95 < 80 ms (Alert > 200 ms). Edge Worker CPU time (Median < 5 ms, Alert P90 >= 8 ms) is tracked via Cloudflare Workers Observability per docs/07 §2.2.",
       "fieldConfig": {
         "defaults": {
           "unit": "ms",
@@ -155,17 +170,12 @@
       "id": 202,
       "targets": [
         {
-          "expr": "quantile_over_time(0.95, gw_ttft_ms{gw_cache_status=~\"HIT-L1|HIT-L2\"}[5m]) by (gw_cache_status)",
+          "expr": "max by (gw_cache_status) (quantile_over_time(0.95, gw_ttft_ms{gw_cache_status=~\"HIT-L1|HIT-L2\"}[5m]))",
           "legendFormat": "Cache Hit P95 {{gw_cache_status}} (SLO < 80ms)",
           "refId": "A"
-        },
-        {
-          "expr": "quantile_over_time(0.90, gw_worker_cpu_ms[5m])",
-          "legendFormat": "Worker CPU P90 (Alert >= 8ms)",
-          "refId": "B"
         }
       ],
-      "title": "Cache Hit P95 Latency & Worker CPU P90",
+      "title": "Cache Hit P95 Latency (gw_ttft_ms)",
       "type": "timeseries"
     },
     {
@@ -279,7 +289,7 @@
       "id": 402,
       "targets": [
         {
-          "expr": "sum by (provider) (count_over_time({service_name=\"edge-llm-gateway\"} |= \"failover_count\" | json [5m]))",
+          "expr": "sum by (provider) (count_over_time({service_name=\"edge-llm-gateway\"} | json | failover_count > 0 [5m]))",
           "legendFormat": "Failover Events {{provider}}",
           "refId": "A"
         }
@@ -296,7 +306,7 @@
     },
     {
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "description": "SLO: Student JSON Schema Pass Rate >= 95.0%. Alert & Canary Rollback if < 92.0%.",
+      "description": "Real-time OTLP HTTP 200 availability for auto:distilled / explicit routes (SLO >= 95.0%, Alert & Canary Rollback if < 92.0%). JSON Schema pass rate (>= 95.0%) and Field F1 gates are enforced offline by gw-cli eval and D1 model_versions.",
       "fieldConfig": {
         "defaults": {
           "unit": "percentunit",
@@ -318,11 +328,11 @@
       "targets": [
         {
           "expr": "sum by (gw_provider) (rate(gw_requests_total{gw_route=~\"auto:distilled|explicit\",http_status_code=\"200\"}[15m])) / clamp_min(sum by (gw_provider) (rate(gw_requests_total{gw_route=~\"auto:distilled|explicit\"}[15m])), 1e-9)",
-          "legendFormat": "Student Success / Schema Gate ({{gw_provider}})",
+          "legendFormat": "HTTP 200 Availability ({{gw_provider}})",
           "refId": "A"
         }
       ],
-      "title": "Canary / Student Pass Rate (SLO >= 95%, Rollback < 92%)",
+      "title": "Canary / Distilled HTTP 200 Availability (SLO >= 95%, Rollback < 92%)",
       "type": "timeseries"
     },
     {

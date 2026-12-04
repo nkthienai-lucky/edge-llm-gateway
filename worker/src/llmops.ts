@@ -22,17 +22,12 @@ function nonEmptyEnv(val: string | undefined): string | null {
 }
 
 function toBasicAuth(user: string, secret: string): string {
-  const raw = `${user}:${secret}`;
-  try {
-    return `Basic ${btoa(raw)}`;
-  } catch {
-    const bytes = TEXT_ENCODER.encode(raw);
-    let binary = "";
-    for (const byte of bytes) {
-      binary += String.fromCharCode(byte);
-    }
-    return `Basic ${btoa(binary)}`;
+  const bytes = TEXT_ENCODER.encode(`${user}:${secret}`);
+  let binary = "";
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
   }
+  return `Basic ${btoa(binary)}`;
 }
 
 export function truncateChars(text: string, maxChars: number): string {
@@ -137,6 +132,22 @@ function sanitizePreview(
     return null;
   }
   return truncateChars(redactPiiText(raw), MAX_PREVIEW_CHARS);
+}
+
+const CANONICAL_ROUTE_MODES = new Set<string>([
+  "auto:fastest",
+  "auto:smart",
+  "auto:quota",
+  "auto:distilled",
+  "explicit",
+]);
+
+function sanitizeRouteAttr(rawRoute: string, isStrict: boolean): string {
+  const trimmed = typeof rawRoute === "string" ? rawRoute.trim() : "";
+  if (CANONICAL_ROUTE_MODES.has(trimmed)) {
+    return trimmed;
+  }
+  return isStrict ? "redacted" : "custom";
 }
 
 function resolveValidatedUrl(rawUrl: string): string | null {
@@ -272,6 +283,14 @@ function getLangfuseConfig(env: Env): {
   };
 }
 
+/**
+ * Returns `true` when Langfuse Cloud credentials and SSRF-validated base URL
+ * are configured.
+ */
+export function isLangfuseConfigured(env: Env): boolean {
+  return getLangfuseConfig(env) !== null;
+}
+
 function serializeLangfuseBatchWithinLimit(
   batch: Array<Record<string, unknown>>,
 ): string {
@@ -315,6 +334,7 @@ async function exportLangfuseTelemetry(
 
   const isStrict =
     Boolean(record.privacyStrict) || auth.privacyMode === "strict";
+  const safeRoute = sanitizeRouteAttr(record.routeMode, isStrict);
   const sanitizedInput = sanitizePreview(record.inputPreview, isStrict);
   const sanitizedOutput = sanitizePreview(record.outputPreview, isStrict);
 
@@ -334,7 +354,7 @@ async function exportLangfuseTelemetry(
     input: sanitizedInput,
     output: sanitizedOutput,
     metadata: {
-      route: record.routeMode,
+      route: safeRoute,
       cache: record.cacheStatus,
       experiment: record.experimentRef,
       provider: record.provider,
@@ -518,16 +538,21 @@ async function exportGrafanaOtlpTelemetry(
 
   const isStrict =
     Boolean(record.privacyStrict) || auth.privacyMode === "strict";
+  const safeRoute = sanitizeRouteAttr(record.routeMode, isStrict);
   const sanitizedInput = sanitizePreview(record.inputPreview, isStrict);
   const sanitizedOutput = sanitizePreview(record.outputPreview, isStrict);
 
   const traceId = toOtlpTraceId(record.requestId);
   const spanId = toOtlpSpanId(record.requestId);
-  const endMs =
+  const safeTotalMs = Number.isFinite(record.totalMs)
+    ? Math.max(0, Math.round(record.totalMs))
+    : 0;
+  const rawEndMs =
     Number.isFinite(record.createdAtSec) && record.createdAtSec > 0
-      ? Math.floor(record.createdAtSec) * 1000 + Math.max(0, Math.round(record.totalMs))
+      ? Math.floor(record.createdAtSec) * 1000 + safeTotalMs
       : Date.now();
-  const startMs = Math.max(0, endMs - Math.max(0, Math.round(record.totalMs)));
+  const endMs = Number.isSafeInteger(rawEndMs) ? rawEndMs : Date.now();
+  const startMs = Math.max(0, endMs - safeTotalMs);
   const startNano = (BigInt(startMs) * 1_000_000n).toString();
   const endNano = (BigInt(endMs) * 1_000_000n).toString();
   const ttftValue =
@@ -536,7 +561,7 @@ async function exportGrafanaOtlpTelemetry(
       : 0;
 
   const commonAttributes = [
-    { key: "gw.route", value: { stringValue: record.routeMode } },
+    { key: "gw.route", value: { stringValue: safeRoute } },
     { key: "gw.provider", value: { stringValue: record.provider } },
     { key: "gw.cache_status", value: { stringValue: record.cacheStatus } },
     { key: "http.status_code", value: { intValue: String(record.statusCode) } },
@@ -683,14 +708,14 @@ async function exportGrafanaOtlpTelemetry(
   const structuredLog = {
     request_id: redactSecrets(record.requestId),
     tenant_id: redactSecrets(auth.tenantId),
-    route: record.routeMode,
+    route: safeRoute,
     provider: record.provider,
     model: redactSecrets(record.modelUsed),
     cache_status: record.cacheStatus,
     status_code: record.statusCode,
     error_code: record.errorCode ? redactPiiText(record.errorCode) : null,
     ttft_ms: record.ttftMs,
-    total_ms: record.totalMs,
+    total_ms: safeTotalMs,
     prompt_tokens: record.promptTokens,
     completion_tokens: record.completionTokens,
     failover_count: record.failedAttempts.length,

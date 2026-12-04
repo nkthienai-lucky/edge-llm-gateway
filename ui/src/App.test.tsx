@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
-import { ADMIN_TOKEN_STORAGE_KEY, evaluatePromotionGate } from "./api";
+import { ADMIN_TOKEN_STORAGE_KEY, adminFetch, evaluatePromotionGate } from "./api";
 
 function jsonRes(body: unknown, status = 200, headers: Record<string, string> = {}) {
   return new Response(JSON.stringify(body), {
@@ -148,13 +148,23 @@ describe("Edge LLM Gateway Admin Console", () => {
         });
       }
       if (url === "/admin/feedback" && init?.method === "POST") {
-        const body = JSON.parse(String(init.body));
-        expect(body).toEqual({ request_id: "req_xss_1", score: 1 });
+        const body = JSON.parse(String(init.body)) as { request_id: string; score: number };
+        if (body.score === 1) {
+          expect(body).toEqual({ request_id: "req_xss_1", score: 1 });
+          return jsonRes({
+            ok: true,
+            request_id: "req_xss_1",
+            flywheel_sample_id: "flw_123",
+            judge_score: 1,
+            langfuse_queued: false,
+          });
+        }
         return jsonRes({
           ok: true,
           request_id: "req_xss_1",
-          flywheel_sample_id: "flw_123",
-          judge_score: 1,
+          flywheel_sample_id: null,
+          judge_score: 0,
+          langfuse_queued: true,
         });
       }
       if (url === "/admin/keys" && init?.method === "POST") {
@@ -216,6 +226,9 @@ describe("Edge LLM Gateway Admin Console", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Thumbs up req_xss_1/i }));
     expect(await screen.findByText(/Saved 1\.0 \(flw_123\)/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Thumbs down req_xss_1/i }));
+    expect(await screen.findByText(/Saved 0\.0 \(Langfuse\)/i)).toBeInTheDocument();
 
     // Control Plane tab
     fireEvent.click(screen.getByRole("tab", { name: /Control Plane/i }));
@@ -349,8 +362,16 @@ describe("Edge LLM Gateway Admin Console", () => {
     const dashboard = JSON.parse(raw) as {
       schemaVersion: number;
       panels: Array<{
+        id?: number;
         title: string;
         type: string;
+        fieldConfig?: {
+          defaults?: { thresholds?: { steps?: Array<{ value: number | null }> } };
+          overrides?: Array<{
+            matcher?: { id?: string; options?: string };
+            properties?: Array<{ id?: string; value?: unknown }>;
+          }>;
+        };
         targets?: Array<{ expr?: string }>;
       }>;
     };
@@ -382,5 +403,36 @@ describe("Edge LLM Gateway Admin Console", () => {
     ]) {
       expect(allExprs).toContain(metric);
     }
+    expect(allExprs).not.toContain("gw_worker_cpu_ms");
+    expect(allExprs).toContain("failover_count > 0");
+
+    const panel102 = dashboard.panels.find((p) => p.id === 102);
+    expect(panel102?.fieldConfig?.defaults?.thresholds?.steps).toEqual([
+      { color: "green", value: null },
+    ]);
+    expect(panel102?.fieldConfig?.overrides?.[0]?.matcher).toEqual({
+      id: "byFrameRefID",
+      options: "C",
+    });
+  });
+
+  it("rejects path traversal and non-/admin/ targets in adminFetch", async () => {
+    sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, "adm-test-tok");
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+
+    for (const badPath of [
+      "/admin/../v1/chat/completions",
+      "/admin/keys/../../health",
+      "//evil.example/admin/overview",
+      "/\\evil.example/admin/overview",
+      "https://evil.example/admin/overview",
+    ]) {
+      await expect(adminFetch(badPath)).rejects.toMatchObject({
+        status: 400,
+        code: "invalid_path",
+      });
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

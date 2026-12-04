@@ -391,7 +391,7 @@ describe("M3 Task 1: Flywheel, Feedback, Model Registry, Prompt Toggle, X-GW-Ses
     expect(badExport.status).toBe(400);
   });
 
-  it("4. POST /admin/feedback validates request_logs, inserts or updates flywheel_samples with scrubbed expected_json", async () => {
+  it("4. POST /admin/feedback validates request_logs, skips synthetic rows without expected_json, preserves existing schema_valid/output_json, and upserts scrubbed expected_json without duplicates", async () => {
     const nowSec = Math.floor(Date.now() / 1000);
     await env.DB.batch([
       env.DB.prepare(
@@ -410,10 +410,19 @@ describe("M3 Task 1: Flywheel, Feedback, Model Registry, Prompt Toggle, X-GW-Ses
          ) VALUES ('req_update_1', 'ten_default', 'key_1', 'auto:smart', 'groq', 'qwen/qwen3.8-27b',
                    NULL, NULL, 'MISS', 200, NULL, 100, 250, 10, 10, 0, ?1)`,
       ).bind(nowSec),
+      env.DB.prepare(
+        `INSERT INTO request_logs (
+           id, tenant_id, api_key_id, route_mode, provider, model_used,
+           prompt_ref, experiment_ref, cache_status, status_code, error_code,
+           ttft_ms, total_ms, prompt_tokens, completion_tokens, estimated_cost_usd, created_at
+         ) VALUES ('req_no_sample_1', 'ten_default', 'key_1', 'auto:fastest', 'groq', 'openai/gpt-oss-20b',
+                   NULL, NULL, 'MISS', 200, NULL, 80, 180, 12, 8, 0, ?1)`,
+      ).bind(nowSec),
     ]);
     await seedFlywheelSample({
       id: "flw_existing_req",
       request_id: "req_update_1",
+      output_json: '{"original":"keep_me"}',
       schema_valid: 0,
       judge_score: null,
     });
@@ -442,7 +451,38 @@ describe("M3 Task 1: Flywheel, Feedback, Model Registry, Prompt Toggle, X-GW-Ses
     );
     expect(invalidScoreRes.status).toBe(400);
 
-    // Insert new flywheel_samples entry from request_logs
+    // Feedback without expected_json on request_logs with no flywheel_samples row returns null and inserts 0 synthetic rows
+    const noSampleRes = await callWorker(
+      new Request("http://gateway.local/admin/feedback", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ request_id: "req_no_sample_1", score: 1 }),
+      }),
+    );
+    expect(noSampleRes.status).toBe(200);
+    const noSampleBody = (await noSampleRes.json()) as {
+      ok: boolean;
+      request_id: string;
+      flywheel_sample_id: string | null;
+      judge_score: number;
+      langfuse_queued: boolean;
+    };
+    expect(noSampleBody).toEqual({
+      ok: true,
+      request_id: "req_no_sample_1",
+      flywheel_sample_id: null,
+      judge_score: 1,
+      langfuse_queued: false,
+    });
+    const syntheticCount = await env.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM flywheel_samples WHERE request_id = 'req_no_sample_1'",
+    ).first<{ cnt: number }>();
+    expect(syntheticCount?.cnt).toBe(0);
+
+    // Insert new flywheel_samples entry from request_logs when expected_json is provided (schema_valid=1 even if score < 0.85)
     const insertRes = await callWorker(
       new Request("http://gateway.local/admin/feedback", {
         method: "POST",
@@ -452,9 +492,9 @@ describe("M3 Task 1: Flywheel, Feedback, Model Registry, Prompt Toggle, X-GW-Ses
         },
         body: JSON.stringify({
           request_id: "req_insert_1",
-          score: 1,
+          score: 0.5,
           expected_json: { customer_email: "bob@vietnam.vn", ok: true },
-          comment: "Good extraction",
+          comment: "Corrected extraction",
         }),
       }),
     );
@@ -462,12 +502,14 @@ describe("M3 Task 1: Flywheel, Feedback, Model Registry, Prompt Toggle, X-GW-Ses
     const insertBody = (await insertRes.json()) as {
       ok: boolean;
       request_id: string;
-      flywheel_sample_id: string;
+      flywheel_sample_id: string | null;
       judge_score: number;
+      langfuse_queued: boolean;
     };
     expect(insertBody.ok).toBe(true);
     expect(insertBody.request_id).toBe("req_insert_1");
-    expect(insertBody.judge_score).toBe(1);
+    expect(insertBody.judge_score).toBe(0.5);
+    expect(insertBody.langfuse_queued).toBe(false);
     expect(insertBody.flywheel_sample_id).toMatch(/^flw_/);
 
     const insertedRow = await env.DB.prepare(
@@ -487,13 +529,13 @@ describe("M3 Task 1: Flywheel, Feedback, Model Registry, Prompt Toggle, X-GW-Ses
       teacher_provider: "groq",
       teacher_model: "qwen/qwen3.8-27b",
       schema_valid: 1,
-      judge_score: 1,
+      judge_score: 0.5,
     });
     expect(insertedRow?.output_json).toContain("[REDACTED_EMAIL]");
     expect(insertedRow?.output_json).not.toContain("bob@vietnam.vn");
 
-    // Update existing flywheel_samples entry
-    const updateRes = await callWorker(
+    // Subsequent feedback with expected_json on same request_id updates existing row without duplicating
+    const upsertRes = await callWorker(
       new Request("http://gateway.local/admin/feedback", {
         method: "POST",
         headers: {
@@ -501,18 +543,56 @@ describe("M3 Task 1: Flywheel, Feedback, Model Registry, Prompt Toggle, X-GW-Ses
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          request_id: "req_update_1",
-          score: 0,
+          request_id: "req_insert_1",
+          score: 1,
+          expected_json: { customer_email: "alice@vietnam.vn", ok: true },
         }),
       }),
     );
-    expect(updateRes.status).toBe(200);
-    const updateBody = (await updateRes.json()) as {
-      flywheel_sample_id: string;
+    expect(upsertRes.status).toBe(200);
+    const upsertBody = (await upsertRes.json()) as {
+      flywheel_sample_id: string | null;
       judge_score: number;
     };
-    expect(updateBody.flywheel_sample_id).toBe("flw_existing_req");
-    expect(updateBody.judge_score).toBe(0);
+    expect(upsertBody.flywheel_sample_id).toBe(insertBody.flywheel_sample_id);
+    expect(upsertBody.judge_score).toBe(1);
+    const reqInsertCount = await env.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM flywheel_samples WHERE request_id = 'req_insert_1'",
+    ).first<{ cnt: number }>();
+    expect(reqInsertCount?.cnt).toBe(1);
+
+    // Existing flywheel_samples row preserves schema_valid and output_json on feedback without expected_json (both score 0 and score 1)
+    for (const score of [0, 1]) {
+      const updateRes = await callWorker(
+        new Request("http://gateway.local/admin/feedback", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            request_id: "req_update_1",
+            score,
+          }),
+        }),
+      );
+      expect(updateRes.status).toBe(200);
+      const updateBody = (await updateRes.json()) as {
+        flywheel_sample_id: string | null;
+        judge_score: number;
+      };
+      expect(updateBody.flywheel_sample_id).toBe("flw_existing_req");
+      expect(updateBody.judge_score).toBe(score);
+
+      const preserved = await env.DB.prepare(
+        "SELECT schema_valid, output_json, judge_score FROM flywheel_samples WHERE id = 'flw_existing_req'",
+      ).first<{ schema_valid: number; output_json: string; judge_score: number }>();
+      expect(preserved).toEqual({
+        schema_valid: 0,
+        output_json: '{"original":"keep_me"}',
+        judge_score: score,
+      });
+    }
   });
 
   it("5. /admin/models enforces all 4 promotion gates on POST and PATCH without mutating failed rows", async () => {

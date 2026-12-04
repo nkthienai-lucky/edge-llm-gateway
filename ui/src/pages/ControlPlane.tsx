@@ -115,9 +115,12 @@ export default function ControlPlane({
   const handleRevokeKey = async (id: string) => {
     setError(null);
     try {
-      await adminFetch<{ id: string; revoked: boolean }>(`/admin/keys/${id}`, {
-        method: "DELETE",
-      });
+      await adminFetch<{ id: string; revoked: boolean }>(
+        `/admin/keys/${encodeURIComponent(id)}`,
+        {
+          method: "DELETE",
+        },
+      );
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to revoke API key");
@@ -150,10 +153,13 @@ export default function ControlPlane({
   const handleTogglePrompt = async (prompt: PromptRecord) => {
     setError(null);
     try {
-      await adminFetch<PromptRecord>(`/admin/prompts/${prompt.id}`, {
-        method: "PATCH",
-        body: JSON.stringify({ is_active: !prompt.is_active }),
-      });
+      await adminFetch<PromptRecord>(
+        `/admin/prompts/${encodeURIComponent(prompt.id)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ is_active: !prompt.is_active }),
+        },
+      );
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update prompt");
@@ -187,10 +193,13 @@ export default function ControlPlane({
   const handlePatchExperiment = async (id: string, status: ExperimentStatus) => {
     setError(null);
     try {
-      await adminFetch<ExperimentRecord>(`/admin/experiments/${id}`, {
-        method: "PATCH",
-        body: JSON.stringify({ status }),
-      });
+      await adminFetch<ExperimentRecord>(
+        `/admin/experiments/${encodeURIComponent(id)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ status }),
+        },
+      );
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update experiment");

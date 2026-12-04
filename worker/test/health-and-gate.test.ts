@@ -77,10 +77,22 @@ describe("Task 1: /health, fail-closed gate, unified error envelope, and D1 migr
       };
       expect(adminBody.error.code).toBe("service_misconfigured");
       expect(adminBody.error.type).toBe("gateway_error");
+
+      const exactAdminRes = await callWorker(
+        new Request("http://gateway.local/admin", { method: "GET" }),
+        override,
+      );
+      expect(exactAdminRes.status).toBe(503);
+
+      const exactV1Res = await callWorker(
+        new Request("http://gateway.local/v1", { method: "GET" }),
+        override,
+      );
+      expect(exactV1Res.status).toBe(503);
     }
   });
 
-  it("3. enforces 401 unauthorized before 404 on /v1/* and /admin/* when secrets are valid but auth is missing", async () => {
+  it("3. enforces 401 unauthorized before 404 on /v1, /v1/*, /admin, and /admin/* when secrets are valid but auth is missing", async () => {
     const chatRes = await callWorker(
       new Request("http://gateway.local/v1/chat/completions", {
         method: "POST",
@@ -94,6 +106,11 @@ describe("Task 1: /health, fail-closed gate, unified error envelope, and D1 migr
     expect(chatBody.error.code).toBe("unauthorized");
     expect(chatBody.error.type).toBe("gateway_error");
 
+    const exactV1Res = await callWorker(
+      new Request("http://gateway.local/v1", { method: "GET" }),
+    );
+    expect(exactV1Res.status).toBe(401);
+
     const unknownV1Res = await callWorker(
       new Request("http://gateway.local/v1/nonexistent", { method: "GET" }),
     );
@@ -102,6 +119,11 @@ describe("Task 1: /health, fail-closed gate, unified error envelope, and D1 migr
       error: { code: string };
     };
     expect(unknownV1Body.error.code).toBe("unauthorized");
+
+    const exactAdminRes = await callWorker(
+      new Request("http://gateway.local/admin", { method: "GET" }),
+    );
+    expect(exactAdminRes.status).toBe(401);
 
     const unknownAdminRes = await callWorker(
       new Request("http://gateway.local/admin/nonexistent", { method: "GET" }),

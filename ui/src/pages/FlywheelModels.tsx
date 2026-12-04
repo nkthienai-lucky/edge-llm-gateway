@@ -119,7 +119,7 @@ export default function FlywheelModels({
       const trimmedScore = draft.judgeScore.trim();
       const judge_score = trimmedScore === "" ? null : Number(trimmedScore);
       await adminFetch<FlywheelSampleRecord>(
-        `/admin/flywheel/samples/${sampleId}`,
+        `/admin/flywheel/samples/${encodeURIComponent(sampleId)}`,
         {
           method: "PATCH",
           body: JSON.stringify({
@@ -201,10 +201,13 @@ export default function FlywheelModels({
   ) => {
     setError(null);
     try {
-      await adminFetch<ModelVersionRecord>(`/admin/models/${modelId}`, {
-        method: "PATCH",
-        body: JSON.stringify({ status: targetStatus }),
-      });
+      await adminFetch<ModelVersionRecord>(
+        `/admin/models/${encodeURIComponent(modelId)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ status: targetStatus }),
+        },
+      );
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Model transition failed");
@@ -273,6 +276,7 @@ export default function FlywheelModels({
               <option value="unquantized_lora">unquantized_lora</option>
               <option value="gguf_dynamic_2_0">gguf_dynamic_2_0</option>
               <option value="gguf_q4_k_m">gguf_q4_k_m</option>
+              <option value="gguf_iq3_s">gguf_iq3_s</option>
               <option value="awq_4bit">awq_4bit</option>
               <option value="fp8">fp8</option>
               <option value="fp16">fp16</option>

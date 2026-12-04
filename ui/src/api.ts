@@ -64,7 +64,28 @@ export function clearVirtualKey(): void {
 }
 
 function assertRelativeAdminPath(path: string): void {
-  if (!path.startsWith("/admin/") && path !== "/admin") {
+  if (
+    typeof path !== "string" ||
+    !path.startsWith("/") ||
+    path.startsWith("//") ||
+    path.includes("\\")
+  ) {
+    throw new ApiError(400, "invalid_path", "Admin requests must use a relative /admin/* path.");
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(path, "https://relative.invalid");
+  } catch {
+    throw new ApiError(400, "invalid_path", "Admin requests must use a relative /admin/* path.");
+  }
+
+  const rawSegments = path.split("?")[0].split("#")[0].split("/");
+  if (
+    parsed.origin !== "https://relative.invalid" ||
+    rawSegments.some((seg) => seg === "." || seg === "..") ||
+    (parsed.pathname !== "/admin" && !parsed.pathname.startsWith("/admin/"))
+  ) {
     throw new ApiError(400, "invalid_path", "Admin requests must use a relative /admin/* path.");
   }
 }

@@ -248,6 +248,46 @@ async fn scenario_1_migrations_idempotent_11_tables_and_ten_default() {
         "migration 0005 must add teacher_field_f1"
     );
 
+    // Partial migration 0005 recovery: simulate DB having abstention_accuracy but missing teacher_field_f1
+    let partial_db_path = temp_db_path("partial_0005");
+    {
+        let conn = rusqlite::Connection::open(&partial_db_path).expect("open partial sqlite");
+        for sql in [
+            include_str!("../../../worker/migrations/0001_core_auth_and_limits.sql"),
+            include_str!("../../../worker/migrations/0002_cache_and_provider_health.sql"),
+            include_str!("../../../worker/migrations/0003_prompts_experiments_and_telemetry.sql"),
+            include_str!("../../../worker/migrations/0004_flywheel_and_model_registry.sql"),
+        ] {
+            conn.execute_batch(sql).expect("apply 0001..0004");
+        }
+        conn.execute_batch(
+            "ALTER TABLE model_versions ADD COLUMN abstention_accuracy REAL NOT NULL DEFAULT 0.0;",
+        )
+        .expect("add only abstention_accuracy");
+    }
+    let (_partial_router, partial_state) = build_app(LocalConfig {
+        sqlite_path: partial_db_path.to_string_lossy().to_string(),
+        mock_upstream: true,
+        admin_token: Some(ADMIN_TOKEN.to_string()),
+        key_pepper: Some(KEY_PEPPER.to_string()),
+        ..LocalConfig::default()
+    })
+    .expect("LocalDb::open must recover partial 0005 migration");
+    let has_teacher_f1: bool = partial_state
+        .with_db(|conn| {
+            let mut stmt = conn.prepare("PRAGMA table_info(model_versions)")?;
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for c in cols {
+                if c? == "teacher_field_f1" {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .expect("check teacher_field_f1");
+    assert!(has_teacher_f1);
+    let _ = std::fs::remove_file(&partial_db_path);
+
     let _ = std::fs::remove_file(&db_path);
     let _ = std::fs::remove_file(format!("{db_str}-wal"));
     let _ = std::fs::remove_file(format!("{db_str}-shm"));

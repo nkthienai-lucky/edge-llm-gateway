@@ -146,14 +146,20 @@ Append-only log. Format mỗi mục: ngày, phân loại (`SUCCESS` / `WARNING` 
 ## 2026-12-04 WARNING: Modal `vllm serve` prewarm must be route-scoped with a `1.5s` `/health` probe
 
 - **What happened:** Without route scoping and a short-lived warm cache, probing Modal on every request would add latency to teacher routes (`auto:fastest`), and cold Modal wakeups exceed Worker CPU/TTFT budgets unless handled separately.
-- **Why:** Modal `vLLM` with GPU Memory Snapshots still needs `~12s` on cold wake (`503` while loading) and should only be prewarmed for `auto:distilled` or explicit `modal-vllm` routes.
-- **Next time:** Keep `MODAL_HEALTH_PREWARM` scoped strictly to `auto:distilled` and explicit `modal-vllm` (`1,500 ms` probe timeout, `30,000 ms` warm-state cache TTL in `worker/src/router.ts`, and `1.5s` `probe_local_vllm_health` in `serving/modal_vllm.py`).
+- **Why:** Modal `vLLM` with GPU Memory Snapshots still needs `~12s` on cold wake (`503` while loading) and should only be prewarmed for `auto:distilled` or `auto:quota` routes.
+- **Next time:** Keep `MODAL_HEALTH_PREWARM` scoped strictly to `auto:distilled` and `auto:quota` (`1,500 ms` probe timeout, `30,000 ms` warm-state cache TTL in `worker/src/router.ts`, and `1.5s` `probe_local_vllm_health` in `serving/modal_vllm.py`).
 
 ## 2026-12-04 SUCCESS: M3 full 4-stack verification & live Cloudflare Staging smoke (`3bfd54fe-015e-48cd-8bb8-f1f8a3856a6a`, `60.33 KiB` gzip)
 
 - **What happened:** Verified all 4 stacks offline (`ui` `4/4` + `276,470` B `ui/dist`, `eval/SHA256SUMS` OK, `ops/grafana-dashboard.json` `15` panels valid, `worker` `14` files `129/129` + `0` TS errors + `61,583` B gzipped `dist/index.js`, Rust `48/48` + `0` clippy warnings + pure `rustls`, Python `training` `19/19` + `serving` `9/9`), applied D1 `0005_m3_flywheel_registry.sql`, deployed staging (`Version ID: 3bfd54fe-015e-48cd-8bb8-f1f8a3856a6a`, `284.94 KiB` / `60.33 KiB` gzip), and verified live M3 smoke (`GET /` `200` SPA, `X-GW-Session` `200` at `837ms`, `gw-cli eval --limit 5` `schema_pass_rate=1.0` / `field_f1=0.9464` / `errors=0`, `POST /admin/feedback` `200`, `gw-cli flywheel export` `1` NDJSON row, `gw-cli model register` `201` + `gw-cli model promote` gate rejection `HTTP 400`, plus full key/cache/D1 cleanup).
 - **Why:** Note that `gw-cli eval --limit 5` measured end-to-end client-to-edge-to-Gemini latency (`p50=2200.15ms`, `p95=2588.8ms`), triggering the `baseline.json` `1.2 * 1200ms = 1440ms` latency regression gate (`exit=1`) even though schema/F1/tool/abstention hit `1.0`/`0.9464`/`1.0`/`1.0`.
 - **Next time:** When running `gw-cli eval` from a remote client against `eval/baseline.json`, account for round-trip non-streaming generation time vs TTFT in `--max-p95-multiplier` or `baseline.json`, and run live GPU/Modal/Langfuse/Grafana verification once those M4 credentials are provisioned.
+
+## 2026-12-04 SUCCESS: M3 whole-branch Pro audit fix pass (`130/130` Worker, `48/48` Rust, `5/5` UI, `28/28` Python)
+
+- **What happened:** Resolved all 4 Important findings (`[I-1]` `POST /admin/feedback` no longer creates synthetic empty `flywheel_samples` rows without `expected_json`, preserves existing `schema_valid`/`output_json`, guards concurrent duplicate `request_id` inserts, and updates UI feedback labels; `[I-2]` constrained `429` route telemetry and `llmops.ts` `gw.route` attributes against untrusted headers/models; `[I-3]` fixed `ops/grafana-dashboard.json` Loki `failover_count > 0`, PromQL `max by (...) (quantile_over_time(...))`, removed nonexistent `gw_worker_cpu_ms`, and scoped Panel 102 `0.02` red threshold to Ref `C`; `[I-4]` added exact `"/v1"` and `"/admin"` to `worker/wrangler.jsonc` `run_worker_first`) plus safe Minor fixes (`[M-1]` independent `0005` column migration checks, `[M-2]`/`[M-3]` UTF-8 Basic Auth and `BigInt` finiteness guards, `[M-4]` `gw-cli eval` `errors == 0` and `abstention_accuracy >= 0.90` gates, `[M-5]` unshadowed negative `assertRaises`, `[M-8]` `gguf_iq3_s` option, `encodeURIComponent` IDs, and URL-normalized `assertRelativeAdminPath`, `[M-11]` corrected Modal prewarm route wording above).
+- **Why:** Whole-branch cross-layer review caught subtle edge cases in feedback data integrity, strict-privacy `429` telemetry, Grafana query validity, and `[assets]` exact-path routing.
+- **Next time:** Re-deploy Cloudflare staging from the main session after final review so live staging reflects these post-audit fixes.
 
 
 

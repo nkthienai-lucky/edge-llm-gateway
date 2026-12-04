@@ -235,6 +235,14 @@ function attachExperimentAndPromptHeaders(
   });
 }
 
+const CANONICAL_429_ROUTE_MODES = new Set<string>([
+  "auto:fastest",
+  "auto:smart",
+  "auto:quota",
+  "auto:distilled",
+  "explicit",
+]);
+
 /**
  * Executes the shared chat completion pipeline: rate limiting, routing,
  * L1/L2 cache lookup, circuit-breaker-aware failover, and async cache/telemetry
@@ -264,12 +272,13 @@ export async function executeChatPipeline(
     await checkAndIncrementRateLimit(env.DB, auth, estTokens, nowSec);
   } catch (err) {
     if (err instanceof GatewayError && err.status === 429) {
-      const routeHeader = req.headers.get("x-gw-route")?.trim();
-      const routeLabel =
-        routeHeader ||
-        (typeof rawBody.model === "string" && rawBody.model.trim().length > 0
-          ? rawBody.model.trim()
-          : env.DEFAULT_ROUTE_MODE || "auto:fastest");
+      const routeHeader = req.headers.get("x-gw-route")?.trim() ?? "";
+      const defaultRoute = env.DEFAULT_ROUTE_MODE?.trim() ?? "";
+      const routeLabel = CANONICAL_429_ROUTE_MODES.has(routeHeader)
+        ? routeHeader
+        : CANONICAL_429_ROUTE_MODES.has(defaultRoute)
+          ? defaultRoute
+          : "auto:fastest";
       ctx.waitUntil(
         exportLlmopsTelemetryWaitUntil(env, auth, {
           requestId,

@@ -1188,10 +1188,18 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
     let p95_ttft_ms = (percentile(&latencies_ms, 0.95) * 100.0).round() / 100.0;
 
     let mut failures = Vec::new();
+    if errors > 0 {
+        failures.push(format!("errors ({errors}) > 0"));
+    }
     if schema_pass_rate + 1e-12 < cfg.min_schema_pass {
         failures.push(format!(
             "schema_pass_rate ({schema_pass_rate:.4}) < min_schema_pass ({:.4})",
             cfg.min_schema_pass
+        ));
+    }
+    if abstention_accuracy + 1e-12 < 0.90 {
+        failures.push(format!(
+            "abstention_accuracy ({abstention_accuracy:.4}) < 0.9000"
         ));
     }
     if let Some(ref base) = baseline {

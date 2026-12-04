@@ -594,38 +594,30 @@ class QuantBenchmarkTests(unittest.TestCase):
             eval_variant_predictions(rows, [_oracle_openai_response(r) for r in rows], tokens_per_sec=True)  # type: ignore[arg-type]
 
         valid_sha = "a" * 64
-        with self.assertRaises(ValueError):
-            build_model_version_payload(
-                model_id="bad\nid",
-                base_model="Qwen/Qwen3.5-4B",
-                method="bf16_lora_sft",
-                quantization="nvfp4",
-                serving_target="local-llama-server",
-                artifact_uri="r2://m/a",
-                artifact_sha256=valid_sha,
-                eval_dataset_sha256=valid_sha,
-                schema_pass_rate=1.0,
-                field_f1=0.95,
-                abstention_accuracy=1.0,
-                p95_ttft_ms=-10,
-                teacher_field_f1=0.9,
-            )
-        with self.assertRaises(ValueError):
-            build_model_version_payload(
-                model_id="mv-ok-nvfp4",
-                base_model="Qwen/Qwen3.5-4B",
-                method="bf16_lora_sft",
-                quantization="nvfp4",
-                serving_target="local-llama-server",
-                artifact_uri=" ",
-                artifact_sha256=valid_sha,
-                eval_dataset_sha256="short",
-                schema_pass_rate=1.5,
-                field_f1=0.95,
-                abstention_accuracy=1.0,
-                p95_ttft_ms=100,
-                teacher_field_f1=0.9,
-            )
+        valid_payload_kwargs = {
+            "model_id": "mv-ok-nvfp4",
+            "base_model": "Qwen/Qwen3.5-4B",
+            "method": "bf16_lora_sft",
+            "quantization": "nvfp4",
+            "serving_target": "local-llama-server",
+            "artifact_uri": "r2://m/a",
+            "artifact_sha256": valid_sha,
+            "eval_dataset_sha256": valid_sha,
+            "schema_pass_rate": 1.0,
+            "field_f1": 0.95,
+            "abstention_accuracy": 1.0,
+            "p95_ttft_ms": 100,
+            "teacher_field_f1": 0.9,
+        }
+        for bad_override in (
+            {"model_id": "bad\nid"},
+            {"p95_ttft_ms": -10},
+            {"artifact_uri": " "},
+            {"eval_dataset_sha256": "short"},
+            {"schema_pass_rate": 1.5},
+        ):
+            with self.assertRaises(ValueError):
+                build_model_version_payload(**{**valid_payload_kwargs, **bad_override})  # type: ignore[arg-type]
 
         # 3. HTTP error + invalid predicted_ms + http_errors field surfaced in report
         class _BadHandler(BaseHTTPRequestHandler):

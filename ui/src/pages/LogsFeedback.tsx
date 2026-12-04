@@ -86,8 +86,9 @@ export default function LogsFeedback({
       const res = await adminFetch<{
         ok: boolean;
         request_id: string;
-        flywheel_sample_id: string;
+        flywheel_sample_id: string | null;
         judge_score: number;
+        langfuse_queued?: boolean;
       }>("/admin/feedback", {
         method: "POST",
         body: JSON.stringify({
@@ -100,7 +101,9 @@ export default function LogsFeedback({
         [requestId]: {
           score: res.judge_score,
           pending: false,
-          message: `Saved ${res.judge_score.toFixed(1)} (${res.flywheel_sample_id})`,
+          message: res.flywheel_sample_id
+            ? `Saved ${res.judge_score.toFixed(1)} (${res.flywheel_sample_id})`
+            : `Saved ${res.judge_score.toFixed(1)} (Langfuse)`,
         },
       }));
     } catch (err) {

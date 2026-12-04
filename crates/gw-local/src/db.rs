@@ -80,28 +80,42 @@ impl LocalDb {
                 .with_context(|| format!("failed to apply migration {name}"))?;
         }
 
-        let has_abstention_accuracy = {
+        let (has_abstention_accuracy, has_teacher_field_f1) = {
             let mut stmt = conn
                 .prepare("PRAGMA table_info(model_versions)")
                 .context("failed to inspect model_versions columns")?;
             let cols = stmt
                 .query_map([], |row| row.get::<_, String>(1))
                 .context("failed to query model_versions table_info")?;
-            let mut found = false;
+            let mut abstention = false;
+            let mut teacher_f1 = false;
             for col in cols {
-                if col.context("failed to decode model_versions column name")?
-                    == "abstention_accuracy"
+                match col
+                    .context("failed to decode model_versions column name")?
+                    .as_str()
                 {
-                    found = true;
-                    break;
+                    "abstention_accuracy" => abstention = true,
+                    "teacher_field_f1" => teacher_f1 = true,
+                    _ => {}
                 }
             }
-            found
+            (abstention, teacher_f1)
         };
 
-        if !has_abstention_accuracy {
+        if !has_abstention_accuracy && !has_teacher_field_f1 {
             conn.execute_batch(MIGRATION_0005)
                 .context("failed to apply migration 0005_m3_flywheel_registry.sql")?;
+        } else {
+            if !has_abstention_accuracy {
+                conn.execute_batch(
+                    "ALTER TABLE model_versions ADD COLUMN abstention_accuracy REAL NOT NULL DEFAULT 0.0;",
+                )
+                .context("failed to add model_versions.abstention_accuracy")?;
+            }
+            if !has_teacher_field_f1 {
+                conn.execute_batch("ALTER TABLE model_versions ADD COLUMN teacher_field_f1 REAL;")
+                    .context("failed to add model_versions.teacher_field_f1")?;
+            }
         }
 
         Ok(Self {

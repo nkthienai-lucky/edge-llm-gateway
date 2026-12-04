@@ -388,6 +388,8 @@ enum MockEvalBehavior {
     BadSchemaOnRow(usize),
     SlowDelayMs(u64),
     WrongFieldValues,
+    HttpErrorOnRow(usize),
+    SkipAbstention,
 }
 
 async fn spawn_eval_mock_server(behavior: MockEvalBehavior) -> String {
@@ -435,6 +437,15 @@ async fn spawn_eval_mock_server(behavior: MockEvalBehavior) -> String {
                 let row = map.get(user).expect("dataset row exists in mock map");
                 let tt = row["task_type"].as_str().unwrap();
 
+                if let MockEvalBehavior::HttpErrorOnRow(bad_idx) = behavior
+                    && idx == bad_idx
+                {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(json!({ "error": { "message": "upstream failure" } })),
+                    );
+                }
+
                 if let MockEvalBehavior::BadSchemaOnRow(bad_idx) = behavior
                     && idx % 10 == bad_idx
                 {
@@ -452,6 +463,13 @@ async fn spawn_eval_mock_server(behavior: MockEvalBehavior) -> String {
                 if tt == "json_extract" {
                     assert!(req.get("response_format").is_some());
                     let mut reply = row["expected_json"].clone();
+                    if matches!(behavior, MockEvalBehavior::SkipAbstention)
+                        && row["should_abstain"] == true
+                        && let Some(obj) = reply.as_object_mut()
+                    {
+                        obj.insert("abstain".to_string(), json!(false));
+                        obj.insert("missing_fields".to_string(), json!([]));
+                    }
                     if matches!(behavior, MockEvalBehavior::WrongFieldValues)
                         && let Some(obj) = reply.as_object_mut()
                     {
@@ -488,6 +506,28 @@ async fn spawn_eval_mock_server(behavior: MockEvalBehavior) -> String {
                 // tool_call
                 assert!(req.get("tools").is_some());
                 if row["should_abstain"] == true {
+                    if matches!(behavior, MockEvalBehavior::SkipAbstention) {
+                        return (
+                            StatusCode::OK,
+                            axum::Json(json!({
+                                "choices": [{
+                                    "index": 0,
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": null,
+                                        "tool_calls": [{
+                                            "id": "call_wrong_abstain",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "hallucinated_tool",
+                                                "arguments": "{}"
+                                            }
+                                        }]
+                                    }
+                                }]
+                            })),
+                        );
+                    }
                     return (
                         StatusCode::OK,
                         axum::Json(json!({
@@ -671,6 +711,44 @@ async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_n
     .unwrap();
     assert!(!f1_fail.success);
     assert!(f1_fail.stderr.contains("field_f1"));
+
+    // 4. errors > 0 fails even when schema_pass_rate >= 0.95 (1/25 error -> 0.96 schema pass)
+    let err_url = spawn_eval_mock_server(MockEvalBehavior::HttpErrorOnRow(0)).await;
+    let err_fail = run_eval(&EvalConfig {
+        dataset: root.join("eval/dev.jsonl"),
+        limit: Some(25),
+        route: "auto:quota".to_string(),
+        url: err_url,
+        api_key: "gw_live_eval_key_12345".to_string(),
+        baseline: None,
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.2,
+        min_f1_ratio: 0.90,
+        out_metrics: None,
+    })
+    .await
+    .unwrap();
+    assert!(!err_fail.success);
+    assert!(err_fail.stderr.contains("errors (1) > 0"));
+
+    // 5. abstention_accuracy < 0.90 fails even when schema_pass_rate == 1.0
+    let abstain_url = spawn_eval_mock_server(MockEvalBehavior::SkipAbstention).await;
+    let abstain_fail = run_eval(&EvalConfig {
+        dataset: root.join("eval/dev.jsonl"),
+        limit: None,
+        route: "auto:quota".to_string(),
+        url: abstain_url,
+        api_key: "gw_live_eval_key_12345".to_string(),
+        baseline: None,
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.2,
+        min_f1_ratio: 0.90,
+        out_metrics: None,
+    })
+    .await
+    .unwrap();
+    assert!(!abstain_fail.success);
+    assert!(abstain_fail.stderr.contains("abstention_accuracy"));
 
     let _ = std::fs::remove_file(&tight_baseline);
 }

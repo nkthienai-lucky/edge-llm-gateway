@@ -887,4 +887,137 @@ describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)
       }),
     ).resolves.toBeUndefined();
   });
+
+  it("8. redacts untrusted 429 route telemetry, encodes UTF-8 Basic Auth consistently, and guards NaN totalMs", async () => {
+    const { rawKey } = await createVirtualKey({ rpmLimit: 1 });
+    const captured: CapturedCall[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      if (url.includes("langfuse.com") || url.includes("grafana.net")) {
+        const headers: Record<string, string> = {};
+        new Headers(init?.headers).forEach((v, k) => {
+          headers[k.toLowerCase()] = v;
+        });
+        const bodyText = typeof init?.body === "string" ? init.body : "";
+        captured.push({
+          url,
+          method: init?.method ?? "GET",
+          headers,
+          redirect: init?.redirect,
+          bodyText,
+          bodyJson: bodyText ? JSON.parse(bodyText) : null,
+        });
+        return new Response("{}", { status: 200 });
+      }
+      return makeChatResponse("ok");
+    });
+
+    const utf8LangfuseEnv: Partial<Env> = {
+      ...LANGFUSE_ENV,
+      LANGFUSE_SECRET_KEY: "sk_việt_nam_🔑",
+      ...GRAFANA_ENV,
+    };
+
+    // Consume the 1 RPM quota
+    const first = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${rawKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "auto:fastest", messages: [{ role: "user", content: "hi" }] }),
+      }),
+      utf8LangfuseEnv,
+    );
+    expect(first.res.status).toBe(200);
+
+    // 2nd request hits 429 with untrusted X-GW-Route and PII in rawBody.model under strict privacy
+    captured.length = 0;
+    const rateLimited = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+          "X-GW-Route": "secret-tenant-route-alice@example.com",
+          "X-Data-Privacy": "strict",
+        },
+        body: JSON.stringify({
+          model: "secret-model-bob@corp.vn",
+          messages: [{ role: "user", content: "blocked prompt" }],
+        }),
+      }),
+      utf8LangfuseEnv,
+    );
+    expect(rateLimited.res.status).toBe(429);
+
+    const lf429 = captured.find((c) => c.url.includes("langfuse.com"))!;
+    expect(lf429).toBeDefined();
+    expect(lf429.bodyText).not.toContain("secret-tenant-route");
+    expect(lf429.bodyText).not.toContain("alice@example.com");
+    expect(lf429.bodyText).not.toContain("bob@corp.vn");
+    expect(lf429.bodyText).not.toContain("secret-model");
+
+    // Verify UTF-8 Basic Auth matches TextEncoder UTF-8 bytes
+    const rawUtf8Creds = `${utf8LangfuseEnv.LANGFUSE_PUBLIC_KEY}:${utf8LangfuseEnv.LANGFUSE_SECRET_KEY}`;
+    const utf8Bytes = new TextEncoder().encode(rawUtf8Creds);
+    let bin = "";
+    for (const b of utf8Bytes) bin += String.fromCharCode(b);
+    expect(lf429.headers.authorization).toBe(`Basic ${btoa(bin)}`);
+
+    const grafanaLog429 = captured.find((c) => c.url.endsWith("/v1/logs"))!;
+    expect(grafanaLog429.bodyText).not.toContain("secret-tenant-route");
+    expect(grafanaLog429.bodyText).not.toContain("secret-model");
+
+    // Direct helper check: NaN totalMs and untrusted routeMode in strict vs standard mode
+    captured.length = 0;
+    const auth: AuthContext = {
+      tenantId: "ten_default",
+      tenantPlan: "free",
+      privacyMode: "standard",
+      dailyBudgetUsd: 0,
+      apiKeyId: "key_1",
+      scopes: ["chat"],
+      allowedRoutes: ["auto:fastest"],
+      rpmLimit: 100,
+      rpdLimit: 1000,
+      tpmLimit: 100000,
+      isInternal: false,
+    };
+    const mergedEnv: Env = {
+      ...(env as unknown as Env),
+      ...LANGFUSE_ENV,
+      ...GRAFANA_ENV,
+    };
+    await expect(
+      exportLlmopsTelemetryWaitUntil(mergedEnv, auth, {
+        requestId: "req_nan_total",
+        routeMode: "untrusted:route_pii",
+        provider: "none",
+        modelUsed: "none",
+        promptRef: null,
+        experimentRef: null,
+        cacheStatus: "BYPASS",
+        statusCode: 429,
+        errorCode: "rate_limit_exceeded",
+        ttftMs: null,
+        totalMs: Number.NaN,
+        promptTokens: 0,
+        completionTokens: 0,
+        estimatedCostUsd: 0,
+        ok: false,
+        createdAtSec: 1733270400,
+        failedAttempts: [],
+        privacyStrict: true,
+      }),
+    ).resolves.toBeUndefined();
+
+    const strictLf = captured.find((c) => c.url.includes("langfuse.com"))!;
+    expect(strictLf.bodyText).not.toContain("untrusted:route_pii");
+    expect(strictLf.bodyText).toContain('"route":"redacted"');
+
+    const nanMetrics = captured.find((c) => c.url.endsWith("/v1/metrics"))!;
+    expect(nanMetrics).toBeDefined();
+    expect(nanMetrics.bodyText).not.toContain("untrusted:route_pii");
+    expect(nanMetrics.bodyText).toContain('"stringValue":"redacted"');
+  });
 });

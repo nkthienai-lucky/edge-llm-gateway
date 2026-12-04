@@ -19,6 +19,7 @@ export const ALL_PROVIDER_IDS: readonly ProviderId[] = [
   "modal-vllm",
   "cerebras-opt",
   "custom-openai",
+  "proxyllm",
 ];
 
 let healthCache: Map<ProviderId, ProviderHealthRow> | null = null;

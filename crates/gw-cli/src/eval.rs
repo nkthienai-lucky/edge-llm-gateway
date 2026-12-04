@@ -78,6 +78,8 @@ pub struct EvalConfig {
     pub min_schema_pass: f64,
     pub max_p95_multiplier: f64,
     pub min_f1_ratio: f64,
+    pub stream: bool,
+    pub require_provider: Option<String>,
     pub out_metrics: Option<PathBuf>,
 }
 
@@ -158,6 +160,7 @@ struct ExpectedToolCall {
 pub struct EvalSummary {
     pub dataset: String,
     pub route: String,
+    pub stream: bool,
     pub sample_count: usize,
     pub schema_pass_rate: f64,
     pub field_f1: f64,
@@ -165,6 +168,10 @@ pub struct EvalSummary {
     pub abstention_accuracy: f64,
     pub p50_ttft_ms: f64,
     pub p95_ttft_ms: f64,
+    pub p50_wall_ms: f64,
+    pub p95_wall_ms: f64,
+    pub provider_counts: BTreeMap<String, usize>,
+    pub provider_mismatches: usize,
     pub errors: usize,
     pub passed: bool,
     pub failures: Vec<String>,
@@ -941,12 +948,12 @@ pub async fn run_flywheel_score(cfg: &FlywheelScoreConfig) -> Result<CommandOutc
     })
 }
 
-fn build_eval_request_payload(row: &EvalRow, route: &str) -> Value {
+fn build_eval_request_payload(row: &EvalRow, route: &str, stream: bool) -> Value {
     let mut payload = json!({
         "model": route,
         "messages": row.messages,
         "temperature": 0,
-        "stream": false,
+        "stream": stream,
     });
     let obj = payload.as_object_mut().expect("object");
     if row.task_type == "json_extract"
@@ -1087,6 +1094,288 @@ fn evaluate_tool_call_response(
     (schema_ok, f1, true, Some(name_match))
 }
 
+fn extract_provider_header(headers: &reqwest::header::HeaderMap) -> String {
+    headers
+        .get("x-gw-provider")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn extract_server_ttft_ms(headers: &reqwest::header::HeaderMap) -> Option<f64> {
+    headers
+        .get("x-gw-ttft-ms")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+#[derive(Default)]
+struct StreamToolCallAcc {
+    id: Option<String>,
+    kind: Option<String>,
+    name: String,
+    arguments: String,
+}
+
+#[derive(Default)]
+struct SseAccumulator {
+    role: Option<String>,
+    content: String,
+    refusal: String,
+    tool_calls: BTreeMap<usize, StreamToolCallAcc>,
+    first_delta_ms: Option<f64>,
+    saw_choice: bool,
+    done: bool,
+}
+
+fn process_sse_line(
+    acc: &mut SseAccumulator,
+    line: &str,
+    started: Instant,
+) -> std::result::Result<(), ()> {
+    let line = line.trim_end_matches('\r');
+    if line.is_empty() || line.starts_with(':') {
+        return Ok(());
+    }
+    let Some(raw_data) = line.strip_prefix("data:") else {
+        return Ok(());
+    };
+    let data = raw_data.trim();
+    if data.is_empty() {
+        return Ok(());
+    }
+    if data == "[DONE]" {
+        acc.done = true;
+        return Ok(());
+    }
+
+    let event: Value = serde_json::from_str(data).map_err(|_| ())?;
+    if event.get("error").is_some() && event.get("choices").is_none() {
+        return Err(());
+    }
+    let Some(choice) = event
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|c| c.first())
+    else {
+        return Ok(());
+    };
+    acc.saw_choice = true;
+
+    let Some(delta) = choice.get("delta").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    if let Some(r) = delta.get("role").and_then(Value::as_str)
+        && !r.is_empty()
+        && acc.role.is_none()
+    {
+        acc.role = Some(r.to_string());
+    }
+
+    let delta_content = delta.get("content").and_then(Value::as_str);
+    let delta_refusal = delta.get("refusal").and_then(Value::as_str);
+    let delta_tool_calls = delta.get("tool_calls").and_then(Value::as_array);
+
+    let has_first_token = delta_content.is_some_and(|s| !s.is_empty())
+        || delta_refusal.is_some_and(|s| !s.is_empty())
+        || delta_tool_calls.is_some_and(|a| !a.is_empty());
+    if has_first_token && acc.first_delta_ms.is_none() {
+        acc.first_delta_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    if let Some(s) = delta_content {
+        acc.content.push_str(s);
+    }
+    if let Some(s) = delta_refusal {
+        acc.refusal.push_str(s);
+    }
+    if let Some(tcs) = delta_tool_calls {
+        for tc in tcs {
+            let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let entry = acc.tool_calls.entry(idx).or_default();
+            if let Some(id) = tc.get("id").and_then(Value::as_str)
+                && !id.is_empty()
+            {
+                entry.id = Some(id.to_string());
+            }
+            if let Some(kind) = tc.get("type").and_then(Value::as_str)
+                && !kind.is_empty()
+            {
+                entry.kind = Some(kind.to_string());
+            }
+            if let Some(func) = tc.get("function").and_then(Value::as_object) {
+                if let Some(name) = func.get("name").and_then(Value::as_str) {
+                    entry.name.push_str(name);
+                }
+                if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                    entry.arguments.push_str(args);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn consume_sse_response(
+    mut resp: reqwest::Response,
+    started: Instant,
+) -> std::result::Result<(Map<String, Value>, Option<f64>), ()> {
+    let mut byte_buf = Vec::<u8>::new();
+    let mut acc = SseAccumulator::default();
+
+    while !acc.done {
+        let Ok(maybe_chunk) = resp.chunk().await else {
+            return Err(());
+        };
+        let Some(chunk) = maybe_chunk else {
+            break;
+        };
+        byte_buf.extend_from_slice(&chunk);
+        while let Some(newline_pos) = byte_buf.iter().position(|&b| b == b'\n') {
+            let mut line_bytes: Vec<u8> = byte_buf.drain(..=newline_pos).collect();
+            line_bytes.pop();
+            if line_bytes.last() == Some(&b'\r') {
+                line_bytes.pop();
+            }
+            let Ok(line) = String::from_utf8(line_bytes) else {
+                return Err(());
+            };
+            process_sse_line(&mut acc, &line, started)?;
+            if acc.done {
+                break;
+            }
+        }
+    }
+
+    if !acc.done && !byte_buf.is_empty() {
+        if byte_buf.last() == Some(&b'\r') {
+            byte_buf.pop();
+        }
+        let Ok(line) = String::from_utf8(byte_buf) else {
+            return Err(());
+        };
+        process_sse_line(&mut acc, &line, started)?;
+    }
+
+    if !acc.saw_choice {
+        return Err(());
+    }
+
+    let mut msg = Map::new();
+    msg.insert(
+        "role".to_string(),
+        Value::String(acc.role.unwrap_or_else(|| "assistant".to_string())),
+    );
+    msg.insert(
+        "content".to_string(),
+        if acc.content.is_empty() {
+            Value::Null
+        } else {
+            Value::String(acc.content)
+        },
+    );
+    if !acc.refusal.is_empty() {
+        msg.insert("refusal".to_string(), Value::String(acc.refusal));
+    }
+    if !acc.tool_calls.is_empty() {
+        let assembled_tcs: Vec<Value> = acc
+            .tool_calls
+            .into_values()
+            .map(|tc| {
+                json!({
+                    "id": tc.id.unwrap_or_else(|| "call_stream".to_string()),
+                    "type": tc.kind.unwrap_or_else(|| "function".to_string()),
+                    "function": {
+                        "name": tc.name,
+                        "arguments": tc.arguments,
+                    }
+                })
+            })
+            .collect();
+        msg.insert("tool_calls".to_string(), Value::Array(assembled_tcs));
+    }
+
+    Ok((msg, acc.first_delta_ms))
+}
+
+async fn fetch_eval_row(
+    client: &Client,
+    target: &str,
+    api_key: &str,
+    payload: &Value,
+    stream: bool,
+) -> (Option<String>, f64, f64, Option<Map<String, Value>>) {
+    let started = Instant::now();
+    let Ok(resp) = client
+        .post(target)
+        .bearer_auth(api_key)
+        .json(payload)
+        .send()
+        .await
+    else {
+        let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+        return (None, wall_ms, wall_ms, None);
+    };
+
+    let status = resp.status();
+    let provider = extract_provider_header(resp.headers());
+    let server_ttft_ms = extract_server_ttft_ms(resp.headers());
+
+    if !status.is_success() {
+        let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+        return (
+            Some(provider),
+            wall_ms,
+            server_ttft_ms.unwrap_or(wall_ms),
+            None,
+        );
+    }
+
+    if stream {
+        let sse_res = consume_sse_response(resp, started).await;
+        let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+        return match sse_res {
+            Ok((msg, first_delta_ms)) => {
+                let ttft_ms = server_ttft_ms.unwrap_or(first_delta_ms.unwrap_or(wall_ms));
+                (Some(provider), wall_ms, ttft_ms, Some(msg))
+            }
+            Err(()) => (
+                Some(provider),
+                wall_ms,
+                server_ttft_ms.unwrap_or(wall_ms),
+                None,
+            ),
+        };
+    }
+
+    let Ok(body) = resp.text().await else {
+        let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+        return (
+            Some(provider),
+            wall_ms,
+            server_ttft_ms.unwrap_or(wall_ms),
+            None,
+        );
+    };
+    let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let ttft_ms = server_ttft_ms.unwrap_or(wall_ms);
+
+    let Ok(parsed_resp) = serde_json::from_str::<Value>(&body) else {
+        return (Some(provider), wall_ms, ttft_ms, None);
+    };
+    let msg = parsed_resp
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|c| c.first())
+        .and_then(|c| c.get("message"))
+        .and_then(Value::as_object)
+        .cloned();
+    (Some(provider), wall_ms, ttft_ms, msg)
+}
+
 /// Executes `gw-cli eval`, measuring schema pass rate, Field F1, abstention accuracy,
 /// and P50/P95 latency against optional `baseline.json` regression gates.
 pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
@@ -1102,6 +1391,16 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
     if !cfg.min_f1_ratio.is_finite() || !(0.0..=1.0).contains(&cfg.min_f1_ratio) {
         bail!("--min-f1-ratio must be a finite number between 0.0 and 1.0");
     }
+    let expected_provider = match cfg.require_provider.as_deref() {
+        Some(raw) => {
+            let norm = raw.trim().to_lowercase();
+            if norm.is_empty() {
+                bail!("--require-provider must not be empty or whitespace-only");
+            }
+            Some(norm)
+        }
+        None => None,
+    };
 
     let raw = std::fs::read_to_string(&cfg.dataset)
         .with_context(|| format!("failed to read dataset {}", cfg.dataset.display()))?;
@@ -1139,7 +1438,10 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
     let client = build_http_client()?;
     let target = join_url(&cfg.url, "/v1/chat/completions");
 
-    let mut latencies_ms = Vec::with_capacity(rows.len());
+    let mut ttft_latencies_ms = Vec::with_capacity(rows.len());
+    let mut wall_latencies_ms = Vec::with_capacity(rows.len());
+    let mut provider_counts = BTreeMap::<String, usize>::new();
+    let mut provider_mismatches = 0usize;
     let mut schema_passes = 0usize;
     let mut f1_sum = 0.0f64;
     let mut abstention_corrects = 0usize;
@@ -1148,53 +1450,23 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
     let mut errors = 0usize;
 
     for row in &rows {
-        let payload = build_eval_request_payload(row, &cfg.route);
-        let started = Instant::now();
-        let resp_res = client
-            .post(&target)
-            .bearer_auth(&cfg.api_key)
-            .json(&payload)
-            .send()
-            .await;
-        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        latencies_ms.push(elapsed_ms);
+        let payload = build_eval_request_payload(row, &cfg.route, cfg.stream);
+        let (maybe_provider, wall_ms, ttft_ms, maybe_msg) =
+            fetch_eval_row(&client, &target, &cfg.api_key, &payload, cfg.stream).await;
 
-        let Ok(resp) = resp_res else {
-            errors += 1;
-            if row.task_type == "tool_call" && !row.should_abstain {
-                tool_total += 1;
+        wall_latencies_ms.push(wall_ms);
+        ttft_latencies_ms.push(ttft_ms);
+
+        if let Some(provider) = maybe_provider {
+            *provider_counts.entry(provider.clone()).or_insert(0) += 1;
+            if let Some(ref expected) = expected_provider
+                && &provider != expected
+            {
+                provider_mismatches += 1;
             }
-            continue;
-        };
-        let status = resp.status();
-        let Ok(body) = resp.text().await else {
-            errors += 1;
-            if row.task_type == "tool_call" && !row.should_abstain {
-                tool_total += 1;
-            }
-            continue;
-        };
-        if !status.is_success() {
-            errors += 1;
-            if row.task_type == "tool_call" && !row.should_abstain {
-                tool_total += 1;
-            }
-            continue;
         }
-        let Ok(parsed_resp) = serde_json::from_str::<Value>(&body) else {
-            errors += 1;
-            if row.task_type == "tool_call" && !row.should_abstain {
-                tool_total += 1;
-            }
-            continue;
-        };
-        let Some(msg) = parsed_resp
-            .get("choices")
-            .and_then(Value::as_array)
-            .and_then(|c| c.first())
-            .and_then(|c| c.get("message"))
-            .and_then(Value::as_object)
-        else {
+
+        let Some(ref msg) = maybe_msg else {
             errors += 1;
             if row.task_type == "tool_call" && !row.should_abstain {
                 tool_total += 1;
@@ -1230,7 +1502,8 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
         }
     }
 
-    latencies_ms.sort_by(f64::total_cmp);
+    ttft_latencies_ms.sort_by(f64::total_cmp);
+    wall_latencies_ms.sort_by(f64::total_cmp);
     let n = rows.len() as f64;
     let schema_pass_rate = schema_passes as f64 / n;
     let field_f1 = f1_sum / n;
@@ -1240,14 +1513,23 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
     } else {
         tool_matches as f64 / tool_total as f64
     };
-    let p50_ttft_ms = (percentile(&latencies_ms, 0.50) * 100.0).round() / 100.0;
-    let p95_ttft_ms = (percentile(&latencies_ms, 0.95) * 100.0).round() / 100.0;
+    let p50_ttft_ms = (percentile(&ttft_latencies_ms, 0.50) * 100.0).round() / 100.0;
+    let p95_ttft_ms = (percentile(&ttft_latencies_ms, 0.95) * 100.0).round() / 100.0;
+    let p50_wall_ms = (percentile(&wall_latencies_ms, 0.50) * 100.0).round() / 100.0;
+    let p95_wall_ms = (percentile(&wall_latencies_ms, 0.95) * 100.0).round() / 100.0;
 
     // All float gate comparisons use `GATE_FLOAT_EPSILON` (1e-12) consistently to avoid
     // IEEE-754 representation artifacts while matching `worker/src/admin-flywheel.ts`.
     let mut failures = Vec::new();
     if errors > 0 {
         failures.push(format!("errors ({errors}) > 0"));
+    }
+    if provider_mismatches > 0
+        && let Some(ref expected_norm) = expected_provider
+    {
+        failures.push(format!(
+            "{provider_mismatches} responses did not match --require-provider '{expected_norm}'"
+        ));
     }
     if schema_pass_rate + GATE_FLOAT_EPSILON < cfg.min_schema_pass {
         failures.push(format!(
@@ -1288,6 +1570,7 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
     let summary = EvalSummary {
         dataset: cfg.dataset.display().to_string(),
         route: cfg.route.clone(),
+        stream: cfg.stream,
         sample_count: rows.len(),
         schema_pass_rate: (schema_pass_rate * 10000.0).round() / 10000.0,
         field_f1: (field_f1 * 10000.0).round() / 10000.0,
@@ -1295,6 +1578,10 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
         abstention_accuracy: (abstention_accuracy * 10000.0).round() / 10000.0,
         p50_ttft_ms,
         p95_ttft_ms,
+        p50_wall_ms,
+        p95_wall_ms,
+        provider_counts,
+        provider_mismatches,
         errors,
         passed,
         failures: failures.clone(),

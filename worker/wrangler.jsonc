@@ -75,7 +75,9 @@
         "MISTRAL_MODEL": "mistral-small-latest",
         "SAMBANOVA_MODEL": "openai/gpt-oss-120b",
         "CUSTOM_OPENAI_BASE_URL": "https://api.vilao.ai/v1",
-        "CUSTOM_OPENAI_MODEL": "jpt/gpt-5.6-luna"
+        "CUSTOM_OPENAI_MODEL": "jpt/gpt-5.6-luna",
+        "PROXYLLM_BASE_URL": "https://api.proxyllm.eu/v1",
+        "PROXYLLM_MODEL": "claude-sonnet-5-5"
       }
     },
     "production": {
@@ -111,7 +113,9 @@
         "MISTRAL_MODEL": "mistral-small-latest",
         "SAMBANOVA_MODEL": "openai/gpt-oss-120b",
         "CUSTOM_OPENAI_BASE_URL": "https://api.vilao.ai/v1",
-        "CUSTOM_OPENAI_MODEL": "jpt/gpt-5.6-luna"
+        "CUSTOM_OPENAI_MODEL": "jpt/gpt-5.6-luna",
+        "PROXYLLM_BASE_URL": "https://api.proxyllm.eu/v1",
+        "PROXYLLM_MODEL": "claude-sonnet-5-5"
       }
     }
   }

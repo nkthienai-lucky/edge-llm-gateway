@@ -588,6 +588,8 @@ async fn eval_passes_on_compliant_mock_server_and_writes_metrics() {
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.0,
         min_f1_ratio: 0.90,
+        stream: false,
+        require_provider: None,
         out_metrics: Some(out_metrics.clone()),
     })
     .await
@@ -626,6 +628,8 @@ async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_n
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.2,
         min_f1_ratio: 0.90,
+        stream: false,
+        require_provider: None,
         out_metrics: None,
     })
     .await
@@ -686,6 +690,8 @@ async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_n
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.2,
         min_f1_ratio: 0.90,
+        stream: false,
+        require_provider: None,
         out_metrics: None,
     })
     .await
@@ -705,6 +711,8 @@ async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_n
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.0,
         min_f1_ratio: 0.90,
+        stream: false,
+        require_provider: None,
         out_metrics: None,
     })
     .await
@@ -724,6 +732,8 @@ async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_n
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.2,
         min_f1_ratio: 0.90,
+        stream: false,
+        require_provider: None,
         out_metrics: None,
     })
     .await
@@ -743,6 +753,8 @@ async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_n
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.2,
         min_f1_ratio: 0.90,
+        stream: false,
+        require_provider: None,
         out_metrics: None,
     })
     .await
@@ -917,6 +929,8 @@ async fn eval_rejects_limit_zero_and_enforces_1200ms_p95_cap_without_baseline() 
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.0,
         min_f1_ratio: 0.90,
+        stream: false,
+        require_provider: None,
         out_metrics: None,
     })
     .await;
@@ -935,6 +949,8 @@ async fn eval_rejects_limit_zero_and_enforces_1200ms_p95_cap_without_baseline() 
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.0,
         min_f1_ratio: 0.90,
+        stream: false,
+        require_provider: None,
         out_metrics: None,
     })
     .await
@@ -965,6 +981,8 @@ async fn eval_rejects_limit_zero_and_enforces_1200ms_p95_cap_without_baseline() 
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.0,
         min_f1_ratio: 0.90,
+        stream: false,
+        require_provider: None,
         out_metrics: None,
     })
     .await
@@ -1058,4 +1076,454 @@ async fn url_userinfo_and_query_are_stripped_from_cli_error_context() {
     assert!(!msg.contains("api_key=leak"));
     assert!(!msg.contains("#frag"));
     assert!(msg.contains("127.0.0.1:1"));
+}
+
+async fn read_http_request_body(stream: &mut tokio::net::TcpStream) -> Value {
+    use tokio::io::AsyncReadExt;
+
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    let header_end = loop {
+        let n = stream.read(&mut tmp).await.expect("read request");
+        assert!(n > 0, "unexpected EOF before headers");
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+
+    let headers_str = String::from_utf8_lossy(&buf[..header_end]);
+    let content_length = headers_str
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+
+    while buf.len() < header_end + content_length {
+        let n = stream.read(&mut tmp).await.expect("read request body");
+        assert!(n > 0, "unexpected EOF reading body");
+        buf.extend_from_slice(&tmp[..n]);
+    }
+
+    serde_json::from_slice(&buf[header_end..header_end + content_length])
+        .expect("valid JSON request body")
+}
+
+#[tokio::test]
+async fn eval_stream_sse_reassembles_split_chunks_tool_calls_and_measures_first_delta_ttft() {
+    use tokio::io::AsyncWriteExt;
+
+    let dataset_path = temp_path("stream_sse_dataset", "jsonl");
+    let row_json = json!({
+        "id": "stream_json_1",
+        "task_type": "json_extract",
+        "messages": [{"role": "user", "content": "Extract customer Nguyễn Văn An"}],
+        "json_schema": {
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "abstain": { "type": "boolean" }
+            },
+            "required": ["name", "abstain"],
+            "additionalProperties": false
+        },
+        "expected_json": { "name": "Nguyễn Văn An", "abstain": false },
+        "should_abstain": false
+    });
+    let row_tool = json!({
+        "id": "stream_tool_1",
+        "task_type": "tool_call",
+        "messages": [{"role": "user", "content": "Weather in Đà Nẵng for 3 days"}],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": { "type": "string" },
+                        "days": { "type": "integer" }
+                    },
+                    "required": ["city", "days"],
+                    "additionalProperties": false
+                }
+            }
+        }],
+        "expected_tool_call": {
+            "name": "get_weather",
+            "arguments": { "city": "Đà Nẵng", "days": 3 }
+        },
+        "should_abstain": false
+    });
+    std::fs::write(&dataset_path, format!("{row_json}\n{row_tool}\n")).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let req_idx = Arc::new(AtomicUsize::new(0));
+    let req_idx_srv = Arc::clone(&req_idx);
+
+    tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let idx = req_idx_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let req = read_http_request_body(&mut socket).await;
+                assert_eq!(req["stream"], json!(true));
+
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-GW-Provider: Modal-VLLM\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                socket.flush().await.unwrap();
+
+                // Role-only empty chunk must not trigger first_delta_ms.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                socket
+                    .write_all(
+                        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+                    )
+                    .await
+                    .unwrap();
+                socket.flush().await.unwrap();
+
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                if idx == 0 {
+                    // First non-empty content delta triggers first_delta_ms (~10ms).
+                    socket
+                        .write_all(
+                            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"name\\\":\"}}]}\n\n",
+                        )
+                        .await
+                        .unwrap();
+                    socket.flush().await.unwrap();
+
+                    // Delay remaining stream chunks so wall_ms >> ttft_ms.
+                    tokio::time::sleep(Duration::from_millis(70)).await;
+
+                    // Deliberately split across `data:` prefix, UTF-8 multi-byte chars, and `\r\n`.
+                    let tail = concat!(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\\\"Nguyễn \"}}]}\r\n\r\n",
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Văn An\\\",\\\"abstain\\\":false}\"}}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    for piece in tail.as_bytes().chunks(5) {
+                        socket.write_all(piece).await.unwrap();
+                        socket.flush().await.unwrap();
+                    }
+                } else {
+                    // First non-empty tool_calls delta triggers first_delta_ms (~10ms).
+                    socket
+                        .write_all(
+                            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_stream_1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"\"}}]}}]}\n\n",
+                        )
+                        .await
+                        .unwrap();
+                    socket.flush().await.unwrap();
+
+                    tokio::time::sleep(Duration::from_millis(70)).await;
+
+                    // Multi-chunk tool call arguments split across `data:` and UTF-8 bytes.
+                    let tail = concat!(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"city\\\":\\\"Đà \"}}]}}]}\n\n",
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"Nẵng\\\",\\\"days\\\":3}\"}}]}}]}\r\n\r\n",
+                        "data: [DONE]\n\n"
+                    );
+                    for piece in tail.as_bytes().chunks(4) {
+                        socket.write_all(piece).await.unwrap();
+                        socket.flush().await.unwrap();
+                    }
+                }
+            });
+        }
+    });
+
+    let outcome = run_eval(&EvalConfig {
+        dataset: dataset_path.clone(),
+        limit: None,
+        route: "auto:distilled".to_string(),
+        url: format!("http://{addr}"),
+        api_key: "gw_live_stream_test_12345".to_string(),
+        baseline: None,
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.0,
+        min_f1_ratio: 0.90,
+        stream: true,
+        require_provider: Some("modal-vllm".to_string()),
+        out_metrics: None,
+    })
+    .await
+    .expect("run_eval streaming SSE");
+
+    assert!(outcome.success, "streaming eval failed: {}", outcome.stderr);
+    let summary: Value = serde_json::from_str(&outcome.stdout).unwrap();
+    assert_eq!(summary["stream"], true);
+    assert_eq!(summary["sample_count"], 2);
+    assert_eq!(summary["schema_pass_rate"], 1.0);
+    assert_eq!(summary["field_f1"], 1.0);
+    assert_eq!(summary["tool_accuracy"], 1.0);
+    assert_eq!(summary["abstention_accuracy"], 1.0);
+    assert_eq!(summary["provider_counts"], json!({ "modal-vllm": 2 }));
+    assert_eq!(summary["provider_mismatches"], 0);
+
+    let p95_ttft = summary["p95_ttft_ms"].as_f64().unwrap();
+    let p95_wall = summary["p95_wall_ms"].as_f64().unwrap();
+    assert!(
+        p95_ttft < p95_wall,
+        "expected p95_ttft_ms ({p95_ttft}) < p95_wall_ms ({p95_wall})"
+    );
+    assert!(
+        p95_wall >= 70.0,
+        "expected p95_wall_ms ({p95_wall}) >= 70ms"
+    );
+
+    let _ = std::fs::remove_file(&dataset_path);
+}
+
+#[tokio::test]
+async fn eval_require_provider_enforces_header_match_and_rejects_empty() {
+    let dataset_path = temp_path("require_provider_ds", "jsonl");
+    let row = json!({
+        "id": "rp_1",
+        "task_type": "json_extract",
+        "messages": [{"role": "user", "content": "Extract ok"}],
+        "json_schema": {
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" }, "abstain": { "type": "boolean" } },
+            "required": ["ok", "abstain"],
+            "additionalProperties": false
+        },
+        "expected_json": { "ok": true, "abstain": false },
+        "should_abstain": false
+    });
+    std::fs::write(&dataset_path, format!("{row}\n{row}\n")).unwrap();
+
+    // Reject empty/whitespace-only --require-provider cleanly
+    let empty_err = run_eval(&EvalConfig {
+        dataset: dataset_path.clone(),
+        limit: None,
+        route: "auto:distilled".to_string(),
+        url: "http://127.0.0.1:1".to_string(),
+        api_key: "gw_live_test_12345".to_string(),
+        baseline: None,
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.0,
+        min_f1_ratio: 0.90,
+        stream: false,
+        require_provider: Some("   ".to_string()),
+        out_metrics: None,
+    })
+    .await;
+    assert!(empty_err.is_err());
+    assert!(
+        empty_err
+            .unwrap_err()
+            .to_string()
+            .contains("--require-provider")
+    );
+
+    // Mock server with configurable provider header sequence
+    let mode = Arc::new(AtomicUsize::new(0)); // 0=all modal-vllm, 1=mixed groq, 2=missing header
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mode_srv = Arc::clone(&mode);
+    let cnt_srv = Arc::clone(&counter);
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let m = mode_srv.load(Ordering::SeqCst);
+            let idx = cnt_srv.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let body = axum::Json(json!({
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "{\"ok\":true,\"abstain\":false}"
+                        }
+                    }]
+                }));
+                match (m, idx % 2) {
+                    (0, _) | (1, 0) | (2, 0) => {
+                        (StatusCode::OK, [("x-gw-provider", "modal-vllm")], body).into_response()
+                    }
+                    (1, _) => (StatusCode::OK, [("x-gw-provider", "groq")], body).into_response(),
+                    _ => (StatusCode::OK, body).into_response(),
+                }
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base_url = format!("http://{addr}");
+
+    // 1. All match (testing whitespace + case normalization)
+    let pass_out = run_eval(&EvalConfig {
+        dataset: dataset_path.clone(),
+        limit: None,
+        route: "auto:distilled".to_string(),
+        url: base_url.clone(),
+        api_key: "gw_live_test_12345".to_string(),
+        baseline: None,
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.0,
+        min_f1_ratio: 0.90,
+        stream: false,
+        require_provider: Some(" Modal-VLLM ".to_string()),
+        out_metrics: None,
+    })
+    .await
+    .unwrap();
+    assert!(pass_out.success, "expected pass: {}", pass_out.stderr);
+    let pass_json: Value = serde_json::from_str(&pass_out.stdout).unwrap();
+    assert_eq!(pass_json["provider_counts"], json!({ "modal-vllm": 2 }));
+    assert_eq!(pass_json["provider_mismatches"], 0);
+
+    // 2. One row returns groq -> must fail
+    mode.store(1, Ordering::SeqCst);
+    counter.store(0, Ordering::SeqCst);
+    let groq_fail = run_eval(&EvalConfig {
+        dataset: dataset_path.clone(),
+        limit: None,
+        route: "auto:distilled".to_string(),
+        url: base_url.clone(),
+        api_key: "gw_live_test_12345".to_string(),
+        baseline: None,
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.0,
+        min_f1_ratio: 0.90,
+        stream: false,
+        require_provider: Some("modal-vllm".to_string()),
+        out_metrics: None,
+    })
+    .await
+    .unwrap();
+    assert!(!groq_fail.success);
+    assert!(
+        groq_fail
+            .stderr
+            .contains("1 responses did not match --require-provider 'modal-vllm'")
+    );
+    let groq_json: Value = serde_json::from_str(&groq_fail.stdout).unwrap();
+    assert_eq!(
+        groq_json["provider_counts"],
+        json!({ "groq": 1, "modal-vllm": 1 })
+    );
+    assert_eq!(groq_json["provider_mismatches"], 1);
+
+    // 3. One row omits X-GW-Provider -> recorded as "unknown" and fails
+    mode.store(2, Ordering::SeqCst);
+    counter.store(0, Ordering::SeqCst);
+    let missing_fail = run_eval(&EvalConfig {
+        dataset: dataset_path.clone(),
+        limit: None,
+        route: "auto:distilled".to_string(),
+        url: base_url,
+        api_key: "gw_live_test_12345".to_string(),
+        baseline: None,
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.0,
+        min_f1_ratio: 0.90,
+        stream: false,
+        require_provider: Some("modal-vllm".to_string()),
+        out_metrics: None,
+    })
+    .await
+    .unwrap();
+    assert!(!missing_fail.success);
+    assert!(
+        missing_fail
+            .stderr
+            .contains("1 responses did not match --require-provider 'modal-vllm'")
+    );
+    let missing_json: Value = serde_json::from_str(&missing_fail.stdout).unwrap();
+    assert_eq!(
+        missing_json["provider_counts"],
+        json!({ "modal-vllm": 1, "unknown": 1 })
+    );
+    assert_eq!(missing_json["provider_mismatches"], 1);
+
+    let _ = std::fs::remove_file(&dataset_path);
+}
+
+#[tokio::test]
+async fn eval_non_streaming_uses_server_ttft_header_while_preserving_wall_ms() {
+    let dataset_path = temp_path("server_ttft_ds", "jsonl");
+    let row = json!({
+        "id": "ttft_1",
+        "task_type": "json_extract",
+        "messages": [{"role": "user", "content": "Extract ok"}],
+        "json_schema": {
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" }, "abstain": { "type": "boolean" } },
+            "required": ["ok", "abstain"],
+            "additionalProperties": false
+        },
+        "expected_json": { "ok": true, "abstain": false },
+        "should_abstain": false
+    });
+    std::fs::write(&dataset_path, format!("{row}\n")).unwrap();
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            (
+                StatusCode::OK,
+                [("x-gw-provider", "groq"), ("x-gw-ttft-ms", "14.25")],
+                axum::Json(json!({
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "{\"ok\":true,\"abstain\":false}"
+                        }
+                    }]
+                })),
+            )
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let outcome = run_eval(&EvalConfig {
+        dataset: dataset_path.clone(),
+        limit: None,
+        route: "auto:quota".to_string(),
+        url: format!("http://{addr}"),
+        api_key: "gw_live_test_12345".to_string(),
+        baseline: None,
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.0,
+        min_f1_ratio: 0.90,
+        stream: false,
+        require_provider: None,
+        out_metrics: None,
+    })
+    .await
+    .unwrap();
+
+    assert!(outcome.success, "expected pass: {}", outcome.stderr);
+    let summary: Value = serde_json::from_str(&outcome.stdout).unwrap();
+    assert_eq!(summary["stream"], false);
+    assert_eq!(summary["p50_ttft_ms"], 14.25);
+    assert_eq!(summary["p95_ttft_ms"], 14.25);
+    let p50_wall = summary["p50_wall_ms"].as_f64().unwrap();
+    let p95_wall = summary["p95_wall_ms"].as_f64().unwrap();
+    assert!(p50_wall >= 55.0, "expected p50_wall_ms ({p50_wall}) >= 55");
+    assert!(p95_wall >= 55.0, "expected p95_wall_ms ({p95_wall}) >= 55");
+    assert_eq!(summary["provider_counts"], json!({ "groq": 1 }));
+
+    let _ = std::fs::remove_file(&dataset_path);
 }

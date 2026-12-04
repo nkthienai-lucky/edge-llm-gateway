@@ -47,9 +47,9 @@ flowchart LR
 
 ---
 
-## Cấu trúc Repository (M1–M4 Implemented)
+## Cấu trúc Repository (M1–M5 Implemented)
 
-> **Trạng thái hiện tại:** Toàn bộ **M1 — Core Edge Gateway**, **M2 — 2-Tier Cache, Prompt Registry/A-B, Stateless MCP & Local `gw-local`**, **M3 — Data Flywheel, QLoRA/BF16-LoRA/DPO, Quantization, Dual Serving, Eval Gate & LLMOps UI**, và **M4 — CI/CD Eval Gate, k6/Rust Load Testing, Grafana Alerts, Production Provisioning & Runbook Drills** đã hoàn tất (`worker/`, `crates/`, `eval/`, `training/`, `serving/`, `ui/`, `ops/`, `.github/workflows/`); live Cloudflare Staging đã deploy & diễn tập, còn provision tài nguyên `production` dùng `ops/provision-prod.sh --apply`.
+> **Trạng thái hiện tại:** Toàn bộ **M1 — Core Edge Gateway**, **M2 — 2-Tier Cache, Prompt Registry/A-B, Stateless MCP & Local `gw-local`**, **M3 — Data Flywheel, QLoRA/BF16-LoRA/DPO, Quantization, Dual Serving, Eval Gate & LLMOps UI**, **M4 — CI/CD Eval Gate, k6/Rust Load Testing, Grafana Alerts, Production Provisioning & Runbook Drills**, và **M5 — `ProxyLLM` (`claude-sonnet-5-5`) Failover, Upstream `401`/`402`/`403`/`408` Failover, `eval --stream`, & Live Prod/Staging Verification** đã hoàn tất và deploy live trên cả Cloudflare Staging lẫn Production (`ops/provision-prod.sh --apply`); GitHub Environments đã sẵn sàng cho lần `git push` kích hoạt CI/CD.
 
 ```text
 edge-llm-gateway/
@@ -58,8 +58,8 @@ edge-llm-gateway/
 ├── LESSONS.md
 ├── .env.example
 ├── .gitignore
-├── Cargo.toml                           # [M1-M4] Rust workspace (gw-core, gw-cli, gw-local)
-├── docs/                                # Tài liệu chuẩn production (Phase 0)
+├── Cargo.toml                           # [M1-M5] Rust workspace (gw-core, gw-cli, gw-local)
+├── docs/                                # Tài liệu chuẩn production & M5-M7 completion spec
 │   ├── 01-PRD-AND-SCOPE.md
 │   ├── 02-ARCHITECTURE.md
 │   ├── 03-DATA-MODEL.md
@@ -69,6 +69,7 @@ edge-llm-gateway/
 │   ├── 07-LLMOPS-MONITORING-AND-CICD.md
 │   ├── 08-RUNBOOKS-AND-INCIDENTS.md
 │   ├── 09-MODEL-AND-HARDWARE-RESEARCH.md
+│   ├── 10-PRODUCTION-COMPLETION-SPEC.md # [M5-M7] Live CI/CD, Kaggle+Modal L4 Distillation, Langfuse/Grafana Spec
 │   └── adr/                             # Architecture Decision Records (ADR-001..006)
 ├── test-vectors/                        # [M1] Shared cross-language canonical SHA-256 vectors
 ├── worker/                              # [M1-M4] Edge Hot Path (TypeScript / Cloudflare Workers + [assets])
@@ -124,7 +125,7 @@ edge-llm-gateway/
   - Biến môi trường `gw-cli`: `GATEWAY_URL`, `GATEWAY_ADMIN_TOKEN`, `GATEWAY_API_KEY`.
   - Lệnh M1–M2: `health`, `key create`, `key revoke <ID>`, `prompt push`, `prompt list`, `cache purge`, `mcp-smoke`, `burst-test`.
   - Lệnh M3–M4 (`gw-cli`):
-    - `eval --dataset <PATH> [--limit N] [--route auto:quota] [--baseline eval/baseline.json] [--min-schema-pass 0.95] [--max-p95-multiplier 1.0] [--min-f1-ratio 0.90] [--out-metrics PATH]`
+    - `eval --dataset <PATH> [--limit N] [--route auto:quota] [--baseline eval/baseline.json] [--min-schema-pass 0.95] [--max-p95-multiplier 1.0] [--min-f1-ratio 0.90] [--stream] [--require-provider PROVIDER] [--out-metrics PATH]`
     - `flywheel export --out <PATH> [--min-score 0.85] [--allow-unscored] [--task-type TYPE] [--split SPLIT] [--limit 500]`
     - `flywheel score --input <PATH> --out <PATH> [--teacher-url URL] [--teacher-api-key KEY] [--teacher-model MODEL] [--push-to-gateway]`
     - `model register --id ID --base-model MODEL --method METHOD --quantization QUANT --serving-target TARGET --artifact-uri URI --artifact-sha256 HEX --eval-dataset-sha256 HEX --schema-pass-rate F --field-f1 F --abstention-accuracy F --p95-ttft-ms MS [--teacher-field-f1 F]`
@@ -149,6 +150,7 @@ edge-llm-gateway/
 | [07 — LLMOps, Monitoring & CI/CD](docs/07-LLMOPS-MONITORING-AND-CICD.md) | SLIs/SLOs, `ctx.waitUntil` 0 ms, Langfuse Ingestion, Grafana OTLP, k6/Rust burst test, GitHub Actions |
 | [08 — Runbooks & Incidents](docs/08-RUNBOOKS-AND-INCIDENTS.md) | Quy trình ứng cứu sự cố RB-01..RB-06 (bão 429, CPU 1102, cache poisoning, regression rollback) |
 | [09 — Model & Hardware Research (12/2026)](docs/09-MODEL-AND-HARDWARE-RESEARCH.md) | Khảo sát chuyên sâu phần cứng local/cloud, catalog model 12/2026, VRAM train, `llama-server b12611+`, Modal GPU Snapshots |
+| [10 — Production Completion Spec (M5–M7)](docs/10-PRODUCTION-COMPLETION-SPEC.md) | Kế hoạch hoàn thiện Production M5–M7: ProxyLLM failover, `gw-cli eval --stream --require-provider`, CI/CD live, Kaggle/Modal distillation, quant benchmark & OTLP/Langfuse |
 | [ADR-001: Dual-Language Edge TS + Rust](docs/adr/ADR-001-dual-language-edge-ts-rust-control-plane.md) | Vì sao hot path dùng TypeScript (`<5 ms`) còn Control Plane/CLI dùng Rust |
 | [ADR-002: D1 Exact Cache + Optional Upstash](docs/adr/ADR-002-d1-exact-cache-and-optional-upstash.md) | Vì sao không dùng `caches.default` trên `workers.dev` hay KV cho L1 Cache |
 | [ADR-003: Atomic D1 Rate Limiting](docs/adr/ADR-003-atomic-d1-rate-limiting.md) | Vì sao dùng bộ đếm SQLite/Redis nguyên tử thay cho Cloudflare Rate Limiting binding |

@@ -785,6 +785,12 @@ describe("Task 5: Stateless MCP Streamable HTTP Endpoint (POST /mcp)", () => {
       ewma_ttft_ms: 180,
       daily_requests: 12,
     });
+    expect(statusBody.result.structuredContent.providers).toHaveLength(12);
+    expect(
+      statusBody.result.structuredContent.providers.some(
+        (p) => p.provider === "proxyllm",
+      ),
+    ).toBe(true);
 
     // 3d. gateway_eval_prompt (success + missing prompt)
     const evalRes = await callWorker(

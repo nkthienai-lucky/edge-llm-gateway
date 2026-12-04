@@ -1001,6 +1001,8 @@ fn parses_m3_subcommands_and_env_fallbacks() {
             min_schema_pass,
             max_p95_multiplier,
             min_f1_ratio,
+            stream,
+            require_provider,
             out_metrics,
         } => {
             assert_eq!(dataset.to_string_lossy(), "eval/dev.jsonl");
@@ -1015,12 +1017,42 @@ fn parses_m3_subcommands_and_env_fallbacks() {
             assert!((min_schema_pass - 0.95).abs() < 1e-9);
             assert!((max_p95_multiplier - 1.0).abs() < 1e-9);
             assert!((min_f1_ratio - 0.90).abs() < 1e-9);
+            assert!(!stream);
+            assert_eq!(require_provider, None);
             assert_eq!(
                 out_metrics
                     .as_ref()
                     .map(|p| p.to_string_lossy().to_string()),
                 Some("/tmp/metrics.json".to_string())
             );
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let eval_stream_cmd = Cli::try_parse_from([
+        "gw-cli",
+        "eval",
+        "--dataset",
+        "eval/held_out.jsonl",
+        "--route",
+        "auto:distilled",
+        "--stream",
+        "--require-provider",
+        "modal-vllm",
+    ])
+    .expect("parse eval --stream --require-provider");
+    match eval_stream_cmd.command {
+        Commands::Eval {
+            dataset,
+            route,
+            stream,
+            require_provider,
+            ..
+        } => {
+            assert_eq!(dataset.to_string_lossy(), "eval/held_out.jsonl");
+            assert_eq!(route, "auto:distilled");
+            assert!(stream);
+            assert_eq!(require_provider.as_deref(), Some("modal-vllm"));
         }
         other => panic!("unexpected command: {other:?}"),
     }

@@ -74,6 +74,7 @@ function makeHealthMap(
     "modal-vllm",
     "cerebras-opt",
     "custom-openai",
+    "proxyllm",
   ];
   const map = new Map<ProviderId, ProviderHealthRow>();
   for (const provider of providers) {
@@ -1012,6 +1013,173 @@ describe("Task 4: Smart Router, Precedence Matrix, Filters & Circuit Breaker", (
         provider: "custom-openai",
         model: "jpt/gpt-5.6-luna",
       });
+    });
+
+    it("skips proxyllm when unset, keeps it Tier-1 below groq/gemini, and routes explicit proxyllm:claude-sonnet-5-5", () => {
+      const nowSec = 1796300000;
+
+      // Without PROXYLLM_API_KEY, proxyllm is skipped even if PROXYLLM_BASE_URL & PROXYLLM_MODEL are set
+      const unconfiguredEnv = makeEnv({
+        PROXYLLM_BASE_URL: "https://api.proxyllm.eu/v1",
+        PROXYLLM_MODEL: "claude-sonnet-5-5",
+      });
+      const autoSmartCtx = resolveRoutingContext(
+        new Request("https://gw.test/v1/chat/completions", { method: "POST" }),
+        makeBody({ model: "auto:smart" }),
+        makeAuth(),
+        unconfiguredEnv,
+      );
+      expect(
+        selectCandidates(
+          autoSmartCtx,
+          makeHealthMap({}, nowSec),
+          unconfiguredEnv,
+          nowSec,
+        ).some((c) => c.provider === "proxyllm"),
+      ).toBe(false);
+
+      // Configured proxyllm stays Tier-1 below Tier-0 groq/gemini even with faster EWMA
+      const configuredEnv = makeEnv({
+        PROXYLLM_BASE_URL: "https://api.proxyllm.eu/v1",
+        PROXYLLM_API_KEY: "pxy_test_key",
+        PROXYLLM_MODEL: "claude-sonnet-5-5",
+      });
+      const tierHealth = makeHealthMap(
+        {
+          groq: { ewma_ttft_ms: 500 },
+          gemini: { ewma_ttft_ms: 500 },
+          proxyllm: { ewma_ttft_ms: 80 },
+        },
+        nowSec,
+      );
+      const ranked = selectCandidates(
+        autoSmartCtx,
+        tierHealth,
+        configuredEnv,
+        nowSec,
+      );
+      const groqIdx = ranked.findIndex((c) => c.provider === "groq");
+      const geminiIdx = ranked.findIndex((c) => c.provider === "gemini");
+      const proxyIdx = ranked.findIndex((c) => c.provider === "proxyllm");
+      expect(groqIdx).toBeGreaterThanOrEqual(0);
+      expect(geminiIdx).toBeGreaterThanOrEqual(0);
+      expect(proxyIdx).toBeGreaterThan(groqIdx);
+      expect(proxyIdx).toBeGreaterThan(geminiIdx);
+      expect(ranked[proxyIdx].model).toBe("claude-sonnet-5-5");
+
+      // Explicit proxyllm:claude-sonnet-5-5 works even if PROXYLLM_MODEL is omitted
+      const explicitOnlyEnv = makeEnv({
+        GROQ_API_KEY: "",
+        GEMINI_API_KEY: "",
+        MISTRAL_API_KEY: "",
+        SAMBANOVA_API_KEY: "",
+        NVIDIA_NIM_API_KEY: "",
+        OPENROUTER_API_KEY: "",
+        AI: undefined,
+        PROXYLLM_BASE_URL: "https://api.proxyllm.eu/v1",
+        PROXYLLM_API_KEY: "pxy_test_key",
+      });
+      const explicitCtx = resolveRoutingContext(
+        new Request("https://gw.test/v1/chat/completions", {
+          method: "POST",
+          headers: { "X-GW-No-Fallback": "true" },
+        }),
+        makeBody({ model: "proxyllm:claude-sonnet-5-5" }),
+        makeAuth(),
+        explicitOnlyEnv,
+      );
+      const explicitCandidates = selectCandidates(
+        explicitCtx,
+        makeHealthMap({}, nowSec),
+        explicitOnlyEnv,
+        nowSec,
+      );
+      expect(explicitCandidates).toHaveLength(1);
+      expect(explicitCandidates[0]).toMatchObject({
+        provider: "proxyllm",
+        model: "claude-sonnet-5-5",
+      });
+
+      // proxyllm is omitted from auto:quota rotation (stays Tier-1 fallback / explicit),
+      // and workers-ai is filtered out when response_format or tools are present.
+      const structuredQuotaCtx = resolveRoutingContext(
+        new Request("https://gw.test/v1/chat/completions", {
+          method: "POST",
+        }),
+        makeBody({
+          model: "auto:quota",
+          response_format: {
+            type: "json_schema",
+            json_schema: { name: "test", schema: { type: "object" } },
+          },
+        }),
+        makeAuth(),
+        configuredEnv,
+      );
+      const structuredQuotaProviders = selectCandidates(
+        structuredQuotaCtx,
+        makeHealthMap({}, nowSec),
+        configuredEnv,
+        nowSec,
+      ).map((c) => c.provider);
+      expect(structuredQuotaProviders).not.toContain("workers-ai");
+      expect(structuredQuotaProviders).not.toContain("proxyllm");
+
+      const toolsFastestCtx = resolveRoutingContext(
+        new Request("https://gw.test/v1/chat/completions", {
+          method: "POST",
+        }),
+        makeBody({
+          model: "auto:fastest",
+          tools: [{ type: "function", function: { name: "get_weather" } }],
+        }),
+        makeAuth(),
+        configuredEnv,
+      );
+      const toolsFastestProviders = selectCandidates(
+        toolsFastestCtx,
+        makeHealthMap({}, nowSec),
+        configuredEnv,
+        nowSec,
+      ).map((c) => c.provider);
+      expect(toolsFastestProviders).not.toContain("workers-ai");
+
+      // Plain text auto:quota still permits workers-ai, and explicit workers-ai still works.
+      const plainQuotaProviders = selectCandidates(
+        resolveRoutingContext(
+          new Request("https://gw.test/v1/chat/completions", {
+            method: "POST",
+          }),
+          makeBody({ model: "auto:quota" }),
+          makeAuth(),
+          configuredEnv,
+        ),
+        makeHealthMap({}, nowSec),
+        configuredEnv,
+        nowSec,
+      ).map((c) => c.provider);
+      expect(plainQuotaProviders).toContain("workers-ai");
+      expect(plainQuotaProviders).not.toContain("proxyllm");
+
+      // Explicit proxyllm:<other-model> must be rejected to enforce exclusive claude-sonnet-5-5 pin
+      expect(() =>
+        resolveRoutingContext(
+          new Request("https://gw.test/v1/chat/completions", { method: "POST" }),
+          makeBody({ model: "proxyllm:gpt-5" }),
+          makeAuth(),
+          explicitOnlyEnv,
+        ),
+      ).toThrowError(GatewayError);
+      try {
+        resolveRoutingContext(
+          new Request("https://gw.test/v1/chat/completions", { method: "POST" }),
+          makeBody({ model: "proxyllm:gpt-5" }),
+          makeAuth(),
+          explicitOnlyEnv,
+        );
+      } catch (err) {
+        expect(err).toMatchObject({ status: 400, code: "invalid_request" });
+      }
     });
   });
 });

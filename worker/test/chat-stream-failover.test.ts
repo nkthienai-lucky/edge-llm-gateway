@@ -210,6 +210,33 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
       const sent = JSON.parse(String(init.body)) as Record<string, unknown>;
       expect(sent.model).toBe("jpt/gpt-5.6-luna");
     });
+
+    it("buildUpstreamRequest resolves proxyllm endpoint, Bearer key, and pinned claude-sonnet-5-5 model", () => {
+      const candidate: ProviderCandidate = {
+        provider: "proxyllm",
+        model: "claude-sonnet-5-5",
+        score: 0.4,
+      };
+      const reqBody: ChatCompletionRequest = {
+        model: "proxyllm:claude-sonnet-5-5",
+        messages: [{ role: "user", content: "hi" }],
+      };
+
+      const { url, init } = buildUpstreamRequest(candidate, reqBody, {
+        ...env,
+        ...TEST_ENV_OVERRIDES,
+        PROXYLLM_BASE_URL: "https://api.proxyllm.eu/v1/",
+        PROXYLLM_API_KEY: "pxy-test-secret",
+        PROXYLLM_MODEL: "claude-sonnet-5-5",
+      });
+
+      expect(url).toBe("https://api.proxyllm.eu/v1/chat/completions");
+      expect(init.redirect).toBe("error");
+      const headers = new Headers(init.headers);
+      expect(headers.get("authorization")).toBe("Bearer pxy-test-secret");
+      const sent = JSON.parse(String(init.body)) as Record<string, unknown>;
+      expect(sent.model).toBe("claude-sonnet-5-5");
+    });
   });
 
   describe("2. Non-streaming /v1/chat/completions, diagnostics, scopes & telemetry", () => {
@@ -1842,6 +1869,632 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
       expect(sseText).toContain(": keepalive\n\n");
       expect(sseText).toContain("Multi-line ok");
       expect(sseText.endsWith("data: [DONE]\n\n")).toBe(true);
+    });
+
+    it("supports explicit proxyllm:claude-sonnet-5-5 routing, /v1/models advertisement, auto:smart failover, and TTFT/upstream circuit-breaker accounting", async () => {
+      const chatKey = await createTestVirtualKey();
+      const proxyEnv: Partial<Env> = {
+        PROXYLLM_BASE_URL: "https://api.proxyllm.eu/v1",
+        PROXYLLM_API_KEY: "pxy_SECRET_LEAK_token",
+        PROXYLLM_MODEL: "claude-sonnet-5-5",
+      };
+
+      // 1. /v1/models omits proxyllm when unconfigured, advertises proxyllm:claude-sonnet-5-5 when configured
+      const unconfiguredModelsRes = await callWorker(
+        new Request("http://gateway.local/v1/models", {
+          method: "GET",
+          headers: { Authorization: `Bearer ${chatKey.rawKey}` },
+        }),
+        { PROXYLLM_BASE_URL: "https://api.proxyllm.eu/v1", PROXYLLM_API_KEY: "" },
+      );
+      expect(unconfiguredModelsRes.status).toBe(200);
+      const unconfiguredModels = (await unconfiguredModelsRes.json()) as {
+        data: Array<{ id: string }>;
+      };
+      expect(
+        unconfiguredModels.data.some((m) => m.id.startsWith("proxyllm:")),
+      ).toBe(false);
+
+      const configuredModelsRes = await callWorker(
+        new Request("http://gateway.local/v1/models", {
+          method: "GET",
+          headers: { Authorization: `Bearer ${chatKey.rawKey}` },
+        }),
+        proxyEnv,
+      );
+      expect(configuredModelsRes.status).toBe(200);
+      const configuredModels = (await configuredModelsRes.json()) as {
+        data: Array<{ id: string; owned_by: string }>;
+      };
+      expect(configuredModels.data).toContainEqual({
+        id: "proxyllm:claude-sonnet-5-5",
+        object: "model",
+        created: 0,
+        owned_by: "proxyllm",
+      });
+
+      // 2. Explicit proxyllm:claude-sonnet-5-5 sends clean Bearer auth to PROXYLLM_BASE_URL/chat/completions
+      const explicitFetch = vi.fn(
+        async (input: RequestInfo | URL, init?: RequestInit) => {
+          expect(String(input)).toBe(
+            "https://api.proxyllm.eu/v1/chat/completions",
+          );
+          expect(init?.redirect).toBe("error");
+          const headers = new Headers(init?.headers);
+          expect(headers.get("authorization")).toBe(
+            "Bearer pxy_SECRET_LEAK_token",
+          );
+          const sent = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          expect(sent.model).toBe("claude-sonnet-5-5");
+          return new Response(
+            JSON.stringify({
+              id: "chatcmpl-proxy-1",
+              object: "chat.completion",
+              created: 1796300000,
+              model: "claude-sonnet-5-5",
+              choices: [
+                {
+                  index: 0,
+                  message: { role: "assistant", content: "ProxyLLM explicit ok" },
+                  finish_reason: "stop",
+                },
+              ],
+              usage: { prompt_tokens: 10, completion_tokens: 6, total_tokens: 16 },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        },
+      );
+      vi.stubGlobal("fetch", explicitFetch);
+
+      const explicitRes = await callWorker(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${chatKey.rawKey}`,
+            "Content-Type": "application/json",
+            "X-GW-No-Fallback": "true",
+          },
+          body: JSON.stringify({
+            model: "proxyllm:claude-sonnet-5-5",
+            messages: [{ role: "user", content: "Explicit proxyllm test" }],
+            stream: false,
+          }),
+        }),
+        proxyEnv,
+      );
+      expect(explicitRes.status).toBe(200);
+      expect(explicitRes.headers.get("x-gw-provider")).toBe("proxyllm");
+      expect(explicitRes.headers.get("x-gw-model-used")).toBe(
+        "claude-sonnet-5-5",
+      );
+      expect(explicitFetch).toHaveBeenCalledTimes(1);
+
+      // 3. auto:smart failover to proxyllm when groq and gemini fail
+      clearHealthCacheForTest();
+      const smartCalls: string[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          smartCalls.push(url);
+          if (url.includes("api.groq.com") || url.includes("googleapis.com")) {
+            return new Response("upstream down", { status: 502 });
+          }
+          expect(url).toBe("https://api.proxyllm.eu/v1/chat/completions");
+          return new Response(
+            JSON.stringify({
+              id: "chatcmpl-proxy-smart",
+              object: "chat.completion",
+              created: 1796300000,
+              model: "claude-sonnet-5-5",
+              choices: [
+                {
+                  index: 0,
+                  message: { role: "assistant", content: "Smart failover ok" },
+                  finish_reason: "stop",
+                },
+              ],
+              usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }),
+      );
+
+      const smartRes = await callWorker(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${chatKey.rawKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model: "auto:smart",
+            messages: [{ role: "user", content: "Failover to proxyllm" }],
+            stream: false,
+          }),
+        }),
+        {
+          ...proxyEnv,
+          MISTRAL_API_KEY: "",
+          SAMBANOVA_API_KEY: "",
+        },
+      );
+      expect(smartRes.status).toBe(200);
+      expect(smartRes.headers.get("x-gw-provider")).toBe("proxyllm");
+      expect(smartRes.headers.get("x-gw-model-used")).toBe(
+        "claude-sonnet-5-5",
+      );
+      expect(smartCalls).toEqual([
+        "https://api.groq.com/openai/v1/chat/completions",
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        "https://api.proxyllm.eu/v1/chat/completions",
+      ]);
+
+      // 4. Failover away from proxyllm + Circuit Breaker accounting on TTFT timeout and 502 failures
+      clearHealthCacheForTest();
+      await env.DB.prepare("DELETE FROM provider_health").run();
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url.includes("api.proxyllm.eu")) {
+            return await new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener("abort", () => {
+                reject(new DOMException("The operation was aborted.", "AbortError"));
+              });
+            });
+          }
+          expect(url).toBe("https://api.groq.com/openai/v1/chat/completions");
+          return new Response(
+            JSON.stringify({
+              id: "chatcmpl-groq-recover",
+              object: "chat.completion",
+              created: 1796300000,
+              model: "openai/gpt-oss-20b",
+              choices: [
+                {
+                  index: 0,
+                  message: { role: "assistant", content: "Groq fallback ok" },
+                  finish_reason: "stop",
+                },
+              ],
+              usage: { prompt_tokens: 8, completion_tokens: 4, total_tokens: 12 },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }),
+      );
+
+      const ttftFailoverRes = await callWorker(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${chatKey.rawKey}`,
+            "Content-Type": "application/json",
+            "X-GW-Cache": "bypass",
+          },
+          body: JSON.stringify({
+            model: "proxyllm:claude-sonnet-5-5",
+            messages: [{ role: "user", content: "TTFT timeout failover" }],
+            stream: false,
+          }),
+        }),
+        {
+          ...proxyEnv,
+          TTFT_TIMEOUT_MS: "80",
+          IDLE_CHUNK_TIMEOUT_MS: "200",
+        },
+      );
+      expect(ttftFailoverRes.status).toBe(200);
+      expect(ttftFailoverRes.headers.get("x-gw-provider")).toBe("groq");
+
+      const afterTimeout = await env.DB.prepare(
+        "SELECT circuit_state, consecutive_failures, last_error_code FROM provider_health WHERE provider = 'proxyllm'",
+      ).first<{
+        circuit_state: string;
+        consecutive_failures: number;
+        last_error_code: string | null;
+      }>();
+      expect(afterTimeout).toEqual({
+        circuit_state: "CLOSED",
+        consecutive_failures: 1,
+        last_error_code: "upstream_timeout",
+      });
+
+      // Two more 502 failures reach FAILURE_THRESHOLD (3) and trip proxyllm circuit to OPEN
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes("api.proxyllm.eu")) {
+            return new Response("bad gateway", { status: 502 });
+          }
+          return new Response(
+            JSON.stringify({
+              id: "chatcmpl-groq-recover-2",
+              object: "chat.completion",
+              created: 1796300000,
+              model: "openai/gpt-oss-20b",
+              choices: [
+                {
+                  index: 0,
+                  message: { role: "assistant", content: "Groq fallback ok 2" },
+                  finish_reason: "stop",
+                },
+              ],
+              usage: { prompt_tokens: 8, completion_tokens: 4, total_tokens: 12 },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }),
+      );
+
+      for (let i = 0; i < 2; i++) {
+        const res = await callWorker(
+          new Request("http://gateway.local/v1/chat/completions", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${chatKey.rawKey}`,
+              "Content-Type": "application/json",
+              "X-GW-Cache": "bypass",
+            },
+            body: JSON.stringify({
+              model: "proxyllm:claude-sonnet-5-5",
+              messages: [{ role: "user", content: `Upstream 502 #${i}` }],
+              stream: false,
+            }),
+          }),
+          proxyEnv,
+        );
+        expect(res.status).toBe(200);
+        expect(res.headers.get("x-gw-provider")).toBe("groq");
+      }
+
+      const afterThreshold = await env.DB.prepare(
+        "SELECT circuit_state, consecutive_failures, last_error_code FROM provider_health WHERE provider = 'proxyllm'",
+      ).first<{
+        circuit_state: string;
+        consecutive_failures: number;
+        last_error_code: string | null;
+      }>();
+      expect(afterThreshold).toEqual({
+        circuit_state: "OPEN",
+        consecutive_failures: 3,
+        last_error_code: "http_502",
+      });
+    });
+
+    it("fails over on upstream 402/401/403 (streaming + non-streaming), trips circuit after 3x 402, and keeps 400/422 fail-fast", async () => {
+      const chatKey = await createTestVirtualKey();
+      const customEnv: Partial<Env> = {
+        ...TEST_ENV_OVERRIDES,
+        CUSTOM_OPENAI_BASE_URL: "https://api.vilao.ai/v1",
+        CUSTOM_OPENAI_API_KEY: "sk-custom-billing-secret",
+        CUSTOM_OPENAI_MODEL: "jpt/gpt-5.6-luna",
+      };
+
+      // 1) Non-streaming 402 on custom-openai -> fails over to gemini 200 OK
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes("api.vilao.ai")) {
+            return new Response(
+              "insufficient balance sk-custom-billing-secret",
+              { status: 402 },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              id: "chatcmpl-fallback-402",
+              object: "chat.completion",
+              created: 1796300000,
+              model: "gemini-2.5-flash",
+              choices: [
+                {
+                  index: 0,
+                  message: { role: "assistant", content: "fallback-nonstream-ok" },
+                  finish_reason: "stop",
+                },
+              ],
+              usage: { prompt_tokens: 6, completion_tokens: 4, total_tokens: 10 },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }),
+      );
+
+      // Seed custom-openai lower EWMA so auto:fastest picks custom-openai first
+      await env.DB.prepare(
+        `INSERT INTO provider_health (provider, circuit_state, ewma_ttft_ms, consecutive_failures, cooldown_until, daily_requests, daily_tokens, quota_day, updated_at)
+         VALUES ('custom-openai', 'CLOSED', 50, 0, 0, 0, 0, date('now'), unixepoch())`,
+      ).run();
+
+      const nonStreamRes = await callWorker(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${chatKey.rawKey}`,
+            "Content-Type": "application/json",
+            "X-GW-Cache": "bypass",
+          },
+          body: JSON.stringify({
+            model: "auto:fastest",
+            messages: [{ role: "user", content: "non-stream 402" }],
+            stream: false,
+          }),
+        }),
+        customEnv,
+      );
+      expect(nonStreamRes.status).toBe(200);
+      expect(nonStreamRes.headers.get("x-gw-provider")).not.toBe("custom-openai");
+      const nonStreamText = await nonStreamRes.text();
+      expect(nonStreamText).toContain("fallback-nonstream-ok");
+      expect(nonStreamText).not.toContain("sk-custom-billing-secret");
+
+      // 2) Streaming 402 + 403 -> fails over to healthy SSE stream; 3rd failure opens custom-openai circuit
+      const encoder = new TextEncoder();
+      const buildSse = (content: string) =>
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `data: ${JSON.stringify({
+                  id: "chatcmpl-sse-ok",
+                  object: "chat.completion.chunk",
+                  created: 1796300001,
+                  model: "openai/gpt-oss-20b",
+                  choices: [{ index: 0, delta: { content }, finish_reason: null }],
+                })}\n\n`,
+              ),
+            );
+            controller.enqueue(
+              encoder.encode(
+                `data: ${JSON.stringify({
+                  id: "chatcmpl-sse-ok",
+                  object: "chat.completion.chunk",
+                  created: 1796300001,
+                  model: "openai/gpt-oss-20b",
+                  choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+                })}\n\n`,
+              ),
+            );
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        });
+
+      let groqCalls = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes("api.vilao.ai")) {
+            return new Response("billing exhausted", { status: 402 });
+          }
+          if (url.includes("api.groq.com") && groqCalls === 0) {
+            groqCalls++;
+            return new Response("revoked key", { status: 401 });
+          }
+          return new Response(buildSse("sse-recovered-402"), {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }),
+      );
+
+      for (let i = 0; i < 2; i++) {
+        const { res: streamRes, text: streamText } = await callWorkerStream(
+          new Request("http://gateway.local/v1/chat/completions", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${chatKey.rawKey}`,
+              "Content-Type": "application/json",
+              "X-GW-Cache": "bypass",
+            },
+            body: JSON.stringify({
+              model: "auto:fastest",
+              messages: [{ role: "user", content: `stream 402 #${i}` }],
+              stream: true,
+            }),
+          }),
+          customEnv,
+        );
+        expect(streamRes.status).toBe(200);
+        expect(streamText).toContain("sse-recovered-402");
+        expect(streamText).not.toContain("sk-custom-billing-secret");
+      }
+
+      const customHealth = await env.DB.prepare(
+        "SELECT circuit_state, consecutive_failures, last_error_code FROM provider_health WHERE provider = 'custom-openai'",
+      ).first<{
+        circuit_state: string;
+        consecutive_failures: number;
+        last_error_code: string | null;
+      }>();
+      expect(customHealth).toEqual({
+        circuit_state: "OPEN",
+        consecutive_failures: 3,
+        last_error_code: "http_402",
+      });
+
+      // 3) 403 failover test
+      let geminiForbiddenCalls = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes("generativelanguage.googleapis.com") && geminiForbiddenCalls === 0) {
+            geminiForbiddenCalls++;
+            return new Response("forbidden project", { status: 403 });
+          }
+          return new Response(
+            JSON.stringify({
+              id: "chatcmpl-403-failover",
+              object: "chat.completion",
+              created: 1796300002,
+              model: "mistral-small-latest",
+              choices: [
+                {
+                  index: 0,
+                  message: { role: "assistant", content: "after-403-ok" },
+                  finish_reason: "stop",
+                },
+              ],
+              usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }),
+      );
+
+      const forbiddenFailoverRes = await callWorker(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${chatKey.rawKey}`,
+            "Content-Type": "application/json",
+            "X-GW-Cache": "bypass",
+          },
+          body: JSON.stringify({
+            model: "gemini:gemini-2.5-flash",
+            messages: [{ role: "user", content: "403 failover" }],
+            stream: false,
+          }),
+        }),
+        customEnv,
+      );
+      expect(forbiddenFailoverRes.status).toBe(200);
+      expect(await forbiddenFailoverRes.text()).toContain("after-403-ok");
+
+      // 4) Client payload 422 stops immediately and does not trip provider_health
+      await env.DB.prepare("DELETE FROM provider_health WHERE provider = 'mistral'").run();
+      let mistralCalls = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          mistralCalls++;
+          return new Response("unprocessable payload Bearer mis_SECRET_LEAK_mistral", {
+            status: 422,
+          });
+        }),
+      );
+
+      const res422 = await callWorker(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${chatKey.rawKey}`,
+            "Content-Type": "application/json",
+            "X-GW-Cache": "bypass",
+          },
+          body: JSON.stringify({
+            model: "mistral:mistral-small-latest",
+            messages: [{ role: "user", content: "422 test" }],
+            stream: false,
+          }),
+        }),
+        customEnv,
+      );
+      expect(res422.status).toBe(400);
+      expect(mistralCalls).toBe(1);
+      expect(await res422.text()).not.toContain("mis_SECRET_LEAK_mistral");
+
+      const mistralHealth = await env.DB.prepare(
+        "SELECT circuit_state, consecutive_failures FROM provider_health WHERE provider = 'mistral'",
+      ).first();
+      expect(mistralHealth).toBeNull();
+
+      // 5) buildUpstreamRequest rejects non-pinned proxyllm models (defense-in-depth)
+      expect(() =>
+        buildUpstreamRequest(
+          { provider: "proxyllm", model: "gpt-5", score: 0.4 },
+          { model: "proxyllm:gpt-5", messages: [{ role: "user", content: "hi" }] },
+          {
+            ...env,
+            ...TEST_ENV_OVERRIDES,
+            PROXYLLM_BASE_URL: "https://api.proxyllm.eu/v1",
+            PROXYLLM_API_KEY: "pxy-test-secret",
+            PROXYLLM_MODEL: "claude-sonnet-5-5",
+          },
+        ),
+      ).toThrowError(GatewayError);
+
+      // 6) Upstream HTTP 408 Request Timeout fails over on multi-candidate and returns 504 on single-candidate
+      let groq408Calls = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes("api.groq.com") && groq408Calls === 0) {
+            groq408Calls++;
+            return new Response("request timeout", { status: 408 });
+          }
+          return new Response(
+            JSON.stringify({
+              id: "chatcmpl-after-408",
+              object: "chat.completion",
+              created: 1796300003,
+              model: "gemini-2.5-flash",
+              choices: [
+                {
+                  index: 0,
+                  message: { role: "assistant", content: "recovered-from-408" },
+                  finish_reason: "stop",
+                },
+              ],
+              usage: { prompt_tokens: 4, completion_tokens: 3, total_tokens: 7 },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }),
+      );
+
+      const multi408Res = await callWorker(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${chatKey.rawKey}`,
+            "Content-Type": "application/json",
+            "X-GW-Cache": "bypass",
+          },
+          body: JSON.stringify({
+            model: "groq:openai/gpt-oss-20b",
+            messages: [{ role: "user", content: "408 multi failover" }],
+            stream: false,
+          }),
+        }),
+      );
+      expect(multi408Res.status).toBe(200);
+      expect(await multi408Res.text()).toContain("recovered-from-408");
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => new Response("request timeout", { status: 408 })),
+      );
+
+      const single408Res = await callWorker(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${chatKey.rawKey}`,
+            "Content-Type": "application/json",
+            "X-GW-No-Fallback": "true",
+            "X-GW-Cache": "bypass",
+          },
+          body: JSON.stringify({
+            model: "gemini:gemini-2.5-flash",
+            messages: [{ role: "user", content: "408 single 504" }],
+            stream: false,
+          }),
+        }),
+      );
+      expect(single408Res.status).toBe(504);
+      const single408Body = (await single408Res.json()) as { error: { code: string } };
+      expect(single408Body.error.code).toBe("upstream_timeout");
     });
   });
 });

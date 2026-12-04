@@ -188,6 +188,7 @@ export function estimateRequestCostUsd(
       [inputPer1M, outputPer1M] = [0.1, 0.25];
       break;
     case "custom-openai":
+    case "proxyllm":
       [inputPer1M, outputPer1M] = [0.2, 0.6];
       break;
     default:

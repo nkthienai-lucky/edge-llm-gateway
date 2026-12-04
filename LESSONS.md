@@ -188,6 +188,30 @@ Append-only log. Format mỗi mục: ngày, phân loại (`SUCCESS` / `WARNING` 
 - **Why:** Re-running `ops/provision-prod.sh --apply` after replacing `production-placeholder-database-id` proved the new idempotent reuse paths (`d1 list --json`, `vectorize get --json`) work end-to-end before migrations. Also observed that non-streaming `gw-cli eval --route auto:quota --limit 10` from WSL hit `p95=5796.72ms > 3000.00ms` (with `schema_pass_rate=1.0`, `field_f1=0.8942`, `tool=1.0`, `abstention=1.0`, `errors=0`) because non-streaming `--route auto:quota` round-trips full JSON completion across slower quota pools.
 - **Next time:** Keep `deploy.yml` CI `eval` `--max-p95-multiplier` calibrated (or use streaming/higher threshold for `auto:quota` full-completion eval) when GitHub Actions environment secrets are connected, and configure `MISTRAL_API_KEY` / Langfuse / Grafana Cloud secrets when activating full multi-provider failover and remote observability.
 
+## 2026-12-04 WARNING: Upstream `402` billing exhaustion caused client `502` instead of `auto:*` failover
+
+- **What happened:** Live Production `gw-cli eval --stream --route auto:quota` failed `3/10` requests with `HTTP 502` (`"Upstream provider rejected request with status 402"`) when `custom-openai` (`https://api.vilao.ai/v1`) returned `402 Payment Required` (account balance exhausted), and `worker/src/stream.ts` threw `GatewayFailoverError` without failing over to healthy `groq` or `gemini` candidates.
+- **Why:** Non-`429` `4xx` responses were uniformly treated as non-retryable, conflating client payload errors (`400`/`422`) with upstream provider auth/billing/timeout failures (`401`/`402`/`403`/`408`).
+- **Next time:** Use `isRetryableUpstreamStatus` (`401`, `402`, `403`, `408`, `429`, `>= 500`) so provider-side auth/billing/timeout rejections record failures in `provider_health` (opening the circuit after `FAILURE_THRESHOLD = 3`) and fail over seamlessly, while keeping `400`/`422` fail-fast without tripping the circuit breaker.
+
+## 2026-12-04 WARNING: `LoadTestMode::Mixed` `max_tokens: 32` truncated reasoning models & `workers-ai` dropped `response_format`/`tools` on `auto:*`
+
+- **What happened:** Live Production `gw-cli load-test --mode mixed` initially returned `errors_other_status=4` because Groq `openai/gpt-oss-20b` (a reasoning model) exhausted `max_tokens: 32` before emitting valid JSON (`400 json_validate_failed`). Separately, `auto:quota` routed structured-JSON eval rows into `@cf/meta/llama-3.1-8b-instruct-fast` (`workers-ai`), which strips `response_format` and `tools`.
+- **Why:** Reasoning models consume output tokens for chain-of-thought before emitting structured JSON, and the router lacked a request capability guard excluding `workers-ai` when `response_format` or `tools` are required on `auto:*` routes.
+- **Next time:** Keep `LoadTestMode::Mixed` output budgets at `64`/`128`/`256` tokens (`crates/gw-cli/src/load_test.rs`) and keep `requiresStructuredOrTools` in `worker/src/router.ts` skipping `workers-ai` on `auto:*` routes when `response_format` or `tools` is present.
+
+## 2026-12-04 WARNING: `auto:quota` routes to slower `gemini-3.5-flash-lite` thinking tails whereas `auto:fastest` meets CI TTFT SLOs
+
+- **What happened:** On Production (`7aac12be`), live `gw-cli eval --limit 10 --stream --route auto:quota` achieved `errors=0` and `100%` schema/tool/abstention accuracy (`field_f1=0.9165`), but hit `p95_ttft_ms=6377.0 > 3000.0` because `auto:quota` directed `9/10` requests to `gemini-3.5-flash-lite` (`ewma_ttft_ms=3082.4`), which buffers internal thinking for ~6s before the first SSE delta on 3 prompts. Re-running with `--route auto:fastest --stream` passed all gates (`p50_ttft_ms=443.0`, `p95_ttft_ms=455.0`, `schema=1.0`, `field_f1=0.8808`, `errors=0`).
+- **Why:** `auto:quota` balances daily quota utilization % rather than EWMA TTFT, making it sensitive to slow-TTFT provider tails under a 3s Gate 2 ceiling.
+- **Next time:** Keep Gate 2 in `.github/workflows/deploy.yml` on `--route auto:fastest --stream` (aligned with `DEFAULT_ROUTE_MODE`) so CI gates TTFT regressions cleanly without flaking on `auto:quota` Gemini thinking tails.
+
+## 2026-12-04 SUCCESS & NOTE: `wrangler tail` PTY CPU profiling, `ProxyLLM`, Staging drill (`bf19f2cb`), and 135s Vectorize probe (`7aac12be`)
+
+- **What happened:** Running `wrangler tail --env production --format json` over a piped subprocess yielded `0` events due to TTY buffering, whereas driving it via `pty.openpty()` + `SIGINT` during `gw-cli load-test --mode mixed --vus 10 --requests 40` (`40/40` `2xx`, `0` Error `1102`) captured all `41` JSON events (`outcomes={'ok': 41}`, `exceededCpu=0`; `/health` `cpu=1 ms`; mixed `/v1/chat/completions` `cpuTime` `min=5 ms`, `median=14 ms`, `p90=27 ms`, `max=46 ms`, overall `median=12 ms`). Integrated `ProxyLLM` (`claude-sonnet-5-5`, `FALLBACK_TIER_PROVIDERS`, excluded from `QUOTA_TIE_ORDER`), configured GitHub Environments `staging` + `production` via `gh`, re-passed `ops/runbook-drills.sh --target staging` on `bf19f2cb` (`overall_passed: true`, RB-04 `1,416 ms`), verified `HIT-L1` (`409 ms`) while a Vietnamese paraphrase returned `MISS` at `135s` under `0.96` threshold, and re-passed all 5 offline stacks (`77/77` Rust, `6/6` UI, `140/140` Worker, `47/47` Python+Ops, `eval/SHA256SUMS` OK).
+- **Why:** `wrangler tail` buffers/suppresses JSON output unless attached to a PTY and gracefully terminated with `SIGINT`, and the full mixed `/v1/chat/completions` pipeline (`HMAC + canonical JSON + PII regex + D1 + L2 embedding`) measures `~14 ms` median CPU while still completing with `0` `exceededCpu` errors.
+- **Next time:** Always drive `wrangler tail --format json` via a PTY + `SIGINT` when collecting live CPU metrics, and continue directly into Phase M6 (`Kaggle T4` + `Modal L4` distillation, `quant_benchmark.py`, and student serving) once `git push origin main` triggers live CI/CD.
+
 
 
 

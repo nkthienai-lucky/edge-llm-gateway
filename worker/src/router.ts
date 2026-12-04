@@ -64,6 +64,7 @@ export const SOFT_DAILY_CAPS: Record<ProviderId, number> = {
   openrouter: 45,
   sambanova: 18,
   "custom-openai": 800,
+  proxyllm: 400,
 };
 
 // Keep fallback / low-RPD / shared-Neuron-pool providers in Tier 1 so fast EWMA
@@ -73,6 +74,7 @@ const FALLBACK_TIER_PROVIDERS: ReadonlySet<ProviderId> = new Set<ProviderId>([
   "sambanova",
   "openrouter",
   "workers-ai",
+  "proxyllm",
 ]);
 
 const FASTEST_CHAIN: readonly ProviderId[] = [
@@ -82,6 +84,7 @@ const FASTEST_CHAIN: readonly ProviderId[] = [
   "mistral",
   "gemini",
   "custom-openai",
+  "proxyllm",
   "nvidia-nim",
   "workers-ai",
   "openrouter",
@@ -92,6 +95,7 @@ const SMART_SHORT_CHAIN: readonly ProviderId[] = [
   "gemini",
   "mistral",
   "custom-openai",
+  "proxyllm",
   "openrouter",
   "sambanova",
   "nvidia-nim",
@@ -103,6 +107,7 @@ const SMART_LONG_CHAIN: readonly ProviderId[] = [
   "mistral",
   "sambanova",
   "custom-openai",
+  "proxyllm",
   "nvidia-nim",
   "groq",
   "openrouter",
@@ -133,6 +138,7 @@ const DISTILLED_FALLBACK_CHAIN: readonly ProviderId[] = [
   "gemini",
   "mistral",
   "custom-openai",
+  "proxyllm",
   "workers-ai",
   "openrouter",
 ];
@@ -386,6 +392,17 @@ export function resolveRoutingContext(
     );
   }
 
+  if (explicitProvider === "proxyllm") {
+    const pinnedModel = nonEmpty(env.PROXYLLM_MODEL) ?? "claude-sonnet-5-5";
+    if (explicitModel !== pinnedModel) {
+      throw new GatewayError(
+        400,
+        "invalid_request",
+        `Provider 'proxyllm' is restricted to pinned model '${pinnedModel}'.`,
+      );
+    }
+  }
+
   const noFallback =
     req.headers.get("x-gw-no-fallback")?.trim().toLowerCase() === "true";
   const privacyHeader = req.headers.get("x-data-privacy")?.trim().toLowerCase();
@@ -408,6 +425,10 @@ export function resolveRoutingContext(
     privacyMode,
     commercialSafe,
     estInputTokens: estimateInputTokens(body),
+    requiresStructuredOrTools: Boolean(
+      body.response_format ||
+        (Array.isArray(body.tools) && body.tools.length > 0),
+    ),
   };
 }
 
@@ -446,6 +467,12 @@ export function isProviderConfigured(
         nonEmpty(env.CUSTOM_OPENAI_API_KEY) !== null &&
         (hasExplicitModel || nonEmpty(env.CUSTOM_OPENAI_MODEL) !== null)
       );
+    case "proxyllm":
+      return (
+        nonEmpty(env.PROXYLLM_BASE_URL) !== null &&
+        nonEmpty(env.PROXYLLM_API_KEY) !== null &&
+        (hasExplicitModel || nonEmpty(env.PROXYLLM_MODEL) !== null)
+      );
   }
 }
 
@@ -482,6 +509,8 @@ export function defaultModelForProvider(
       return "default";
     case "custom-openai":
       return nonEmpty(env.CUSTOM_OPENAI_MODEL) ?? "default";
+    case "proxyllm":
+      return nonEmpty(env.PROXYLLM_MODEL) ?? "claude-sonnet-5-5";
   }
 }
 
@@ -500,6 +529,9 @@ export function isProviderEligible(
     return false;
   }
   if (ctx.commercialSafe && provider === "nvidia-nim") {
+    return false;
+  }
+  if (!hasExplicitModel && ctx.requiresStructuredOrTools && provider === "workers-ai") {
     return false;
   }
   if (

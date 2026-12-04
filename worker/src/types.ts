@@ -9,7 +9,8 @@ export type ProviderId =
   | "cf-byo-lora"
   | "modal-vllm"
   | "cerebras-opt"
-  | "custom-openai";
+  | "custom-openai"
+  | "proxyllm";
 
 export type RouteMode =
   | "auto:fastest"
@@ -68,6 +69,9 @@ export interface Env {
   CUSTOM_OPENAI_BASE_URL?: string;
   CUSTOM_OPENAI_API_KEY?: string;
   CUSTOM_OPENAI_MODEL?: string;
+  PROXYLLM_BASE_URL?: string;
+  PROXYLLM_API_KEY?: string;
+  PROXYLLM_MODEL?: string;
 
   // Optional Upstash Redis L1 accelerator
   UPSTASH_REDIS_REST_URL?: string;
@@ -126,6 +130,7 @@ export interface RoutingContext {
   privacyMode: PrivacyMode;
   commercialSafe: boolean;
   estInputTokens: number;
+  requiresStructuredOrTools?: boolean;
 }
 
 export interface ProviderHealthRow {

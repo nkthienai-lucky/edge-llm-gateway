@@ -316,6 +316,8 @@ function resolveApiKey(provider: ProviderId, env: Env): string | null {
       return env.MODAL_VLLM_AUTH_TOKEN?.trim() || null;
     case "custom-openai":
       return env.CUSTOM_OPENAI_API_KEY?.trim() || null;
+    case "proxyllm":
+      return env.PROXYLLM_API_KEY?.trim() || null;
     case "workers-ai":
     case "cf-byo-lora":
       return null;
@@ -339,6 +341,17 @@ export function buildUpstreamRequest(
     );
   }
 
+  if (candidate.provider === "proxyllm") {
+    const pinnedModel = (env.PROXYLLM_MODEL ?? "").trim() || "claude-sonnet-5-5";
+    if (candidate.model !== pinnedModel) {
+      throw new GatewayError(
+        400,
+        "invalid_request",
+        `Provider 'proxyllm' is restricted to pinned model '${pinnedModel}'.`,
+      );
+    }
+  }
+
   const rawUrl =
     candidate.provider === "modal-vllm"
       ? resolveOpenAiCompatibleEndpoint(env.MODAL_VLLM_BASE_URL, "Modal vLLM")
@@ -347,7 +360,9 @@ export function buildUpstreamRequest(
             env.CUSTOM_OPENAI_BASE_URL,
             "Custom OpenAI",
           )
-        : PROVIDER_ENDPOINTS[candidate.provider];
+        : candidate.provider === "proxyllm"
+          ? resolveOpenAiCompatibleEndpoint(env.PROXYLLM_BASE_URL, "ProxyLLM")
+          : PROVIDER_ENDPOINTS[candidate.provider];
 
   if (!rawUrl) {
     throw new GatewayError(

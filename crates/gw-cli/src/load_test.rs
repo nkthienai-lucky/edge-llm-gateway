@@ -193,7 +193,7 @@ fn plan_request(mode: LoadTestMode, route: &str, idx: usize) -> PlannedRequest {
                 PlannedRequest::PostChat(json!({
                     "model": route,
                     "temperature": 0,
-                    "max_tokens": 16,
+                    "max_tokens": 64,
                     "stream": false,
                     "messages": [
                         {
@@ -207,7 +207,7 @@ fn plan_request(mode: LoadTestMode, route: &str, idx: usize) -> PlannedRequest {
                 PlannedRequest::PostChat(json!({
                     "model": route,
                     "temperature": 0.2,
-                    "max_tokens": 24,
+                    "max_tokens": 128,
                     "stream": false,
                     "messages": [
                         {
@@ -217,11 +217,11 @@ fn plan_request(mode: LoadTestMode, route: &str, idx: usize) -> PlannedRequest {
                     ]
                 }))
             } else {
-                // 10% structured json_schema extraction
+                // 10% structured json_schema extraction (enough tokens for reasoning models)
                 PlannedRequest::PostChat(json!({
                     "model": route,
                     "temperature": 0,
-                    "max_tokens": 32,
+                    "max_tokens": 256,
                     "stream": false,
                     "messages": [
                         {

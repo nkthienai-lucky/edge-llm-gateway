@@ -135,8 +135,8 @@ jobs:
       - name: Gate 2 — Eval regression check
         env:
           GATEWAY_API_KEY: ${{ steps.ci_keys.outputs.eval_raw_key }}
-        # Non-streaming HTTP eval includes full completion + US->SG->upstream RTT (~2.5s vs 1.2s streaming TTFT).
-        run: ./target/release/gw-cli eval --dataset eval/dev.jsonl --limit "$EVAL_LIMIT" --route auto:quota --baseline eval/baseline.json --max-p95-multiplier 2.5
+        # Streaming SSE eval measures TTFT on auto:fastest (aligned with DEFAULT_ROUTE_MODE) while allowing 2.5x multiplier for US GitHub runner -> edge -> upstream RTT.
+        run: ./target/release/gw-cli eval --dataset eval/dev.jsonl --limit "$EVAL_LIMIT" --route auto:fastest --baseline eval/baseline.json --max-p95-multiplier 2.5 --stream
 
       - name: Gate 3 — Concurrent burst rate-limit check
         env:

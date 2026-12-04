@@ -83,6 +83,18 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const RETRYABLE_UPSTREAM_4XX_STATUSES: ReadonlySet<number> = new Set([
+  401,
+  402,
+  403,
+  408,
+  429,
+]);
+
+function isRetryableUpstreamStatus(status: number): boolean {
+  return RETRYABLE_UPSTREAM_4XX_STATUSES.has(status) || status >= 500;
+}
+
 function computeEstimatedPromptTokens(messages: unknown): number {
   try {
     const serialized = JSON.stringify(messages ?? []);
@@ -925,8 +937,8 @@ export async function executeWithFailover(
         );
         await upstreamRes.body?.cancel().catch(() => {});
 
-        // Failover ONLY on 429 or 5xx. Non-429 4xx stops immediately without leaking raw upstream body.
-        if (upstreamRes.status !== 429 && upstreamRes.status < 500) {
+        // Failover on 5xx or upstream-side 4xx (401/402/403/408/429); other 4xx stop immediately without leaking raw upstream body.
+        if (!isRetryableUpstreamStatus(upstreamRes.status)) {
           const isClientPayloadError =
             upstreamRes.status === 400 || upstreamRes.status === 422;
           const clientStatus = isClientPayloadError ? 400 : 502;
@@ -958,7 +970,7 @@ export async function executeWithFailover(
               : `http_${upstreamRes.status}`,
           retryAfterSec,
         });
-        lastTimedOut = false;
+        lastTimedOut = upstreamRes.status === 408;
         continue;
       }
 

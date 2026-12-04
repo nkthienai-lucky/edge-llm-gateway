@@ -108,6 +108,10 @@ pub enum Commands {
         max_p95_multiplier: f64,
         #[arg(long, default_value_t = 0.90)]
         min_f1_ratio: f64,
+        #[arg(long, default_value_t = false)]
+        stream: bool,
+        #[arg(long)]
+        require_provider: Option<String>,
         #[arg(long)]
         out_metrics: Option<PathBuf>,
     },
@@ -1703,6 +1707,8 @@ pub async fn execute_command(command: Commands) -> Result<CommandOutcome> {
             min_schema_pass,
             max_p95_multiplier,
             min_f1_ratio,
+            stream,
+            require_provider,
             out_metrics,
         } => {
             run_eval(&EvalConfig {
@@ -1715,6 +1721,8 @@ pub async fn execute_command(command: Commands) -> Result<CommandOutcome> {
                 min_schema_pass,
                 max_p95_multiplier,
                 min_f1_ratio,
+                stream,
+                require_provider,
                 out_metrics,
             })
             .await

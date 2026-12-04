@@ -458,6 +458,14 @@ def synthesize_datasets(
     if limit is not None and limit > 0:
         seeds = seeds[:limit]
 
+    seed_stats: dict[str, int] = {}
+    seeds = filter_training_leakage(
+        seeds,
+        held_out_path,
+        similarity_threshold=similarity_threshold,
+        stats_out=seed_stats,
+    )
+
     raw_sft: list[dict[str, Any]] = []
     raw_dpo: list[dict[str, Any]] = []
     repair_attempts = 0
@@ -585,6 +593,7 @@ def synthesize_datasets(
         "dpo_count": len(clean_dpo),
         "repair_attempts": repair_attempts,
         "teacher_failures": teacher_failures,
+        "seed_leakage_stats": seed_stats,
         "sft_stats": sft_stats,
         "dpo_stats": dpo_stats,
         "sft_path": str(sft_path),

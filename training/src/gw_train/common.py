@@ -116,6 +116,8 @@ def extract_prompt_text(sample: Mapping[str, Any]) -> str:
             redacted = json.loads(redacted)
         except json.JSONDecodeError:
             return redacted
+    if isinstance(redacted, list):
+        return _extract_from_messages(redacted)
     if isinstance(redacted, Mapping):
         return extract_prompt_text(redacted)
 

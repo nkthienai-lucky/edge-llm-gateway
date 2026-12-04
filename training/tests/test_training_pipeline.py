@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import importlib
 import json
+import sys
 import tempfile
 import threading
+import types
 import unicodedata
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import gw_train.train_modal_bf16_dpo as modal_mod
 from gw_train.common import (
     compute_field_f1,
     evaluate_predictions,
@@ -31,6 +35,7 @@ from gw_train.train_modal_bf16_dpo import (
     main as modal_main,
     run_modal_pipeline,
     validate_cf_byo_lora_adapter,
+    validate_modal_config,
 )
 from gw_train.train_qlora_local import (
     DEFAULT_MODEL,
@@ -135,6 +140,77 @@ class LeakageGuardTests(unittest.TestCase):
         self.assertEqual(stats["removed_held_out"], 3)
         self.assertEqual(stats["removed_duplicates"], 1)
         self.assertEqual(stats["kept_count"], 2)
+
+    def test_extract_prompt_and_filter_flywheel_input_redacted_list_and_missing_held_out(self) -> None:
+        held_out_rows = load_jsonl(HELD_OUT_JSONL)
+        dev_rows = load_jsonl(DEV_JSONL)
+        leaked_flywheel = {
+            "id": "flw-leaked",
+            "input_redacted_json": json.dumps(held_out_rows[0]["messages"], ensure_ascii=False),
+            "output_json": "{}",
+        }
+        clean_flywheel = {
+            "id": "flw-clean",
+            "input_redacted_json": json.dumps(dev_rows[0]["messages"], ensure_ascii=False),
+            "output_json": "{}",
+        }
+        stats: dict[str, int] = {}
+        kept = filter_training_leakage([leaked_flywheel, clean_flywheel], HELD_OUT_JSONL, stats_out=stats)
+        self.assertEqual([r["id"] for r in kept], ["flw-clean"])
+        self.assertEqual(stats["removed_held_out"], 1)
+        self.assertEqual(stats["removed_empty"], 0)
+
+        with self.assertRaises(FileNotFoundError):
+            filter_training_leakage([clean_flywheel], Path("/nonexistent/held_out.jsonl"))
+
+        with self.assertRaises(ValueError):
+            validate_rtx5060_config(QLoRALocalConfig(lora_r=True))  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            validate_modal_config(ModalTrainingConfig(lora_r=True))  # type: ignore[arg-type]
+
+    def test_modal_app_registers_module_level_function_when_modal_available(self) -> None:
+        fake_modal = types.ModuleType("modal")
+
+        class FakeVolume:
+            @staticmethod
+            def from_name(name: str, create_if_missing: bool = False) -> dict[str, Any]:
+                return {"name": name, "create_if_missing": create_if_missing}
+
+        class FakeImage:
+            @staticmethod
+            def debian_slim(python_version: str = "3.11") -> "FakeImage":
+                return FakeImage()
+
+            def pip_install(self, *pkgs: str) -> "FakeImage":
+                return self
+
+        class FakeApp:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def function(self, **kwargs: Any):
+                def decorator(fn: Any) -> Any:
+                    return fn
+                return decorator
+
+        fake_modal.App = FakeApp  # type: ignore[attr-defined]
+        fake_modal.Volume = FakeVolume  # type: ignore[attr-defined]
+        fake_modal.Image = FakeImage  # type: ignore[attr-defined]
+
+        prev = sys.modules.get("modal")
+        sys.modules["modal"] = fake_modal
+        try:
+            reloaded = importlib.reload(modal_mod)
+            app_obj, fn_obj, _, _ = reloaded.create_modal_app()
+            self.assertEqual(app_obj.name, "gw-train-bf16-dpo")
+            self.assertEqual(fn_obj.__qualname__, "run_bf16_dpo_job")
+            self.assertNotIn("<locals>", fn_obj.__qualname__)
+        finally:
+            if prev is None:
+                sys.modules.pop("modal", None)
+            else:
+                sys.modules["modal"] = prev
+            importlib.reload(modal_mod)
 
     def test_dev_split_has_zero_leakage_against_held_out(self) -> None:
         dev_rows = load_jsonl(DEV_JSONL)

@@ -65,6 +65,12 @@ class ModalTrainingConfig:
     similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD
 
 
+def _require_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    return value
+
+
 def validate_modal_config(cfg: ModalTrainingConfig) -> None:
     """Validate Track B or Track C training parameters."""
     if cfg.track not in {"track_b", "track_c"}:
@@ -73,24 +79,30 @@ def validate_modal_config(cfg: ModalTrainingConfig) -> None:
         raise ValueError(
             f"Track B base_model {cfg.base_model!r} must be one of {TRACK_B_MODELS}"
         )
+    lora_r = _require_int(cfg.lora_r, "lora_r")
+    _require_int(cfg.lora_alpha, "lora_alpha")
+    _require_int(cfg.max_seq_length, "max_seq_length")
     if cfg.track == "track_c":
         if cfg.base_model != DEFAULT_TRACK_C_MODEL:
             raise ValueError(
                 f"Track C base_model must be {DEFAULT_TRACK_C_MODEL!r} for CF BYO-LoRA"
             )
-        if not (1 <= cfg.lora_r <= CF_BYO_LORA_MAX_RANK):
+        if not (1 <= lora_r <= CF_BYO_LORA_MAX_RANK):
             raise ValueError(
                 f"Track C lora_r ({cfg.lora_r}) must be <= {CF_BYO_LORA_MAX_RANK} for CF BYO-LoRA"
             )
+    elif lora_r < 1:
+        raise ValueError("lora_r must be >= 1")
     if cfg.gpu != MODAL_GPU:
         raise ValueError(f"Modal GPU must be {MODAL_GPU!r}, got {cfg.gpu!r}")
-    if cfg.max_containers != MODAL_MAX_CONTAINERS:
+    max_containers = _require_int(cfg.max_containers, "max_containers")
+    if max_containers != MODAL_MAX_CONTAINERS:
         raise ValueError(
             f"max_containers must be {MODAL_MAX_CONTAINERS} for free-credit safety"
         )
-    if cfg.dpo_beta <= 0:
+    if isinstance(cfg.dpo_beta, bool) or cfg.dpo_beta <= 0:
         raise ValueError("dpo_beta must be positive")
-    if cfg.learning_rate <= 0:
+    if isinstance(cfg.learning_rate, bool) or cfg.learning_rate <= 0:
         raise ValueError("learning_rate must be positive")
 
 
@@ -296,7 +308,21 @@ def _train_bf16_sft_and_dpo_remote(
             save_strategy="no",
             report_to="none",
         )
-        policy_model = PeftModel.from_pretrained(model, str(sft_dir), is_trainable=True)
+        # Reload a fresh unadapted base model before wrapping with SFT LoRA for DPO,
+        # avoiding double-PEFT wrapping on SFTTrainer's in-place mutated model.
+        del sft_trainer
+        del model
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        dpo_base_model = AutoModelForCausalLM.from_pretrained(
+            base_model,
+            torch_dtype=torch.bfloat16,
+            device_map="auto",
+            trust_remote_code=False,
+        )
+        dpo_base_model.config.use_cache = False
+        policy_model = PeftModel.from_pretrained(dpo_base_model, str(sft_dir), is_trainable=True)
         dpo_trainer = DPOTrainer(
             model=policy_model,
             ref_model=None,
@@ -332,12 +358,16 @@ def _train_bf16_sft_and_dpo_remote(
     }
 
 
-def create_modal_app() -> tuple[Any, Any, Any, Any]:
-    """Lazily construct the Modal App, Volumes, and GPU L4 function (Modal >= 1.6.4)."""
-    import modal
+try:
+    import modal as _modal
+except ImportError:
+    _modal = None
 
-    app = modal.App("gw-train-bf16-dpo")
-    image = modal.Image.debian_slim(python_version="3.11").pip_install(
+if _modal is not None:
+    app = _modal.App("gw-train-bf16-dpo")
+    hf_cache_vol = _modal.Volume.from_name(HF_CACHE_VOLUME_NAME, create_if_missing=True)
+    artifacts_vol = _modal.Volume.from_name(ARTIFACTS_VOLUME_NAME, create_if_missing=True)
+    image = _modal.Image.debian_slim(python_version="3.11").pip_install(
         "torch>=2.5.0",
         "transformers>=4.49.0",
         "peft>=0.14.0",
@@ -346,8 +376,6 @@ def create_modal_app() -> tuple[Any, Any, Any, Any]:
         "accelerate>=1.3.0",
         "bitsandbytes>=0.45.0",
     )
-    hf_cache_vol = modal.Volume.from_name(HF_CACHE_VOLUME_NAME, create_if_missing=True)
-    artifacts_vol = modal.Volume.from_name(ARTIFACTS_VOLUME_NAME, create_if_missing=True)
 
     @app.function(
         image=image,
@@ -367,7 +395,18 @@ def create_modal_app() -> tuple[Any, Any, Any, Any]:
         result = _train_bf16_sft_and_dpo_remote(cfg_dict, sft_rows, dpo_rows)
         artifacts_vol.commit()
         return result
+else:
+    app = None
+    hf_cache_vol = None
+    artifacts_vol = None
+    image = None
+    run_bf16_dpo_job = None
 
+
+def create_modal_app() -> tuple[Any, Any, Any, Any]:
+    """Return module-level Modal App, GPU L4 function, and Volumes (Modal >= 1.6.4)."""
+    if app is None or run_bf16_dpo_job is None:
+        raise ModuleNotFoundError("The 'modal' package (>= 1.6.4) is required for live Modal runs.")
     return app, run_bf16_dpo_job, hf_cache_vol, artifacts_vol
 
 
@@ -377,9 +416,9 @@ async def run_modal_job_async(
     dpo_rows: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Async launcher using Modal >= 1.6.4 `.aio()` interface."""
-    app, run_bf16_dpo_job, _, _ = create_modal_app()
-    async with app.run.aio():
-        return await run_bf16_dpo_job.remote.aio(cfg_dict, sft_rows, dpo_rows)
+    modal_app, modal_fn, _, _ = create_modal_app()
+    async with modal_app.run.aio():
+        return await modal_fn.remote.aio(cfg_dict, sft_rows, dpo_rows)
 
 
 def run_modal_pipeline(

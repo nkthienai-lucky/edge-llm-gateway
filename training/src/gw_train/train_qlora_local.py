@@ -53,29 +53,40 @@ class QLoRALocalConfig:
     similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD
 
 
+def _require_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    return value
+
+
 def validate_rtx5060_config(cfg: QLoRALocalConfig) -> None:
     """Reject VRAM-unsafe hyperparameters for RTX 5060 8 GB QLoRA training."""
     if not cfg.model_name.strip():
         raise ValueError("model_name must not be empty")
-    if not (1 <= cfg.max_seq_length <= MAX_SEQ_LENGTH):
+    max_seq = _require_int(cfg.max_seq_length, "max_seq_length")
+    if not (1 <= max_seq <= MAX_SEQ_LENGTH):
         raise ValueError(
             f"max_seq_length ({cfg.max_seq_length}) exceeds RTX 5060 safe bound (1..={MAX_SEQ_LENGTH})"
         )
-    if cfg.per_device_train_batch_size != REQUIRED_BATCH_SIZE:
+    batch = _require_int(cfg.per_device_train_batch_size, "per_device_train_batch_size")
+    if batch != REQUIRED_BATCH_SIZE:
         raise ValueError(
             f"per_device_train_batch_size ({cfg.per_device_train_batch_size}) must equal "
             f"{REQUIRED_BATCH_SIZE} for RTX 5060 8 GB VRAM safety"
         )
-    if cfg.gradient_accumulation_steps < MIN_GRAD_ACCUM_STEPS:
+    grad_accum = _require_int(cfg.gradient_accumulation_steps, "gradient_accumulation_steps")
+    if grad_accum < MIN_GRAD_ACCUM_STEPS:
         raise ValueError(
             f"gradient_accumulation_steps ({cfg.gradient_accumulation_steps}) must be >= "
             f"{MIN_GRAD_ACCUM_STEPS} to preserve effective batch size"
         )
-    if not (1 <= cfg.lora_r <= DEFAULT_LORA_R):
+    lora_r = _require_int(cfg.lora_r, "lora_r")
+    if not (1 <= lora_r <= DEFAULT_LORA_R):
         raise ValueError(
             f"lora_r ({cfg.lora_r}) must be within 1..={DEFAULT_LORA_R} for Track A QLoRA"
         )
-    if cfg.lora_alpha != DEFAULT_LORA_ALPHA:
+    lora_alpha = _require_int(cfg.lora_alpha, "lora_alpha")
+    if lora_alpha != DEFAULT_LORA_ALPHA:
         raise ValueError(
             f"lora_alpha ({cfg.lora_alpha}) must equal {DEFAULT_LORA_ALPHA} for Track A QLoRA"
         )
@@ -83,9 +94,10 @@ def validate_rtx5060_config(cfg: QLoRALocalConfig) -> None:
         raise ValueError(
             f"optim ({cfg.optim!r}) must be {REQUIRED_OPTIM!r} to keep optimizer states off 8 GB VRAM"
         )
-    if cfg.learning_rate <= 0:
+    if isinstance(cfg.learning_rate, bool) or cfg.learning_rate <= 0:
         raise ValueError("learning_rate must be positive")
-    if cfg.num_train_epochs < 1:
+    epochs = _require_int(cfg.num_train_epochs, "num_train_epochs")
+    if epochs < 1:
         raise ValueError("num_train_epochs must be >= 1")
 
 

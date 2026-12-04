@@ -31,17 +31,16 @@ export function redactPiiText(text: string): string {
       /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g,
       "[REDACTED_EMAIL]",
     )
-    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, "[REDACTED_IP]")
     .replace(
       /(?<!\w)(?:\+?84|\(\+84\)|0)[-\s.]?[35789](?:\d{8}|\d{2}[.\s-]\d{3}[.\s-]\d{3}|\d[.\s-]\d{3}[.\s-]\d{4})\b/g,
       "[REDACTED_PHONE]",
     )
     .replace(
-      /(?<!\w)0(?:24|28)[-\s.]?\d{4}[-\s.]?\d{4}\b/g,
+      /(?<!\w)(?:\+?84|\(\+84\)|0)[-\s.]?(?:24|28)[-\s.]?(?:\d{8}|\d{4}[.\s-]\d{4}|\d{3}[.\s-]\d{3}[.\s-]\d{2}|\d{2}[.\s-]\d{3}[.\s-]\d{3})\b/g,
       "[REDACTED_PHONE]",
     )
-    .replace(/(?<!\w)(?:\+?84|0)(?:24|28)\d{8}\b/g, "[REDACTED_PHONE]")
     .replace(/(?<!\w)(?:\+84|0)\d{8,10}\b/g, "[REDACTED_PHONE]")
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, "[REDACTED_IP]")
     .replace(/\b\d{4}(?:[-\s]\d{4}){3}\b/g, "[REDACTED_CARD]")
     .replace(/\b\d{9,16}\b/g, "[REDACTED_NUM]");
 }

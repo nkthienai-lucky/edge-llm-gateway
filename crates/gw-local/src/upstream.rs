@@ -1291,7 +1291,13 @@ pub async fn call_upstream_and_respond(
             stream_error_code = Some("upstream_stream_error");
         }
         let ok = stream_error_code.is_none();
-        let status_code = if ok { 200 } else { 504 };
+        let status_code = if ok {
+            200
+        } else if stream_error_code == Some("upstream_timeout") {
+            504
+        } else {
+            502
+        };
         let (prompt_tokens, completion_tokens) = if ok {
             if collected.prompt_tokens == 0 && collected.completion_tokens == 0 {
                 let est_completion = ((collected.output_chars as i64) / 4).max(1);

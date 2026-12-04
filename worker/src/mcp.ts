@@ -1,6 +1,7 @@
 import { executeChatPipeline } from "./chat";
 import { loadProviderHealth } from "./circuit-breaker";
 import { GatewayError, parseJsonBody } from "./errors";
+import { emitRateLimit429TelemetryWaitUntil } from "./llmops";
 import { listActivePrompts, loadPromptBySpec } from "./prompts";
 import { checkAndIncrementRateLimit } from "./ratelimit";
 import { redactSecrets } from "./redact";
@@ -519,11 +520,33 @@ async function handleToolExtractJson(
 
 async function handleToolProviderStatus(
   rpcId: JsonRpcId,
+  req: Request,
   env: Env,
+  ctx: ExecutionContext,
   auth: AuthContext,
+  requestId: string,
 ): Promise<Response> {
-  const nowSec = Math.floor(Date.now() / 1000);
-  await checkAndIncrementRateLimit(env.DB, auth, 0, nowSec);
+  const startedMs = Date.now();
+  const nowSec = Math.floor(startedMs / 1000);
+  try {
+    await checkAndIncrementRateLimit(env.DB, auth, 0, nowSec);
+  } catch (err) {
+    if (err instanceof GatewayError && err.status === 429) {
+      const strict =
+        auth.privacyMode === "strict" ||
+        req.headers.get("x-data-privacy")?.trim().toLowerCase() === "strict";
+      emitRateLimit429TelemetryWaitUntil(ctx, env, auth, {
+        requestId,
+        routeMode: "explicit",
+        errorCode: err.code,
+        totalMs: Math.max(0, Date.now() - startedMs),
+        createdAtSec: nowSec,
+        privacyStrict: strict,
+        inputPreview: null,
+      });
+    }
+    throw err;
+  }
   const healthMap = await loadProviderHealth(env.DB, nowSec);
 
   const providers = Array.from(healthMap.values()).map((row) => ({
@@ -716,7 +739,7 @@ async function handleToolsCall(
           requestId,
         );
       case "gateway_provider_status":
-        return await handleToolProviderStatus(rpcId, env, auth);
+        return await handleToolProviderStatus(rpcId, req, env, ctx, auth, requestId);
       case "gateway_eval_prompt":
         return await handleToolEvalPrompt(
           rpcId,

@@ -1195,7 +1195,8 @@ describe("M3 Task 1: Flywheel, Feedback, Model Registry, Prompt Toggle, X-GW-Ses
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          output_json: '{"total_vnd":150000000,"phone":"0912.345.678"}',
+          output_json:
+            '{"total_vnd":150000000,"phone":"0912.345.678","land1":"+84-24-3825-1234","land2":"(+84) 24-3825-1234","land3":"(+84)2838251234","land4":"024.38.251.234"}',
           split: "dpo_pref",
         }),
       }),
@@ -1205,10 +1206,18 @@ describe("M3 Task 1: Flywheel, Feedback, Model Registry, Prompt Toggle, X-GW-Ses
     const parsedOut = JSON.parse(okJsonBody.output_json) as {
       total_vnd: number;
       phone: string;
+      land1: string;
+      land2: string;
+      land3: string;
+      land4: string;
     };
     expect(parsedOut).toEqual({
       total_vnd: 150000000,
       phone: "[REDACTED_PHONE]",
+      land1: "[REDACTED_PHONE]",
+      land2: "[REDACTED_PHONE]",
+      land3: "[REDACTED_PHONE]",
+      land4: "[REDACTED_PHONE]",
     });
 
     // Simulate concurrent modification during PATCH -> 409 conflict

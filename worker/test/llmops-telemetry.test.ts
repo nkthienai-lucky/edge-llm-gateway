@@ -1221,5 +1221,36 @@ describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)
           c.bodyText.includes("gw_rate_limit_429_total"),
       ),
     ).toBe(true);
+
+    // 4th call via MCP gateway_provider_status -> JSON-RPC isError + OTLP gw_rate_limit_429_total
+    captured.length = 0;
+    const mcp429 = await callWorker(
+      new Request("http://gateway.local/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 99,
+          method: "tools/call",
+          params: { name: "gateway_provider_status", arguments: {} },
+        }),
+      }),
+      GRAFANA_ENV,
+    );
+    expect(mcp429.res.status).toBe(200);
+    const mcpJson = (await mcp429.res.json()) as {
+      result?: { isError?: boolean };
+    };
+    expect(mcpJson.result?.isError).toBe(true);
+    expect(
+      captured.some(
+        (c) =>
+          c.url.endsWith("/v1/metrics") &&
+          c.bodyText.includes("gw_rate_limit_429_total"),
+      ),
+    ).toBe(true);
   });
 });

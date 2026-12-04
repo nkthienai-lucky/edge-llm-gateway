@@ -2043,7 +2043,7 @@ async fn scenario_11_provider_health_circuit_breaker_and_midstream_error_telemet
             )
         })
         .unwrap();
-    assert_eq!(log3_status, 504);
+    assert_eq!(log3_status, 502);
     assert_eq!(log3_err.as_deref(), Some("upstream_stream_error"));
 
     // Failure 4 -> OPEN, consecutive_failures = 4, cooldown increases (120s vs 60s)
@@ -2662,4 +2662,88 @@ async fn scenario_15_schema_enum_numeric_equivalence_and_nfc_unicode() {
     assert_eq!(resp.status(), StatusCode::OK);
     // Schema validation passed (1 == 1.0 and NFD == NFC), so completion is cached in L1
     wait_for_exact_cache_count(&state, 1).await;
+}
+
+#[tokio::test]
+async fn scenario_16_mid_stream_upstream_error_logs_status_502() {
+    let err_upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async move {
+            let s = futures_util::stream::unfold(0u8, |step| async move {
+                match step {
+                    0 => Some((
+                        Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"chunk1\"}}]}\n\n",
+                        )),
+                        1,
+                    )),
+                    1 => {
+                        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                        Some((
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "simulated mid-stream disconnect",
+                            )),
+                            2,
+                        ))
+                    }
+                    _ => None,
+                }
+            });
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(axum::body::Body::from_stream(s))
+                .unwrap()
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, err_upstream).await.unwrap();
+    });
+
+    let (base_url, state) = spawn_gateway(LocalConfig {
+        sqlite_path: ":memory:".to_string(),
+        llm_base_url: format!("http://{upstream_addr}/v1"),
+        mock_upstream: false,
+        admin_token: Some(ADMIN_TOKEN.to_string()),
+        key_pepper: Some(KEY_PEPPER.to_string()),
+        ttft_timeout_ms: 2_000,
+        idle_chunk_timeout_ms: 2_000,
+        ..LocalConfig::default()
+    })
+    .await;
+
+    let client = Client::new();
+    let created = create_virtual_key(&client, &base_url, "stream-502-key", 100, None).await;
+    let raw_key = created["raw_key"].as_str().unwrap().to_string();
+
+    let res = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "model": "auto:fastest",
+            "messages": [{ "role": "user", "content": "mid stream disconnect" }],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.text().await.unwrap();
+    assert!(body.contains("upstream_stream_error"));
+
+    wait_for_request_logs_count(&state, 1).await;
+    let (status_code, error_code): (i64, Option<String>) = state
+        .with_db(|conn| {
+            conn.query_row(
+                "SELECT status_code, error_code FROM request_logs LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(status_code, 502);
+    assert_eq!(error_code.as_deref(), Some("upstream_stream_error"));
 }

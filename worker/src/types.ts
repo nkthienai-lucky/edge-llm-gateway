@@ -67,6 +67,11 @@ export interface Env {
   CUSTOM_OPENAI_BASE_URL?: string;
   CUSTOM_OPENAI_API_KEY?: string;
   CUSTOM_OPENAI_MODEL?: string;
+
+  // Optional Upstash Redis L1 accelerator
+  UPSTASH_REDIS_REST_URL?: string;
+  UPSTASH_REDIS_REST_TOKEN?: string;
+  UPSTASH_CACHE_ONLY?: string;
 }
 
 export interface AuthContext {
@@ -130,4 +135,38 @@ export interface ProviderCandidate {
   provider: ProviderId;
   model: string;
   score: number;
+}
+
+export interface CachedCompletionPayload {
+  cacheKey: string;
+  tenantId: string;
+  vectorId: string | null;
+  modelUsed: string;
+  provider: string;
+  responseJson: string;
+  promptTokens: number;
+  completionTokens: number;
+  expiresAt: number;
+}
+
+export interface CacheDecision {
+  allowRead: boolean;
+  allowWrite: boolean;
+  allowSemantic: boolean;
+  cacheControl: "default" | "bypass" | "exact-only";
+}
+
+export interface StoreExactCacheInput {
+  cacheKey: string;
+  tenantId: string;
+  vectorId?: string | null;
+  modelUsed: string;
+  provider: string;
+  responseJson: string;
+  promptTokens: number;
+  completionTokens: number;
+  ttlSec?: number;
+  nowSec?: number;
+  expiresAt?: number;
+  responseFormat?: unknown;
 }

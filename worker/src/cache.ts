@@ -1,0 +1,524 @@
+import { validateOutboundUrl } from "./providers";
+import {
+  extractJsonSchemaFromResponseFormat,
+  validateJsonAgainstSchema,
+} from "./schema-check";
+import type {
+  AuthContext,
+  CacheDecision,
+  CachedCompletionPayload,
+  ChatCompletionRequest,
+  Env,
+  StoreExactCacheInput,
+} from "./types";
+
+export const DEFAULT_EXACT_CACHE_TTL_SEC = 3600;
+export const MAX_CACHE_RESPONSE_BYTES = 32768;
+
+const UPSTASH_TIMEOUT_MS = 800;
+const TEXT_ENCODER = new TextEncoder();
+
+interface ExactCacheRow {
+  cache_key: string;
+  tenant_id: string;
+  vector_id: string | null;
+  model_used: string;
+  provider: string;
+  response_json: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  expires_at: number;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function getUpstashConfig(env: Env): { baseUrl: string; token: string } | null {
+  const rawUrl = env.UPSTASH_REDIS_REST_URL?.trim();
+  const token = env.UPSTASH_REDIS_REST_TOKEN?.trim();
+  if (!rawUrl || !token) {
+    return null;
+  }
+  const validated = validateOutboundUrl(rawUrl);
+  return {
+    baseUrl: validated.toString().replace(/\/+$/, ""),
+    token,
+  };
+}
+
+async function fetchUpstashWithTimeout(
+  url: string,
+  init: RequestInit,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort();
+  }, UPSTASH_TIMEOUT_MS);
+
+  try {
+    return await fetch(url, {
+      ...init,
+      redirect: "error",
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function isValidCachedPayload(
+  value: unknown,
+  cacheKey: string,
+  tenantId: string,
+  nowSec: number,
+): value is CachedCompletionPayload {
+  if (!isPlainObject(value)) {
+    return false;
+  }
+  return (
+    value.cacheKey === cacheKey &&
+    value.tenantId === tenantId &&
+    typeof value.modelUsed === "string" &&
+    typeof value.provider === "string" &&
+    typeof value.responseJson === "string" &&
+    typeof value.expiresAt === "number" &&
+    Number.isFinite(value.expiresAt) &&
+    value.expiresAt > nowSec
+  );
+}
+
+async function lookupUpstashCache(
+  env: Env,
+  cacheKey: string,
+  tenantId: string,
+  nowSec: number,
+): Promise<CachedCompletionPayload | null> {
+  try {
+    const config = getUpstashConfig(env);
+    if (!config) {
+      return null;
+    }
+
+    const targetUrl = `${config.baseUrl}/get/${encodeURIComponent(`gw:l1:${cacheKey}`)}`;
+    const res = await fetchUpstashWithTimeout(targetUrl, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${config.token}`,
+      },
+    });
+    if (!res.ok) {
+      return null;
+    }
+
+    const body = (await res.json()) as { result?: unknown };
+    if (typeof body?.result !== "string" || body.result.length === 0) {
+      return null;
+    }
+
+    const parsed = JSON.parse(body.result) as unknown;
+    if (!isValidCachedPayload(parsed, cacheKey, tenantId, nowSec)) {
+      return null;
+    }
+
+    return {
+      cacheKey: parsed.cacheKey,
+      tenantId: parsed.tenantId,
+      vectorId: typeof parsed.vectorId === "string" ? parsed.vectorId : null,
+      modelUsed: parsed.modelUsed,
+      provider: parsed.provider,
+      responseJson: parsed.responseJson,
+      promptTokens: Number(parsed.promptTokens ?? 0),
+      completionTokens: Number(parsed.completionTokens ?? 0),
+      expiresAt: parsed.expiresAt,
+    };
+  } catch {
+    // Upstash is an optional accelerator; degrade safely to D1 on any error/timeout.
+    return null;
+  }
+}
+
+async function storeUpstashCache(
+  env: Env,
+  payload: CachedCompletionPayload,
+  ttlSec: number,
+): Promise<void> {
+  try {
+    const config = getUpstashConfig(env);
+    if (!config) {
+      return;
+    }
+
+    const redisKey = `gw:l1:${payload.cacheKey}`;
+    const serialized = JSON.stringify(payload);
+    await fetchUpstashWithTimeout(config.baseUrl, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${config.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(["SETEX", redisKey, ttlSec, serialized]),
+    });
+  } catch {
+    // Best-effort accelerator write; D1 remains the authoritative L1 store.
+  }
+}
+
+function extractAssistantContent(parsedCompletion: Record<string, unknown>): string | null {
+  if (!Array.isArray(parsedCompletion.choices)) {
+    return null;
+  }
+  const firstChoice = parsedCompletion.choices[0];
+  if (!isPlainObject(firstChoice) || !isPlainObject(firstChoice.message)) {
+    return null;
+  }
+  return typeof firstChoice.message.content === "string"
+    ? firstChoice.message.content
+    : null;
+}
+
+/**
+ * Evaluates whether a chat completion request may read/write L1 Exact Cache
+ * and L2 Semantic Cache based on temperature, `n`, cache headers, and privacy.
+ */
+export function evaluateCacheability(
+  req: Request,
+  body: ChatCompletionRequest,
+  auth: AuthContext,
+): CacheDecision {
+  const cacheHeader = req.headers.get("x-gw-cache")?.trim().toLowerCase() ?? "";
+  const bodyCache =
+    typeof body.cache === "string" ? body.cache.trim().toLowerCase() : "";
+  const privacyHeader =
+    req.headers.get("x-data-privacy")?.trim().toLowerCase() ?? "";
+
+  const isTempUncacheable =
+    body.temperature !== undefined &&
+    (!Number.isFinite(body.temperature) || body.temperature > 0.05);
+  const isMultiN = body.n !== undefined && body.n !== 1;
+  const isBypass = cacheHeader === "bypass" || bodyCache === "bypass";
+  const isStrictPrivacy =
+    privacyHeader === "strict" || auth.privacyMode === "strict";
+
+  if (isTempUncacheable || isMultiN || isBypass || isStrictPrivacy) {
+    return {
+      allowRead: false,
+      allowWrite: false,
+      allowSemantic: false,
+      cacheControl: "bypass",
+    };
+  }
+
+  if (cacheHeader === "exact-only" || bodyCache === "exact-only") {
+    return {
+      allowRead: true,
+      allowWrite: true,
+      allowSemantic: false,
+      cacheControl: "exact-only",
+    };
+  }
+
+  return {
+    allowRead: true,
+    allowWrite: true,
+    allowSemantic: true,
+    cacheControl: "default",
+  };
+}
+
+/**
+ * Looks up an exact L1 cache entry, checking optional Upstash Redis first
+ * (SSRF-validated, `<= 800ms` timeout) and falling back cleanly to D1.
+ */
+export async function lookupExactCache(
+  env: Env,
+  cacheKey: string,
+  tenantId: string,
+  nowSec: number,
+  ctx?: ExecutionContext,
+): Promise<CachedCompletionPayload | null> {
+  const recordHit = () => {
+    const update = env.DB.prepare(
+      "UPDATE exact_cache SET hit_count = hit_count + 1 WHERE cache_key = ?1 AND tenant_id = ?2",
+    )
+      .bind(cacheKey, tenantId)
+      .run()
+      .catch(() => {});
+
+    if (ctx) {
+      ctx.waitUntil(update);
+      return Promise.resolve();
+    }
+    return update;
+  };
+
+  const upstashHit = await lookupUpstashCache(env, cacheKey, tenantId, nowSec);
+  if (upstashHit) {
+    await recordHit();
+    return upstashHit;
+  }
+
+  const row = await env.DB.prepare(
+    `SELECT cache_key, tenant_id, vector_id, model_used, provider,
+            response_json, prompt_tokens, completion_tokens, expires_at
+     FROM exact_cache
+     WHERE cache_key = ?1 AND tenant_id = ?2 AND expires_at > ?3
+     LIMIT 1`,
+  )
+    .bind(cacheKey, tenantId, nowSec)
+    .first<ExactCacheRow>();
+
+  if (!row) {
+    return null;
+  }
+
+  await recordHit();
+
+  return {
+    cacheKey: row.cache_key,
+    tenantId: row.tenant_id,
+    vectorId: row.vector_id ?? null,
+    modelUsed: row.model_used,
+    provider: row.provider,
+    responseJson: row.response_json,
+    promptTokens: Number(row.prompt_tokens ?? 0),
+    completionTokens: Number(row.completion_tokens ?? 0),
+    expiresAt: Number(row.expires_at),
+  };
+}
+
+/**
+ * Validates payload size (`<= 32 KB`), JSON well-formedness, and optional
+ * `json_schema` conformance before writing an L1 cache entry to D1 and Upstash.
+ */
+export async function storeExactCache(
+  env: Env,
+  entry: StoreExactCacheInput,
+): Promise<boolean> {
+  if (typeof entry.responseJson !== "string" || entry.responseJson.length === 0) {
+    return false;
+  }
+  if (TEXT_ENCODER.encode(entry.responseJson).byteLength > MAX_CACHE_RESPONSE_BYTES) {
+    return false;
+  }
+
+  let parsedResponse: unknown;
+  try {
+    parsedResponse = JSON.parse(entry.responseJson);
+  } catch {
+    return false;
+  }
+  if (!isPlainObject(parsedResponse)) {
+    return false;
+  }
+
+  const schema = extractJsonSchemaFromResponseFormat(entry.responseFormat);
+  if (schema !== null) {
+    let targetForValidation: unknown = parsedResponse;
+    if (Array.isArray(parsedResponse.choices)) {
+      const content = extractAssistantContent(parsedResponse);
+      if (content === null) {
+        return false;
+      }
+      try {
+        targetForValidation = JSON.parse(content);
+      } catch {
+        return false;
+      }
+    }
+    const validation = validateJsonAgainstSchema(targetForValidation, schema);
+    if (!validation.valid) {
+      return false;
+    }
+  }
+
+  const nowSec =
+    typeof entry.nowSec === "number" && Number.isFinite(entry.nowSec)
+      ? Math.floor(entry.nowSec)
+      : Math.floor(Date.now() / 1000);
+  const ttlSec =
+    typeof entry.ttlSec === "number" &&
+    Number.isFinite(entry.ttlSec) &&
+    entry.ttlSec > 0
+      ? Math.floor(entry.ttlSec)
+      : DEFAULT_EXACT_CACHE_TTL_SEC;
+  const expiresAt =
+    typeof entry.expiresAt === "number" && Number.isFinite(entry.expiresAt)
+      ? Math.floor(entry.expiresAt)
+      : nowSec + ttlSec;
+
+  const vectorId = entry.vectorId ?? null;
+  const promptTokens = Math.max(0, Math.floor(entry.promptTokens || 0));
+  const completionTokens = Math.max(0, Math.floor(entry.completionTokens || 0));
+
+  await env.DB.prepare(
+    `INSERT INTO exact_cache (
+       cache_key, tenant_id, vector_id, model_used, provider,
+       response_json, prompt_tokens, completion_tokens,
+       hit_count, created_at, expires_at
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10)
+     ON CONFLICT(cache_key) DO UPDATE SET
+       tenant_id = excluded.tenant_id,
+       vector_id = COALESCE(excluded.vector_id, exact_cache.vector_id),
+       model_used = excluded.model_used,
+       provider = excluded.provider,
+       response_json = excluded.response_json,
+       prompt_tokens = excluded.prompt_tokens,
+       completion_tokens = excluded.completion_tokens,
+       expires_at = excluded.expires_at`,
+  )
+    .bind(
+      entry.cacheKey,
+      entry.tenantId,
+      vectorId,
+      entry.modelUsed,
+      entry.provider,
+      entry.responseJson,
+      promptTokens,
+      completionTokens,
+      nowSec,
+      expiresAt,
+    )
+    .run();
+
+  const effectiveTtlSec = Math.max(1, expiresAt - nowSec);
+  await storeUpstashCache(
+    env,
+    {
+      cacheKey: entry.cacheKey,
+      tenantId: entry.tenantId,
+      vectorId,
+      modelUsed: entry.modelUsed,
+      provider: entry.provider,
+      responseJson: entry.responseJson,
+      promptTokens,
+      completionTokens,
+      expiresAt,
+    },
+    effectiveTtlSec,
+  );
+
+  return true;
+}
+
+/**
+ * Builds an OpenAI-compatible JSON or synthesized SSE response for a cached
+ * completion (`HIT-L1` or `HIT-L2`) with diagnostic gateway headers.
+ */
+export function buildCacheHitResponse(
+  cached: CachedCompletionPayload,
+  isStream: boolean,
+  cacheStatus: "HIT-L1" | "HIT-L2",
+  requestId: string,
+  _routeMode: string,
+  promptRef: string | null,
+  experimentRef: string | null,
+  ttftMs = 0,
+): Response {
+  const headers = new Headers({
+    "Content-Type": isStream
+      ? "text/event-stream; charset=utf-8"
+      : "application/json; charset=utf-8",
+    "X-GW-Request-Id": requestId,
+    "X-GW-Provider": "cache",
+    "X-GW-Model-Used": cached.modelUsed,
+    "X-GW-Cache-Status": cacheStatus,
+    "X-GW-TTFT-Ms": String(Math.max(0, Math.round(ttftMs))),
+  });
+
+  if (promptRef) {
+    headers.set("X-GW-Prompt-Version", promptRef);
+  }
+  if (experimentRef) {
+    headers.set("X-GW-Experiment", experimentRef);
+  }
+
+  if (!isStream) {
+    return new Response(cached.responseJson, { status: 200, headers });
+  }
+
+  headers.set("Cache-Control", "no-cache");
+
+  let parsed: Record<string, unknown> = {};
+  try {
+    const maybe = JSON.parse(cached.responseJson) as unknown;
+    if (isPlainObject(maybe)) {
+      parsed = maybe;
+    }
+  } catch {
+    parsed = {};
+  }
+
+  const completionId =
+    typeof parsed.id === "string" ? parsed.id : `chatcmpl-${requestId}`;
+  const createdSec =
+    typeof parsed.created === "number" && Number.isFinite(parsed.created)
+      ? Math.floor(parsed.created)
+      : Math.floor(Date.now() / 1000);
+
+  const firstChoice = Array.isArray(parsed.choices) && isPlainObject(parsed.choices[0])
+    ? parsed.choices[0]
+    : undefined;
+  const message =
+    firstChoice && isPlainObject(firstChoice.message) ? firstChoice.message : {};
+  const finishReason =
+    firstChoice && typeof firstChoice.finish_reason === "string"
+      ? firstChoice.finish_reason
+      : Array.isArray(message.tool_calls) && message.tool_calls.length > 0
+        ? "tool_calls"
+        : "stop";
+
+  const delta: Record<string, unknown> = {
+    role: typeof message.role === "string" ? message.role : "assistant",
+  };
+  if (message.content !== undefined && message.content !== null) {
+    delta.content = message.content;
+  }
+  if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
+    delta.tool_calls = message.tool_calls;
+  }
+
+  const frames: string[] = [
+    `data: ${JSON.stringify({
+      id: completionId,
+      object: "chat.completion.chunk",
+      created: createdSec,
+      model: cached.modelUsed,
+      choices: [{ index: 0, delta, finish_reason: null }],
+    })}\n\n`,
+    `data: ${JSON.stringify({
+      id: completionId,
+      object: "chat.completion.chunk",
+      created: createdSec,
+      model: cached.modelUsed,
+      choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
+    })}\n\n`,
+  ];
+
+  const usage = isPlainObject(parsed.usage)
+    ? parsed.usage
+    : cached.promptTokens > 0 || cached.completionTokens > 0
+      ? {
+          prompt_tokens: cached.promptTokens,
+          completion_tokens: cached.completionTokens,
+          total_tokens: cached.promptTokens + cached.completionTokens,
+        }
+      : null;
+
+  if (usage) {
+    frames.push(
+      `data: ${JSON.stringify({
+        id: completionId,
+        object: "chat.completion.chunk",
+        created: createdSec,
+        model: cached.modelUsed,
+        choices: [],
+        usage,
+      })}\n\n`,
+    );
+  }
+
+  frames.push("data: [DONE]\n\n");
+
+  return new Response(frames.join(""), { status: 200, headers });
+}

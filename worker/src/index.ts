@@ -1,3 +1,7 @@
+import {
+  deleteVectorizeIdsInChunks,
+  handleAdminCachePurge,
+} from "./admin-cache";
 import { handleAdminKeys } from "./admin-keys";
 import { verifyAdminAuth, verifyVirtualKey } from "./auth";
 import {
@@ -105,6 +109,18 @@ export default {
           return withRequestId(res, requestId);
         }
 
+        if (pathname === "/admin/cache/purge") {
+          if (req.method !== "POST") {
+            throw new GatewayError(
+              405,
+              "method_not_allowed",
+              `Method ${req.method} is not allowed on /admin/cache/purge.`,
+            );
+          }
+          const res = await handleAdminCachePurge(req, env);
+          return withRequestId(res, requestId);
+        }
+
         throw new GatewayError(404, "not_found", "Route not found.");
       }
 
@@ -174,50 +190,51 @@ export default {
     const retentionCutoffSec = nowSec - 7 * 86400;
     const todayUtc = new Date(nowSec * 1000).toISOString().slice(0, 10);
 
-    // Purge expired L2 Vectorize entries before deleting expired exact_cache rows.
-    const expiredCache = await env.DB.prepare(
-      `SELECT cache_key, vector_id
-       FROM exact_cache
-       WHERE expires_at < ?1
-       LIMIT 500`,
-    )
-      .bind(nowSec)
-      .all<{ cache_key: string; vector_id: string | null }>();
+    // Purge expired L2 Vectorize entries + over-50k LRU rows before deleting
+    // those exact rows from D1 so Vectorize never retains orphaned IDs.
+    const [expiredCache, lruCache] = await Promise.all([
+      env.DB.prepare(
+        `SELECT cache_key, vector_id
+         FROM exact_cache
+         WHERE expires_at < ?1
+         LIMIT 5000`,
+      )
+        .bind(nowSec)
+        .all<{ cache_key: string; vector_id: string | null }>(),
+      env.DB.prepare(
+        `SELECT cache_key, vector_id
+         FROM exact_cache
+         WHERE expires_at >= ?1
+         ORDER BY hit_count ASC, created_at ASC
+         LIMIT MIN(5000, MAX(0, (SELECT COUNT(*) FROM exact_cache WHERE expires_at >= ?1) - 50000))`,
+      )
+        .bind(nowSec)
+        .all<{ cache_key: string; vector_id: string | null }>(),
+    ]);
 
-    const expiredRows = expiredCache.results ?? [];
-    const vectorIds = expiredRows
-      .map((row) => row.vector_id)
-      .filter((id): id is string => typeof id === "string" && id.length > 0);
-    if (env.VEC && vectorIds.length > 0) {
-      try {
-        await env.VEC.deleteByIds(vectorIds);
-      } catch {
-        // Best-effort Vectorize cleanup; D1 row expiry still proceeds cleanly.
+    const cacheRowsToPurge = [
+      ...(expiredCache.results ?? []),
+      ...(lruCache.results ?? []),
+    ];
+    const vectorIds = cacheRowsToPurge.map((row) => row.vector_id);
+    await deleteVectorizeIdsInChunks(env.VEC, vectorIds);
+
+    const cacheKeysToDelete: string[] = [];
+    const seenKeys = new Set<string>();
+    for (const row of cacheRowsToPurge) {
+      if (typeof row.cache_key === "string" && !seenKeys.has(row.cache_key)) {
+        seenKeys.add(row.cache_key);
+        cacheKeysToDelete.push(row.cache_key);
       }
     }
 
-    await env.DB.batch([
+    const batchStatements: D1PreparedStatement[] = [
       env.DB.prepare(
         `DELETE FROM rate_limit_windows
          WHERE rowid IN (
            SELECT rowid FROM rate_limit_windows WHERE expires_at < ?1 LIMIT 5000
          )`,
       ).bind(nowSec),
-      env.DB.prepare(
-        `DELETE FROM exact_cache
-         WHERE rowid IN (
-           SELECT rowid FROM exact_cache WHERE expires_at < ?1 LIMIT 5000
-         )`,
-      ).bind(nowSec),
-      env.DB.prepare(
-        `DELETE FROM exact_cache
-         WHERE cache_key IN (
-           SELECT cache_key
-           FROM exact_cache
-           ORDER BY hit_count ASC, created_at ASC
-           LIMIT MIN(5000, MAX(0, (SELECT COUNT(*) FROM exact_cache) - 50000))
-         )`,
-      ),
       env.DB.prepare(
         `DELETE FROM request_logs
          WHERE rowid IN (
@@ -227,6 +244,20 @@ export default {
       env.DB.prepare(
         "UPDATE provider_health SET daily_requests = 0, daily_tokens = 0, quota_day = ?1, updated_at = ?2 WHERE quota_day < ?1",
       ).bind(todayUtc, nowSec),
-    ]);
+    ];
+
+    // Chunk IN (...) binds to stay under D1's per-statement parameter limit.
+    const D1_DELETE_CHUNK_SIZE = 90;
+    for (let i = 0; i < cacheKeysToDelete.length; i += D1_DELETE_CHUNK_SIZE) {
+      const chunk = cacheKeysToDelete.slice(i, i + D1_DELETE_CHUNK_SIZE);
+      const placeholders = chunk.map((_, idx) => `?${idx + 1}`).join(", ");
+      batchStatements.push(
+        env.DB.prepare(
+          `DELETE FROM exact_cache WHERE cache_key IN (${placeholders})`,
+        ).bind(...chunk),
+      );
+    }
+
+    await env.DB.batch(batchStatements);
   },
 };

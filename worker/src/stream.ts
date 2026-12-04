@@ -1,3 +1,4 @@
+import { MAX_CACHE_RESPONSE_BYTES } from "./cache";
 import { GatewayError } from "./errors";
 import {
   buildUpstreamRequest,
@@ -16,11 +17,22 @@ import type {
 
 const MAX_ATTEMPTS = 3; // Initial attempt + up to 2 failovers
 const MAX_UPSTREAM_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB cap per upstream non-streaming payload
+const TEXT_ENCODER = new TextEncoder();
+
+export interface CacheableCompletionInfo {
+  responsePayload: Record<string, unknown>;
+  responseJson: string;
+  promptTokens: number;
+  completionTokens: number;
+  modelUsed: string;
+  provider: ProviderId;
+}
 
 export interface FailoverOptions {
   ttftTimeoutMs: number;
   idleChunkTimeoutMs: number;
   onComplete: (meta: TelemetryRecord) => void;
+  onCacheableCompletion?: (info: CacheableCompletionInfo) => void;
   requestId?: string;
   routeMode?: RouteMode | string;
   cacheStatus?: CacheStatus;
@@ -252,7 +264,12 @@ function processSseFrame(
   createdSec: number,
   completionId: string,
   isWorkersAi: boolean,
-): { outFrame: string; isDone: boolean; usage: ParsedUsage | null } {
+): {
+  outFrame: string;
+  isDone: boolean;
+  usage: ParsedUsage | null;
+  parsedChunk: Record<string, unknown> | null;
+} {
   const dataLines: string[] = [];
   for (const line of frame.split("\n")) {
     if (line.startsWith("data:")) {
@@ -262,12 +279,22 @@ function processSseFrame(
   }
 
   if (dataLines.length === 0) {
-    return { outFrame: `${frame}\n\n`, isDone: false, usage: null };
+    return {
+      outFrame: `${frame}\n\n`,
+      isDone: false,
+      usage: null,
+      parsedChunk: null,
+    };
   }
 
   const joined = dataLines.join("\n").trim();
   if (joined === "[DONE]") {
-    return { outFrame: "data: [DONE]\n\n", isDone: true, usage: null };
+    return {
+      outFrame: "data: [DONE]\n\n",
+      isDone: true,
+      usage: null,
+      parsedChunk: null,
+    };
   }
 
   try {
@@ -292,6 +319,7 @@ function processSseFrame(
           outFrame: `data: ${JSON.stringify(normalized)}\n\n`,
           isDone: false,
           usage,
+          parsedChunk: normalized,
         };
       }
 
@@ -321,13 +349,51 @@ function processSseFrame(
           outFrame: `data: ${JSON.stringify(normalized)}\n\n`,
           isDone: false,
           usage,
+          parsedChunk: normalized,
         };
       }
     }
 
-    return { outFrame: `${frame}\n\n`, isDone: false, usage };
+    return {
+      outFrame: `${frame}\n\n`,
+      isDone: false,
+      usage,
+      parsedChunk: typeof parsed === "object" && parsed !== null ? parsed : null,
+    };
   } catch {
-    return { outFrame: `${frame}\n\n`, isDone: false, usage: null };
+    return {
+      outFrame: `${frame}\n\n`,
+      isDone: false,
+      usage: null,
+      parsedChunk: null,
+    };
+  }
+}
+
+function notifyCacheableCompletion(
+  callback: ((info: CacheableCompletionInfo) => void) | undefined,
+  responsePayload: Record<string, unknown>,
+  responseJson: string,
+  usage: ParsedUsage,
+  candidate: ProviderCandidate,
+): void {
+  if (!callback) {
+    return;
+  }
+  if (TEXT_ENCODER.encode(responseJson).byteLength > MAX_CACHE_RESPONSE_BYTES) {
+    return;
+  }
+  try {
+    callback({
+      responsePayload,
+      responseJson,
+      promptTokens: usage.promptTokens,
+      completionTokens: usage.completionTokens,
+      modelUsed: candidate.model,
+      provider: candidate.provider,
+    });
+  } catch {
+    // Cache capture errors must never disrupt client responses.
   }
 }
 
@@ -498,6 +564,7 @@ export async function executeWithFailover(
         if (!isStream && !(aiResult instanceof ReadableStream)) {
           clearTtftTimer();
           const ttftMs = Date.now() - attemptStartMs;
+          const totalMs = Date.now() - requestStartMs;
           const normalized = normalizeWorkersAiJson(
             aiResult,
             candidate.model,
@@ -508,6 +575,7 @@ export async function executeWithFailover(
             promptTokens: 0,
             completionTokens: 0,
           };
+          const responseJson = JSON.stringify(normalized);
 
           opts.onComplete({
             requestId,
@@ -520,7 +588,7 @@ export async function executeWithFailover(
             statusCode: 200,
             errorCode: null,
             ttftMs,
-            totalMs: ttftMs,
+            totalMs,
             promptTokens: usage.promptTokens,
             completionTokens: usage.completionTokens,
             estimatedCostUsd: 0,
@@ -528,8 +596,15 @@ export async function executeWithFailover(
             createdAtSec,
             failedAttempts,
           });
+          notifyCacheableCompletion(
+            opts.onCacheableCompletion,
+            normalized,
+            responseJson,
+            usage,
+            candidate,
+          );
 
-          return new Response(JSON.stringify(normalized), {
+          return new Response(responseJson, {
             status: 200,
             headers: buildDiagnosticHeaders(
               requestId,
@@ -553,6 +628,11 @@ export async function executeWithFailover(
             );
           } catch (err) {
             await reader.cancel().catch(() => {});
+            try {
+              reader.releaseLock();
+            } catch {
+              // ignore if already released
+            }
             throw err;
           } finally {
             clearTtftTimer();
@@ -585,6 +665,7 @@ export async function executeWithFailover(
             createdAtSec,
             failedAttempts,
             onComplete: opts.onComplete,
+            onCacheableCompletion: opts.onCacheableCompletion,
           });
 
           return new Response(responseStream, {
@@ -735,6 +816,7 @@ export async function executeWithFailover(
           promptTokens: 0,
           completionTokens: 0,
         };
+        const responseJson = JSON.stringify(parsed);
 
         opts.onComplete({
           requestId,
@@ -755,8 +837,15 @@ export async function executeWithFailover(
           createdAtSec,
           failedAttempts,
         });
+        notifyCacheableCompletion(
+          opts.onCacheableCompletion,
+          parsed,
+          responseJson,
+          usage,
+          candidate,
+        );
 
-        return new Response(JSON.stringify(parsed), {
+        return new Response(responseJson, {
           status: 200,
           headers: buildDiagnosticHeaders(
             requestId,
@@ -784,6 +873,7 @@ export async function executeWithFailover(
         createdAtSec,
         failedAttempts,
         onComplete: opts.onComplete,
+        onCacheableCompletion: opts.onCacheableCompletion,
       });
 
       return new Response(responseStream, {
@@ -859,6 +949,14 @@ interface SseStreamContext {
   createdAtSec: number;
   failedAttempts: FailedAttempt[];
   onComplete: (meta: TelemetryRecord) => void;
+  onCacheableCompletion?: (info: CacheableCompletionInfo) => void;
+}
+
+interface CapturedToolCall {
+  id?: string;
+  type?: string;
+  nameParts: string[];
+  argumentsParts: string[];
 }
 
 function createSseResponseStream(
@@ -875,7 +973,101 @@ function createSseResponseStream(
   let completed = false;
   let cancelled = false;
 
+  // Bounded streaming capture state (<= MAX_CACHE_RESPONSE_BYTES to protect 128 MB RAM).
+  let captureAborted = !ctx.onCacheableCompletion;
+  let capturedBytes = 0;
+  let capturedId = completionId;
+  let capturedRole = "assistant";
+  let capturedFinishReason: string | null = null;
+  const capturedContentParts: string[] = [];
+  const capturedToolCalls = new Map<number, CapturedToolCall>();
+
   const isWorkersAi = isWorkersAiProvider(ctx.candidate.provider);
+
+  const abortCapture = () => {
+    captureAborted = true;
+    capturedContentParts.length = 0;
+    capturedToolCalls.clear();
+  };
+
+  const trackCapturedBytes = (text: string): boolean => {
+    capturedBytes += TEXT_ENCODER.encode(text).byteLength;
+    if (capturedBytes > MAX_CACHE_RESPONSE_BYTES) {
+      abortCapture();
+      return false;
+    }
+    return true;
+  };
+
+  const captureChunk = (chunk: Record<string, unknown> | null) => {
+    if (captureAborted || !chunk) {
+      return;
+    }
+    if (typeof chunk.id === "string" && chunk.id.length > 0) {
+      capturedId = chunk.id;
+    }
+    if (!Array.isArray(chunk.choices) || chunk.choices.length === 0) {
+      return;
+    }
+    const choice0 = chunk.choices[0];
+    if (typeof choice0 !== "object" || choice0 === null) {
+      return;
+    }
+    const choiceRec = choice0 as Record<string, unknown>;
+    if (typeof choiceRec.finish_reason === "string") {
+      capturedFinishReason = choiceRec.finish_reason;
+    }
+    const delta = choiceRec.delta;
+    if (typeof delta !== "object" || delta === null) {
+      return;
+    }
+    const deltaRec = delta as Record<string, unknown>;
+    if (typeof deltaRec.role === "string" && deltaRec.role.length > 0) {
+      capturedRole = deltaRec.role;
+    }
+    if (typeof deltaRec.content === "string" && deltaRec.content.length > 0) {
+      if (!trackCapturedBytes(deltaRec.content)) {
+        return;
+      }
+      capturedContentParts.push(deltaRec.content);
+    }
+    if (Array.isArray(deltaRec.tool_calls)) {
+      for (const rawTc of deltaRec.tool_calls) {
+        if (typeof rawTc !== "object" || rawTc === null) {
+          continue;
+        }
+        const tc = rawTc as Record<string, unknown>;
+        const idx =
+          typeof tc.index === "number" && Number.isInteger(tc.index)
+            ? tc.index
+            : 0;
+        let entry = capturedToolCalls.get(idx);
+        if (!entry) {
+          entry = { nameParts: [], argumentsParts: [] };
+          capturedToolCalls.set(idx, entry);
+        }
+        if (typeof tc.id === "string" && tc.id.length > 0) {
+          if (!trackCapturedBytes(tc.id)) return;
+          entry.id = tc.id;
+        }
+        if (typeof tc.type === "string" && tc.type.length > 0) {
+          if (!trackCapturedBytes(tc.type)) return;
+          entry.type = tc.type;
+        }
+        if (typeof tc.function === "object" && tc.function !== null) {
+          const fn = tc.function as Record<string, unknown>;
+          if (typeof fn.name === "string" && fn.name.length > 0) {
+            if (!trackCapturedBytes(fn.name)) return;
+            entry.nameParts.push(fn.name);
+          }
+          if (typeof fn.arguments === "string" && fn.arguments.length > 0) {
+            if (!trackCapturedBytes(fn.arguments)) return;
+            entry.argumentsParts.push(fn.arguments);
+          }
+        }
+      }
+    }
+  };
 
   const finalize = (ok: boolean, errorCode: string | null) => {
     if (completed) {
@@ -901,6 +1093,65 @@ function createSseResponseStream(
       createdAtSec: ctx.createdAtSec,
       failedAttempts: ctx.failedAttempts,
     });
+
+    if (
+      ok &&
+      !cancelled &&
+      sawDone &&
+      !captureAborted &&
+      ctx.onCacheableCompletion
+    ) {
+      const content =
+        capturedContentParts.length > 0 ? capturedContentParts.join("") : null;
+      const message: Record<string, unknown> = {
+        role: capturedRole,
+        content,
+      };
+      if (capturedToolCalls.size > 0) {
+        message.tool_calls = Array.from(capturedToolCalls.entries())
+          .sort((a, b) => a[0] - b[0])
+          .map(([, tc]) => ({
+            id: tc.id ?? `call_${crypto.randomUUID().slice(0, 8)}`,
+            type: tc.type ?? "function",
+            function: {
+              name: tc.nameParts.join(""),
+              arguments: tc.argumentsParts.join(""),
+            },
+          }));
+      } else if (content === null) {
+        message.content = "";
+      }
+
+      const responsePayload: Record<string, unknown> = {
+        id: capturedId,
+        object: "chat.completion",
+        created: ctx.createdAtSec,
+        model: ctx.candidate.model,
+        choices: [
+          {
+            index: 0,
+            message,
+            finish_reason:
+              capturedFinishReason ??
+              (capturedToolCalls.size > 0 ? "tool_calls" : "stop"),
+          },
+        ],
+        usage: {
+          prompt_tokens: promptTokens,
+          completion_tokens: completionTokens,
+          total_tokens: promptTokens + completionTokens,
+        },
+      };
+      const responseJson = JSON.stringify(responsePayload);
+      notifyCacheableCompletion(
+        ctx.onCacheableCompletion,
+        responsePayload,
+        responseJson,
+        { promptTokens, completionTokens },
+        ctx.candidate,
+      );
+    }
+    abortCapture();
   };
 
   const emitFrames = (
@@ -923,6 +1174,8 @@ function createSseResponseStream(
       }
       if (processed.isDone) {
         sawDone = true;
+      } else {
+        captureChunk(processed.parsedChunk);
       }
       streamController.enqueue(encoder.encode(processed.outFrame));
     }

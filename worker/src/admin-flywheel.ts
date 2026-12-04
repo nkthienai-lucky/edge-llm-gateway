@@ -1,4 +1,5 @@
 import { GatewayError, parseJsonBody } from "./errors";
+import { exportLangfuseScoreWaitUntil } from "./llmops";
 import { redactPiiText } from "./redact";
 import type { Env } from "./types";
 
@@ -324,18 +325,18 @@ function extractPromptSlugFromRef(promptRef: string | null): string | null {
 }
 
 /**
- * Seam for Task 2's Langfuse `SCORE_CREATE` async emission via `ctx.waitUntil`.
+ * Emits Langfuse `SCORE_CREATE` asynchronously via `ctx.waitUntil`.
  */
 export function enqueueFeedbackScoreWaitUntil(
-  _ctx: ExecutionContext,
-  _env: Env,
-  _input: {
+  ctx: ExecutionContext,
+  env: Env,
+  input: {
     requestId: string;
     score: number;
     comment: string | null;
   },
 ): void {
-  // Wired to Langfuse SCORE_CREATE in Task 2.
+  ctx.waitUntil(exportLangfuseScoreWaitUntil(env, input).catch(() => {}));
 }
 
 /**

@@ -72,6 +72,15 @@ export interface Env {
   UPSTASH_REDIS_REST_URL?: string;
   UPSTASH_REDIS_REST_TOKEN?: string;
   UPSTASH_CACHE_ONLY?: string;
+
+  // Optional 3-target LLMOps exporters (Langfuse Cloud + Grafana Cloud OTLP)
+  LANGFUSE_PUBLIC_KEY?: string;
+  LANGFUSE_SECRET_KEY?: string;
+  LANGFUSE_BASE_URL?: string;
+  LANGFUSE_LOG_CACHE_HITS?: string;
+  GRAFANA_OTLP_ENDPOINT?: string;
+  GRAFANA_INSTANCE_ID?: string;
+  GRAFANA_API_TOKEN?: string;
 }
 
 export interface AuthContext {

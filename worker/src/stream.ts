@@ -1,6 +1,11 @@
 import { MAX_CACHE_RESPONSE_BYTES } from "./cache";
 import { GatewayError } from "./errors";
 import {
+  MAX_PREVIEW_CHARS,
+  STRICT_PRIVACY_PLACEHOLDER,
+  extractResponsePreview,
+} from "./llmops";
+import {
   buildUpstreamRequest,
   invokeWorkersAi,
   isWorkersAiProvider,
@@ -45,6 +50,8 @@ export interface FailoverOptions {
   promptRef?: string | null;
   experimentRef?: string | null;
   sessionId?: string | null;
+  privacyStrict?: boolean;
+  inputPreview?: string | null;
 }
 
 export class GatewayFailoverError extends GatewayError {
@@ -585,6 +592,10 @@ export async function executeWithFailover(
   const promptRef = opts.promptRef ?? null;
   const experimentRef = opts.experimentRef ?? null;
   const sessionId = opts.sessionId ?? null;
+  const privacyStrict = Boolean(opts.privacyStrict);
+  const inputPreview = privacyStrict
+    ? STRICT_PRIVACY_PLACEHOLDER
+    : (opts.inputPreview ?? null);
   const ttftTimeoutMs = normalizeTimeoutMs(opts.ttftTimeoutMs, 8000);
   const idleChunkTimeoutMs = normalizeTimeoutMs(opts.idleChunkTimeoutMs, 10000);
   const isStream = Boolean(body.stream);
@@ -704,6 +715,11 @@ export async function executeWithFailover(
             ok: true,
             createdAtSec,
             failedAttempts,
+            privacyStrict,
+            inputPreview,
+            outputPreview: privacyStrict
+              ? STRICT_PRIVACY_PLACEHOLDER
+              : extractResponsePreview(normalized),
           });
           notifyCacheableCompletion(
             opts.onCacheableCompletion,
@@ -784,6 +800,8 @@ export async function executeWithFailover(
             promptRef,
             experimentRef,
             sessionId,
+            privacyStrict,
+            inputPreview,
             ttftMs,
             requestStartMs,
             createdAtSec,
@@ -999,6 +1017,11 @@ export async function executeWithFailover(
           ok: true,
           createdAtSec,
           failedAttempts,
+          privacyStrict,
+          inputPreview,
+          outputPreview: privacyStrict
+            ? STRICT_PRIVACY_PLACEHOLDER
+            : extractResponsePreview(parsed),
         });
         notifyCacheableCompletion(
           opts.onCacheableCompletion,
@@ -1046,6 +1069,8 @@ export async function executeWithFailover(
         promptRef,
         experimentRef,
         sessionId,
+        privacyStrict,
+        inputPreview,
         ttftMs,
         requestStartMs,
         createdAtSec,
@@ -1118,6 +1143,8 @@ interface SseStreamContext {
   promptRef: string | null;
   experimentRef: string | null;
   sessionId: string | null;
+  privacyStrict: boolean;
+  inputPreview: string | null;
   ttftMs: number;
   requestStartMs: number;
   createdAtSec: number;
@@ -1133,12 +1160,57 @@ interface CapturedToolCall {
   argumentsParts: string[];
 }
 
+function appendBoundedChunkPreview(
+  chunk: Record<string, unknown> | null,
+  parts: string[],
+  currentChars: number,
+  maxChars: number,
+): number {
+  if (!chunk || currentChars >= maxChars || !Array.isArray(chunk.choices)) {
+    return currentChars;
+  }
+  let total = currentChars;
+  for (const choice of chunk.choices) {
+    if (!isPlainObject(choice) || !isPlainObject(choice.delta)) {
+      continue;
+    }
+    const delta = choice.delta;
+    if (typeof delta.content === "string" && delta.content.length > 0) {
+      const remaining = maxChars - total;
+      if (remaining <= 0) break;
+      const slice =
+        delta.content.length > remaining
+          ? delta.content.slice(0, remaining)
+          : delta.content;
+      parts.push(slice);
+      total += slice.length;
+    }
+    if (Array.isArray(delta.tool_calls) && total < maxChars) {
+      for (const rawTc of delta.tool_calls) {
+        if (!isPlainObject(rawTc) || !isPlainObject(rawTc.function)) {
+          continue;
+        }
+        const args = rawTc.function.arguments;
+        if (typeof args === "string" && args.length > 0) {
+          const remaining = maxChars - total;
+          if (remaining <= 0) break;
+          const slice = args.length > remaining ? args.slice(0, remaining) : args;
+          parts.push(slice);
+          total += slice.length;
+        }
+      }
+    }
+  }
+  return total;
+}
+
 function createSseResponseStream(
   ctx: SseStreamContext,
 ): ReadableStream<Uint8Array> {
   const decoder = new TextDecoder("utf-8");
   const encoder = new TextEncoder();
   const completionId = `chatcmpl-${ctx.requestId}`;
+  const previewLimit = MAX_PREVIEW_CHARS + 512;
 
   let textBuffer = "";
   let sawDone = false;
@@ -1147,6 +1219,8 @@ function createSseResponseStream(
   let streamedOutputChars = 0;
   let completed = false;
   let cancelled = false;
+  const outputPreviewParts: string[] = [];
+  let outputPreviewChars = 0;
 
   // Bounded streaming capture state (<= MAX_CACHE_RESPONSE_BYTES to protect 128 MB RAM).
   let captureAborted = !ctx.onCacheableCompletion;
@@ -1284,7 +1358,15 @@ function createSseResponseStream(
       ok,
       createdAtSec: ctx.createdAtSec,
       failedAttempts: ctx.failedAttempts,
+      privacyStrict: ctx.privacyStrict,
+      inputPreview: ctx.inputPreview,
+      outputPreview: ctx.privacyStrict
+        ? STRICT_PRIVACY_PLACEHOLDER
+        : outputPreviewParts.length > 0
+          ? outputPreviewParts.join("")
+          : null,
     });
+    outputPreviewParts.length = 0;
 
     if (
       ok &&
@@ -1365,6 +1447,14 @@ function createSseResponseStream(
       );
       if (processed.parsedChunk) {
         streamedOutputChars += countChunkOutputChars(processed.parsedChunk);
+        if (!ctx.privacyStrict && outputPreviewChars < previewLimit) {
+          outputPreviewChars = appendBoundedChunkPreview(
+            processed.parsedChunk,
+            outputPreviewParts,
+            outputPreviewChars,
+            previewLimit,
+          );
+        }
       } else if (!processed.isDone && processed.outFrame.startsWith("data:")) {
         streamedOutputChars += Math.max(0, processed.outFrame.length - 8);
       }

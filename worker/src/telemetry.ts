@@ -1,4 +1,5 @@
 import { recordProviderOutcome } from "./circuit-breaker";
+import { exportLlmopsTelemetryWaitUntil } from "./llmops";
 import { recordActualTokens, recordShadowCost } from "./ratelimit";
 import type {
   AuthContext,
@@ -33,6 +34,9 @@ export interface TelemetryRecord {
   ok: boolean;
   createdAtSec: number;
   failedAttempts: FailedAttempt[];
+  privacyStrict?: boolean;
+  inputPreview?: string | null;
+  outputPreview?: string | null;
 }
 
 function parseSampleRate(raw: string | undefined, fallback: number): number {
@@ -201,6 +205,8 @@ export async function writeTelemetryNow(
       ),
     );
   }
+
+  tasks.push(exportLlmopsTelemetryWaitUntil(env, auth, record));
 
   await Promise.allSettled(tasks);
 }

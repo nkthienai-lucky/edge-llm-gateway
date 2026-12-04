@@ -1,0 +1,890 @@
+import {
+  env,
+  createExecutionContext,
+  waitOnExecutionContext,
+} from "cloudflare:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { clearHealthCacheForTest } from "../src/circuit-breaker";
+import worker from "../src/index";
+import { exportLangfuseScoreWaitUntil, exportLlmopsTelemetryWaitUntil } from "../src/llmops";
+import { writeTelemetryNow } from "../src/telemetry";
+import type { AuthContext, Env } from "../src/types";
+
+const BASE_TEST_ENV: Partial<Env> = {
+  GROQ_API_KEY: "gsk_SECRET_LEAK_groq_key",
+  MISTRAL_API_KEY: "mis_SECRET_LEAK_mistral_key",
+  DEFAULT_ROUTE_MODE: "auto:fastest",
+  ENABLE_SEMANTIC_CACHE: "false",
+  TTFT_TIMEOUT_MS: "500",
+  IDLE_CHUNK_TIMEOUT_MS: "500",
+};
+
+const LANGFUSE_ENV: Partial<Env> = {
+  LANGFUSE_PUBLIC_KEY: "pk_lf_test_public_123456",
+  LANGFUSE_SECRET_KEY: "sk_lf_test_secret_123456",
+  LANGFUSE_BASE_URL: "https://cloud.langfuse.com",
+};
+
+const GRAFANA_ENV: Partial<Env> = {
+  GRAFANA_OTLP_ENDPOINT: "https://otlp-gateway-prod-ap-southeast-1.grafana.net/otlp",
+  GRAFANA_INSTANCE_ID: "1234567",
+  GRAFANA_API_TOKEN: "glc_SECRET_GRAFANA_TOKEN_999",
+};
+
+async function callWorker(
+  req: Request,
+  overrideEnv: Partial<Env> = {},
+): Promise<{ res: Response; ctx: ExecutionContext }> {
+  const ctx = createExecutionContext();
+  const mergedEnv: Env = {
+    ...(env as unknown as Env),
+    ...BASE_TEST_ENV,
+    ...overrideEnv,
+  };
+  const res = await worker.fetch(req, mergedEnv, ctx);
+  await waitOnExecutionContext(ctx);
+  return { res, ctx };
+}
+
+async function callWorkerStream(
+  req: Request,
+  overrideEnv: Partial<Env> = {},
+): Promise<{ res: Response; text: string }> {
+  const ctx = createExecutionContext();
+  const mergedEnv: Env = {
+    ...(env as unknown as Env),
+    ...BASE_TEST_ENV,
+    ...overrideEnv,
+  };
+  const res = await worker.fetch(req, mergedEnv, ctx);
+  const text = await res.text();
+  await waitOnExecutionContext(ctx);
+  return { res, text };
+}
+
+async function createVirtualKey(opts: {
+  name?: string;
+  privacyMode?: "standard" | "strict";
+  rpmLimit?: number;
+} = {}): Promise<{ id: string; rawKey: string; tenantId: string }> {
+  const tenantId = opts.privacyMode ? `ten_${crypto.randomUUID().slice(0, 8)}` : "ten_default";
+  if (opts.privacyMode) {
+    await env.DB.prepare(
+      `INSERT INTO tenants (id, name, plan, privacy_mode, daily_budget_usd, is_active, created_at)
+       VALUES (?1, ?2, 'free', ?3, 0, 1, ?4)`,
+    )
+      .bind(tenantId, `Tenant ${tenantId}`, opts.privacyMode, Math.floor(Date.now() / 1000))
+      .run();
+  }
+
+  const { res } = await callWorker(
+    new Request("http://gateway.local/admin/keys", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        tenant_id: tenantId,
+        name: opts.name ?? "llmops-test-key",
+        scopes: ["chat", "embed", "mcp"],
+        allowed_routes: ["auto:fastest", "auto:smart", "auto:quota", "auto:distilled", "explicit"],
+        rpm_limit: opts.rpmLimit ?? 100,
+        rpd_limit: 1000,
+        tpm_limit: 200000,
+      }),
+    }),
+  );
+  expect(res.status).toBe(201);
+  const body = (await res.json()) as { id: string; raw_key: string };
+  return { id: body.id, rawKey: body.raw_key, tenantId };
+}
+
+interface CapturedCall {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  redirect?: RequestInit["redirect"];
+  bodyText: string;
+  bodyJson: unknown;
+}
+
+function makeChatResponse(content: string, promptTokens = 12, completionTokens = 8): Response {
+  return new Response(
+    JSON.stringify({
+      id: "chatcmpl-test-1",
+      object: "chat.completion",
+      created: 1733270400,
+      model: "openai/gpt-oss-20b",
+      choices: [
+        {
+          index: 0,
+          message: { role: "assistant", content },
+          finish_reason: "stop",
+        },
+      ],
+      usage: {
+        prompt_tokens: promptTokens,
+        completion_tokens: completionTokens,
+        total_tokens: promptTokens + completionTokens,
+      },
+    }),
+    { status: 200, headers: { "Content-Type": "application/json" } },
+  );
+}
+
+describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)", () => {
+  beforeEach(async () => {
+    clearHealthCacheForTest();
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM flywheel_samples"),
+      env.DB.prepare("DELETE FROM request_logs"),
+      env.DB.prepare("DELETE FROM hourly_rollups"),
+      env.DB.prepare("DELETE FROM exact_cache"),
+      env.DB.prepare("DELETE FROM provider_health"),
+      env.DB.prepare("DELETE FROM rate_limit_windows"),
+      env.DB.prepare("DELETE FROM api_keys"),
+      env.DB.prepare("DELETE FROM tenants WHERE id != 'ten_default'"),
+    ]);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("0. is a complete no-op when Langfuse and Grafana credentials are unset", async () => {
+    const { rawKey } = await createVirtualKey();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      makeChatResponse("hello no-op"),
+    );
+
+    const { res } = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "auto:fastest",
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      }),
+    );
+    expect(res.status).toBe(200);
+    // Only the single upstream LLM call; zero telemetry fetches.
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("1. sends Langfuse TRACE_CREATE + GENERATION_CREATE on MISS with Basic auth, sessionId, usage, redirect: error, PII scrubbing, and <= 4096 char truncation", async () => {
+    const { rawKey } = await createVirtualKey();
+    const captured: CapturedCall[] = [];
+    const longFiller = "A".repeat(5000);
+    const inputPrompt = `Email alice@example.com phone +84901234567 key gsk_secret_token_999 ${longFiller}`;
+    const outputText = `Reply to bob@corp.vn with Bearer topsecret_token_12345 ${"B".repeat(5000)}`;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      if (url.includes("langfuse.com")) {
+        const headers: Record<string, string> = {};
+        new Headers(init?.headers).forEach((v, k) => {
+          headers[k.toLowerCase()] = v;
+        });
+        const bodyText = typeof init?.body === "string" ? init.body : "";
+        captured.push({
+          url,
+          method: init?.method ?? "GET",
+          headers,
+          redirect: init?.redirect,
+          bodyText,
+          bodyJson: bodyText ? JSON.parse(bodyText) : null,
+        });
+        return new Response(JSON.stringify({ successes: [{ id: "1" }], errors: [] }), {
+          status: 207,
+        });
+      }
+      return makeChatResponse(outputText, 42, 18);
+    });
+
+    const { res } = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+          "X-GW-Session": "sess_langfuse_01",
+        },
+        body: JSON.stringify({
+          model: "auto:fastest",
+          messages: [{ role: "user", content: inputPrompt }],
+        }),
+      }),
+      LANGFUSE_ENV,
+    );
+
+    expect(res.status).toBe(200);
+    const requestId = res.headers.get("X-GW-Request-Id");
+    expect(requestId).toBeTruthy();
+
+    expect(captured).toHaveLength(1);
+    const call = captured[0];
+    expect(call.url).toBe("https://cloud.langfuse.com/api/public/ingestion");
+    expect(call.method).toBe("POST");
+    expect(call.redirect).toBe("error");
+    expect(call.headers.authorization).toBe(
+      `Basic ${btoa(`${LANGFUSE_ENV.LANGFUSE_PUBLIC_KEY}:${LANGFUSE_ENV.LANGFUSE_SECRET_KEY}`)}`,
+    );
+    expect(new TextEncoder().encode(call.bodyText).byteLength).toBeLessThan(3_500_000);
+
+    const payload = call.bodyJson as {
+      batch: Array<{
+        id: string;
+        type: string;
+        timestamp: string;
+        body: Record<string, unknown>;
+      }>;
+    };
+    expect(Array.isArray(payload.batch)).toBe(true);
+    expect(payload.batch).toHaveLength(2);
+
+    const traceEvt = payload.batch.find((e) => e.type === "TRACE_CREATE");
+    const genEvt = payload.batch.find((e) => e.type === "GENERATION_CREATE");
+    expect(traceEvt).toBeDefined();
+    expect(genEvt).toBeDefined();
+
+    expect(traceEvt!.body).toMatchObject({
+      id: requestId,
+      name: "gateway.chat.completions",
+      userId: "ten_default",
+      sessionId: "sess_langfuse_01",
+      metadata: {
+        route: "auto:fastest",
+        cache: "MISS",
+        experiment: null,
+        provider: "groq",
+      },
+    });
+
+    expect(genEvt!.body).toMatchObject({
+      traceId: requestId,
+      name: "groq:openai/gpt-oss-20b",
+      model: "openai/gpt-oss-20b",
+      usage: {
+        promptTokens: 42,
+        completionTokens: 18,
+        totalTokens: 60,
+      },
+    });
+
+    const genInput = String(genEvt!.body.input);
+    const genOutput = String(genEvt!.body.output);
+    expect(genInput.length).toBeLessThanOrEqual(4096);
+    expect(genOutput.length).toBeLessThanOrEqual(4096);
+    expect(genInput).not.toContain("alice@example.com");
+    expect(genInput).not.toContain("+84901234567");
+    expect(genInput).not.toContain("gsk_secret_token_999");
+    expect(genInput).toContain("[REDACTED_EMAIL]");
+    expect(genInput).toContain("[REDACTED_PHONE]");
+    expect(genInput).toContain("[REDACTED_KEY]");
+    expect(genOutput).not.toContain("bob@corp.vn");
+    expect(genOutput).not.toContain("topsecret_token_12345");
+    expect(genOutput).toContain("[REDACTED_EMAIL]");
+    expect(genOutput).toContain("Bearer [REDACTED]");
+  });
+
+  it("2. skips Langfuse on HIT-L1 by default, sends when LANGFUSE_LOG_CACHE_HITS='true', and handles HTTP 207 Multi-Status errors safely", async () => {
+    const { rawKey } = await createVirtualKey();
+    const langfuseCalls: CapturedCall[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      if (url.includes("langfuse.com")) {
+        const bodyText = typeof init?.body === "string" ? init.body : "";
+        langfuseCalls.push({
+          url,
+          method: init?.method ?? "GET",
+          headers: {},
+          redirect: init?.redirect,
+          bodyText,
+          bodyJson: JSON.parse(bodyText),
+        });
+        return new Response(
+          JSON.stringify({
+            successes: [],
+            errors: [{ id: "evt_1", status: 400, message: "partial failure" }],
+          }),
+          { status: 207, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return makeChatResponse("cached answer");
+    });
+
+    const reqBody = JSON.stringify({
+      model: "auto:fastest",
+      temperature: 0,
+      messages: [{ role: "user", content: "cacheable prompt" }],
+    });
+
+    // 1. MISS -> sends 1 Langfuse batch (receives 207 with partial error, does not throw)
+    const missRes = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${rawKey}`, "Content-Type": "application/json" },
+        body: reqBody,
+      }),
+      LANGFUSE_ENV,
+    );
+    expect(missRes.res.status).toBe(200);
+    expect(missRes.res.headers.get("X-GW-Cache-Status")).toBe("MISS");
+    expect(langfuseCalls).toHaveLength(1);
+
+    // 2. HIT-L1 with LANGFUSE_LOG_CACHE_HITS unset -> skipped (still 1 call)
+    const hitSkipRes = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${rawKey}`, "Content-Type": "application/json" },
+        body: reqBody,
+      }),
+      LANGFUSE_ENV,
+    );
+    expect(hitSkipRes.res.status).toBe(200);
+    expect(hitSkipRes.res.headers.get("X-GW-Cache-Status")).toBe("HIT-L1");
+    expect(langfuseCalls).toHaveLength(1);
+
+    // 3. HIT-L1 with LANGFUSE_LOG_CACHE_HITS="true" -> sends batch
+    const hitSendRes = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${rawKey}`, "Content-Type": "application/json" },
+        body: reqBody,
+      }),
+      { ...LANGFUSE_ENV, LANGFUSE_LOG_CACHE_HITS: "true" },
+    );
+    expect(hitSendRes.res.status).toBe(200);
+    expect(hitSendRes.res.headers.get("X-GW-Cache-Status")).toBe("HIT-L1");
+    expect(langfuseCalls).toHaveLength(2);
+
+    const hitPayload = langfuseCalls[1].bodyJson as {
+      batch: Array<{ type: string; body: Record<string, unknown> }>;
+    };
+    const traceEvt = hitPayload.batch.find((e) => e.type === "TRACE_CREATE");
+    expect((traceEvt?.body.metadata as Record<string, unknown>)?.cache).toBe("HIT-L1");
+  });
+
+  it("3. enforces strict privacy redaction ([REDACTED_STRICT_PRIVACY]) via header and tenant.privacy_mode, and blocks SSRF URLs safely", async () => {
+    const standardKey = await createVirtualKey({ name: "std" });
+    const strictTenantKey = await createVirtualKey({
+      name: "strict-tenant",
+      privacyMode: "strict",
+    });
+
+    const telemetryCalls: CapturedCall[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      if (url.includes("langfuse.com") || url.includes("grafana.net") || url.includes("127.0.0.1") || url.includes("169.254.169.254") || url.includes("localhost")) {
+        const bodyText = typeof init?.body === "string" ? init.body : "";
+        telemetryCalls.push({
+          url,
+          method: init?.method ?? "GET",
+          headers: {},
+          redirect: init?.redirect,
+          bodyText,
+          bodyJson: bodyText ? JSON.parse(bodyText) : null,
+        });
+        return new Response("{}", { status: 200 });
+      }
+      return makeChatResponse("Super secret medical diagnosis XYZ-999");
+    });
+
+    // 3a. Header X-Data-Privacy: strict
+    const headerRes = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${standardKey.rawKey}`,
+          "Content-Type": "application/json",
+          "X-Data-Privacy": "strict",
+        },
+        body: JSON.stringify({
+          model: "auto:fastest",
+          messages: [{ role: "user", content: "My secret SSN and prompt content" }],
+        }),
+      }),
+      { ...LANGFUSE_ENV, ...GRAFANA_ENV },
+    );
+    expect(headerRes.res.status).toBe(200);
+
+    // 3b. Tenant privacy_mode === "strict"
+    const tenantRes = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${strictTenantKey.rawKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "auto:fastest",
+          messages: [{ role: "user", content: "Tenant strict confidential input" }],
+        }),
+      }),
+      { ...LANGFUSE_ENV, ...GRAFANA_ENV },
+    );
+    expect(tenantRes.res.status).toBe(200);
+
+    const langfuseCalls = telemetryCalls.filter((c) => c.url.includes("langfuse.com"));
+    const grafanaLogCalls = telemetryCalls.filter((c) => c.url.endsWith("/v1/logs"));
+    expect(langfuseCalls).toHaveLength(2);
+    expect(grafanaLogCalls).toHaveLength(2);
+
+    for (const lf of langfuseCalls) {
+      expect(lf.bodyText).not.toContain("Super secret medical diagnosis");
+      expect(lf.bodyText).not.toContain("My secret SSN");
+      expect(lf.bodyText).not.toContain("Tenant strict confidential input");
+      const batch = (lf.bodyJson as { batch: Array<{ type: string; body: Record<string, unknown> }> }).batch;
+      for (const evt of batch) {
+        expect(evt.body.input).toBe("[REDACTED_STRICT_PRIVACY]");
+        expect(evt.body.output).toBe("[REDACTED_STRICT_PRIVACY]");
+      }
+    }
+
+    for (const logCall of grafanaLogCalls) {
+      expect(logCall.bodyText).not.toContain("Super secret medical diagnosis");
+      expect(logCall.bodyText).not.toContain("My secret SSN");
+      expect(logCall.bodyText).not.toContain("Tenant strict confidential input");
+      expect(logCall.bodyText).toContain("[REDACTED_STRICT_PRIVACY]");
+    }
+
+    // 3c. SSRF blocked LANGFUSE_BASE_URL and GRAFANA_OTLP_ENDPOINT degrade safely with 0 telemetry fetches
+    telemetryCalls.length = 0;
+    const ssrfVariants: Array<Partial<Env>> = [
+      {
+        LANGFUSE_PUBLIC_KEY: "pk_test",
+        LANGFUSE_SECRET_KEY: "sk_test",
+        LANGFUSE_BASE_URL: "http://cloud.langfuse.com",
+        GRAFANA_OTLP_ENDPOINT: "https://127.0.0.1/otlp",
+        GRAFANA_INSTANCE_ID: "123",
+        GRAFANA_API_TOKEN: "tok",
+      },
+      {
+        LANGFUSE_PUBLIC_KEY: "pk_test",
+        LANGFUSE_SECRET_KEY: "sk_test",
+        LANGFUSE_BASE_URL: "https://169.254.169.254",
+        GRAFANA_OTLP_ENDPOINT: "https://localhost:8443/otlp",
+        GRAFANA_INSTANCE_ID: "123",
+        GRAFANA_API_TOKEN: "tok",
+      },
+    ];
+
+    for (const badEnv of ssrfVariants) {
+      const res = await callWorker(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${standardKey.rawKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model: "auto:fastest",
+            messages: [{ role: "user", content: "ssrf test" }],
+          }),
+        }),
+        badEnv,
+      );
+      expect(res.res.status).toBe(200);
+    }
+    expect(telemetryCalls).toHaveLength(0);
+  });
+
+  it("4. exports Grafana OTLP /v1/traces, /v1/metrics (requests, ttft, cache hits, failovers, 429), and scrubbed /v1/logs", async () => {
+    const { rawKey } = await createVirtualKey({ rpmLimit: 2 });
+    const grafanaCalls: CapturedCall[] = [];
+    let upstreamCount = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      if (url.includes("grafana.net")) {
+        const headers: Record<string, string> = {};
+        new Headers(init?.headers).forEach((v, k) => {
+          headers[k.toLowerCase()] = v;
+        });
+        const bodyText = typeof init?.body === "string" ? init.body : "";
+        grafanaCalls.push({
+          url,
+          method: init?.method ?? "GET",
+          headers,
+          redirect: init?.redirect,
+          bodyText,
+          bodyJson: JSON.parse(bodyText),
+        });
+        return new Response("{}", { status: 200 });
+      }
+
+      upstreamCount++;
+      if (upstreamCount === 1) {
+        return new Response("upstream 503", { status: 503 });
+      }
+      return makeChatResponse("Recovered response for alice@example.com");
+    });
+
+    // 4a. Failover MISS request (candidate 1 -> 503, candidate 2 -> 200)
+    const failoverReqBody = JSON.stringify({
+      model: "auto:fastest",
+      temperature: 0,
+      messages: [
+        {
+          role: "user",
+          content: `Check token gsk_SECRET_LEAK_groq_key and user@example.com`,
+        },
+      ],
+    });
+
+    const failoverRes = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${rawKey}`, "Content-Type": "application/json" },
+        body: failoverReqBody,
+      }),
+      GRAFANA_ENV,
+    );
+    expect(failoverRes.res.status).toBe(200);
+
+    expect(grafanaCalls).toHaveLength(3);
+    const traceCall = grafanaCalls.find((c) => c.url.endsWith("/v1/traces"))!;
+    const metricCall = grafanaCalls.find((c) => c.url.endsWith("/v1/metrics"))!;
+    const logCall = grafanaCalls.find((c) => c.url.endsWith("/v1/logs"))!;
+    expect(traceCall).toBeDefined();
+    expect(metricCall).toBeDefined();
+    expect(logCall).toBeDefined();
+
+    const expectedAuth = `Basic ${btoa(`${GRAFANA_ENV.GRAFANA_INSTANCE_ID}:${GRAFANA_ENV.GRAFANA_API_TOKEN}`)}`;
+    for (const c of [traceCall, metricCall, logCall]) {
+      expect(c.method).toBe("POST");
+      expect(c.redirect).toBe("error");
+      expect(c.headers.authorization).toBe(expectedAuth);
+      expect(c.bodyText).not.toContain("gsk_SECRET_LEAK_groq_key");
+      expect(c.bodyText).not.toContain("glc_SECRET_GRAFANA_TOKEN_999");
+    }
+
+    // Verify OTLP Traces structure
+    const traceJson = traceCall.bodyJson as {
+      resourceSpans: Array<{
+        resource: { attributes: Array<{ key: string; value: { stringValue?: string } }> };
+        scopeSpans: Array<{
+          spans: Array<{
+            traceId: string;
+            spanId: string;
+            attributes: Array<{ key: string; value: Record<string, unknown> }>;
+          }>;
+        }>;
+      }>;
+    };
+    const svcAttr = traceJson.resourceSpans[0].resource.attributes.find(
+      (a) => a.key === "service.name",
+    );
+    expect(svcAttr?.value.stringValue).toBe("edge-llm-gateway");
+    const span = traceJson.resourceSpans[0].scopeSpans[0].spans[0];
+    expect(span.traceId).toMatch(/^[0-9a-f]{32}$/);
+    expect(span.spanId).toMatch(/^[0-9a-f]{16}$/);
+    const spanKeys = span.attributes.map((a) => a.key);
+    expect(spanKeys).toEqual(
+      expect.arrayContaining([
+        "gw.route",
+        "gw.provider",
+        "gw.cache_status",
+        "gw.ttft_ms",
+        "http.status_code",
+      ]),
+    );
+
+    // Verify OTLP Metrics on failover
+    const extractMetricNames = (c: CapturedCall): string[] => {
+      const j = c.bodyJson as {
+        resourceMetrics: Array<{
+          scopeMetrics: Array<{ metrics: Array<{ name: string }> }>;
+        }>;
+      };
+      return j.resourceMetrics[0].scopeMetrics[0].metrics.map((m) => m.name);
+    };
+    expect(extractMetricNames(metricCall)).toEqual(
+      expect.arrayContaining([
+        "gw_requests_total",
+        "gw_ttft_ms",
+        "gw_provider_failovers_total",
+      ]),
+    );
+
+    // Verify OTLP Logs scrubbing
+    expect(logCall.bodyText).not.toContain("user@example.com");
+    expect(logCall.bodyText).not.toContain("alice@example.com");
+    expect(logCall.bodyText).toContain("[REDACTED_EMAIL]");
+    expect(logCall.bodyText).toContain("[REDACTED_KEY]");
+
+    // 4b. Cache hit emits gw_cache_hits_total
+    grafanaCalls.length = 0;
+    const hitRes = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${rawKey}`, "Content-Type": "application/json" },
+        body: failoverReqBody,
+      }),
+      GRAFANA_ENV,
+    );
+    expect(hitRes.res.status).toBe(200);
+    expect(hitRes.res.headers.get("X-GW-Cache-Status")).toBe("HIT-L1");
+    const hitMetricCall = grafanaCalls.find((c) => c.url.endsWith("/v1/metrics"))!;
+    expect(extractMetricNames(hitMetricCall)).toEqual(
+      expect.arrayContaining(["gw_requests_total", "gw_ttft_ms", "gw_cache_hits_total"]),
+    );
+
+    // 4c. 3rd request hits rpmLimit=2 -> 429 and emits gw_rate_limit_429_total
+    grafanaCalls.length = 0;
+    const rateLimitedRes = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${rawKey}`, "Content-Type": "application/json" },
+        body: failoverReqBody,
+      }),
+      GRAFANA_ENV,
+    );
+    expect(rateLimitedRes.res.status).toBe(429);
+    const rlMetricCall = grafanaCalls.find((c) => c.url.endsWith("/v1/metrics"))!;
+    expect(rlMetricCall).toBeDefined();
+    expect(extractMetricNames(rlMetricCall)).toEqual(
+      expect.arrayContaining(["gw_requests_total", "gw_rate_limit_429_total"]),
+    );
+  });
+
+  it("5. POST /admin/feedback emits async SCORE_CREATE to Langfuse via ctx.waitUntil with redacted comment <= 1000 chars", async () => {
+    await env.DB.prepare(
+      `INSERT INTO request_logs (
+         id, tenant_id, api_key_id, route_mode, provider, model_used,
+         prompt_ref, cache_status, status_code, total_ms, created_at
+       ) VALUES ('req_fb_langfuse_1', 'ten_default', 'key_1', 'auto:smart', 'groq', 'qwen/qwen3.8-27b', 'invoice@1', 'MISS', 200, 140, ?1)`,
+    )
+      .bind(Math.floor(Date.now() / 1000))
+      .run();
+
+    const langfuseCalls: CapturedCall[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      const bodyText = typeof init?.body === "string" ? init.body : "";
+      const headers: Record<string, string> = {};
+      new Headers(init?.headers).forEach((v, k) => {
+        headers[k.toLowerCase()] = v;
+      });
+      langfuseCalls.push({
+        url,
+        method: init?.method ?? "GET",
+        headers,
+        redirect: init?.redirect,
+        bodyText,
+        bodyJson: JSON.parse(bodyText),
+      });
+      return new Response(JSON.stringify({ successes: [{ id: "1" }], errors: [] }), {
+        status: 207,
+      });
+    });
+
+    const longComment = `Good JSON for jane@example.com with sk-secret12345678 ${"x".repeat(1200)}`;
+    const { res } = await callWorker(
+      new Request("http://gateway.local/admin/feedback", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          request_id: "req_fb_langfuse_1",
+          score: 0.94,
+          comment: longComment,
+        }),
+      }),
+      LANGFUSE_ENV,
+    );
+
+    expect(res.status).toBe(200);
+    expect(langfuseCalls).toHaveLength(1);
+    const call = langfuseCalls[0];
+    expect(call.url).toBe("https://cloud.langfuse.com/api/public/ingestion");
+    expect(call.method).toBe("POST");
+    expect(call.redirect).toBe("error");
+    expect(call.headers.authorization).toBe(
+      `Basic ${btoa(`${LANGFUSE_ENV.LANGFUSE_PUBLIC_KEY}:${LANGFUSE_ENV.LANGFUSE_SECRET_KEY}`)}`,
+    );
+
+    const payload = call.bodyJson as {
+      batch: Array<{ type: string; body: Record<string, unknown> }>;
+    };
+    expect(payload.batch).toHaveLength(1);
+    expect(payload.batch[0].type).toBe("SCORE_CREATE");
+    expect(payload.batch[0].body).toMatchObject({
+      traceId: "req_fb_langfuse_1",
+      name: "admin_feedback",
+      value: 0.94,
+    });
+    const sentComment = String(payload.batch[0].body.comment);
+    expect(sentComment.length).toBeLessThanOrEqual(1000);
+    expect(sentComment).not.toContain("jane@example.com");
+    expect(sentComment).not.toContain("sk-secret12345678");
+    expect(sentComment).toContain("[REDACTED_EMAIL]");
+    expect(sentComment).toContain("[REDACTED_KEY]");
+  });
+
+  it("6. streaming SSE truncates outputPreview <= 4096 chars without buffering large streams", async () => {
+    const { rawKey } = await createVirtualKey();
+    const langfuseCalls: CapturedCall[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      if (url.includes("langfuse.com")) {
+        const bodyText = typeof init?.body === "string" ? init.body : "";
+        langfuseCalls.push({
+          url,
+          method: init?.method ?? "GET",
+          headers: {},
+          redirect: init?.redirect,
+          bodyText,
+          bodyJson: JSON.parse(bodyText),
+        });
+        return new Response("{}", { status: 200 });
+      }
+
+      const encoder = new TextEncoder();
+      const bigChunk = "Z".repeat(2500);
+      const sseStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (let i = 0; i < 4; i++) {
+            controller.enqueue(
+              encoder.encode(
+                `data: ${JSON.stringify({
+                  id: "chatcmpl-stream-1",
+                  object: "chat.completion.chunk",
+                  created: 1733270400,
+                  model: "openai/gpt-oss-20b",
+                  choices: [{ index: 0, delta: { content: bigChunk }, finish_reason: null }],
+                })}\n\n`,
+              ),
+            );
+          }
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({
+                id: "chatcmpl-stream-1",
+                object: "chat.completion.chunk",
+                created: 1733270400,
+                model: "openai/gpt-oss-20b",
+                choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+                usage: { prompt_tokens: 10, completion_tokens: 2500, total_tokens: 2510 },
+              })}\n\ndata: [DONE]\n\n`,
+            ),
+          );
+          controller.close();
+        },
+      });
+
+      return new Response(sseStream, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    });
+
+    const { res, text } = await callWorkerStream(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${rawKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "auto:fastest",
+          stream: true,
+          messages: [{ role: "user", content: "stream long output" }],
+        }),
+      }),
+      LANGFUSE_ENV,
+    );
+
+    expect(res.status).toBe(200);
+    expect(text).toContain("data: [DONE]");
+    expect(langfuseCalls).toHaveLength(1);
+    const payload = langfuseCalls[0].bodyJson as {
+      batch: Array<{ type: string; body: Record<string, unknown> }>;
+    };
+    const genEvt = payload.batch.find((e) => e.type === "GENERATION_CREATE")!;
+    expect(String(genEvt.body.output).length).toBe(4096);
+  });
+
+  it("7. direct export helpers run cleanly under writeTelemetryNow Promise.allSettled without throwing on network errors", async () => {
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("simulated network down"));
+
+    const mergedEnv: Env = {
+      ...(env as unknown as Env),
+      ...LANGFUSE_ENV,
+      ...GRAFANA_ENV,
+    };
+    const auth: AuthContext = {
+      tenantId: "ten_default",
+      tenantPlan: "free",
+      privacyMode: "standard",
+      dailyBudgetUsd: 0,
+      apiKeyId: "key_1",
+      scopes: ["chat"],
+      allowedRoutes: ["auto:fastest"],
+      rpmLimit: 100,
+      rpdLimit: 1000,
+      tpmLimit: 100000,
+      isInternal: false,
+    };
+
+    await expect(
+      writeTelemetryNow(mergedEnv, auth, {
+        requestId: "req_err_1",
+        routeMode: "auto:fastest",
+        provider: "groq",
+        modelUsed: "openai/gpt-oss-20b",
+        promptRef: null,
+        experimentRef: null,
+        sessionId: null,
+        cacheStatus: "MISS",
+        statusCode: 429,
+        errorCode: "rate_limit_exceeded",
+        ttftMs: null,
+        totalMs: 12,
+        promptTokens: 0,
+        completionTokens: 0,
+        estimatedCostUsd: 0,
+        ok: false,
+        createdAtSec: Math.floor(Date.now() / 1000),
+        failedAttempts: [],
+      }),
+    ).resolves.toBeUndefined();
+
+    await expect(
+      exportLlmopsTelemetryWaitUntil(mergedEnv, auth, {
+        requestId: "req_err_2",
+        routeMode: "auto:fastest",
+        provider: "none",
+        modelUsed: "none",
+        promptRef: null,
+        experimentRef: null,
+        cacheStatus: "BYPASS",
+        statusCode: 500,
+        errorCode: "internal_error",
+        ttftMs: null,
+        totalMs: 5,
+        promptTokens: 0,
+        completionTokens: 0,
+        estimatedCostUsd: 0,
+        ok: false,
+        createdAtSec: Math.floor(Date.now() / 1000),
+        failedAttempts: [],
+      }),
+    ).resolves.toBeUndefined();
+
+    await expect(
+      exportLangfuseScoreWaitUntil(mergedEnv, {
+        requestId: "req_err_2",
+        score: 0.5,
+        comment: "ok",
+      }),
+    ).resolves.toBeUndefined();
+  });
+});

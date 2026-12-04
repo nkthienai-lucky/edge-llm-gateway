@@ -12,6 +12,12 @@ import {
   resolvePromptAndExperiment,
   runShadowExperimentWaitUntil,
 } from "./experiments";
+import {
+  STRICT_PRIVACY_PLACEHOLDER,
+  buildMessagesPreview,
+  exportLlmopsTelemetryWaitUntil,
+  extractResponsePreviewFromJson,
+} from "./llmops";
 import { checkAndIncrementRateLimit, estimateInputTokens } from "./ratelimit";
 import {
   defaultModelForProvider,
@@ -244,7 +250,51 @@ export async function executeChatPipeline(
   const requestStartMs = Date.now();
   const nowSec = Math.floor(requestStartMs / 1000);
   const estTokens = estimateInputTokens(rawBody);
-  await checkAndIncrementRateLimit(env.DB, auth, estTokens, nowSec);
+  const requestPrivacyStrict =
+    req.headers.get("x-data-privacy")?.trim().toLowerCase() === "strict" ||
+    auth.privacyMode === "strict";
+  const rawInputPreview = requestPrivacyStrict
+    ? STRICT_PRIVACY_PLACEHOLDER
+    : buildMessagesPreview(rawBody.messages);
+
+  try {
+    await checkAndIncrementRateLimit(env.DB, auth, estTokens, nowSec);
+  } catch (err) {
+    if (err instanceof GatewayError && err.status === 429) {
+      const routeHeader = req.headers.get("x-gw-route")?.trim();
+      const routeLabel =
+        routeHeader ||
+        (typeof rawBody.model === "string" && rawBody.model.trim().length > 0
+          ? rawBody.model.trim()
+          : env.DEFAULT_ROUTE_MODE || "auto:fastest");
+      ctx.waitUntil(
+        exportLlmopsTelemetryWaitUntil(env, auth, {
+          requestId,
+          routeMode: routeLabel,
+          provider: "none",
+          modelUsed: "none",
+          promptRef: null,
+          experimentRef: null,
+          sessionId,
+          cacheStatus: "BYPASS",
+          statusCode: 429,
+          errorCode: err.code,
+          ttftMs: null,
+          totalMs: Math.max(0, Date.now() - requestStartMs),
+          promptTokens: 0,
+          completionTokens: 0,
+          estimatedCostUsd: 0,
+          ok: false,
+          createdAtSec: nowSec,
+          failedAttempts: [],
+          privacyStrict: requestPrivacyStrict,
+          inputPreview: rawInputPreview,
+          outputPreview: null,
+        }).catch(() => {}),
+      );
+    }
+    throw err;
+  }
 
   const resolved = await resolvePromptAndExperiment(req, rawBody, env, requestId);
   pipelineOpts?.onPromptResolved?.(resolved.prompt);
@@ -258,6 +308,10 @@ export async function executeChatPipeline(
     env,
     promptDefaultRoute,
   );
+  const privacyStrict = routingCtx.privacyMode === "strict";
+  const inputPreview = privacyStrict
+    ? STRICT_PRIVACY_PLACEHOLDER
+    : buildMessagesPreview(effectiveBody.messages);
   const routeMode = routingCtx.routeMode;
   const modelGroup =
     routeMode === "explicit"
@@ -389,6 +443,11 @@ export async function executeChatPipeline(
         ok: true,
         createdAtSec: nowSec,
         failedAttempts: [],
+        privacyStrict,
+        inputPreview,
+        outputPreview: privacyStrict
+          ? STRICT_PRIVACY_PLACEHOLDER
+          : extractResponsePreviewFromJson(l1Hit.responseJson),
       });
       return buildCacheHitResponse(
         l1Hit,
@@ -434,6 +493,11 @@ export async function executeChatPipeline(
           ok: true,
           createdAtSec: nowSec,
           failedAttempts: [],
+          privacyStrict,
+          inputPreview,
+          outputPreview: privacyStrict
+            ? STRICT_PRIVACY_PLACEHOLDER
+            : extractResponsePreviewFromJson(l2Hit.payload.responseJson),
         });
         return buildCacheHitResponse(
           l2Hit.payload,
@@ -586,6 +650,8 @@ export async function executeChatPipeline(
       promptRef,
       experimentRef,
       sessionId,
+      privacyStrict,
+      inputPreview,
       onComplete: scheduleTelemetry,
       onCacheableCompletion,
       validateResponse: canaryJsonSchema
@@ -652,6 +718,9 @@ export async function executeChatPipeline(
       ok: false,
       createdAtSec: nowSec,
       failedAttempts: isFailoverErr ? err.failedAttempts : [],
+      privacyStrict,
+      inputPreview,
+      outputPreview: privacyStrict ? STRICT_PRIVACY_PLACEHOLDER : null,
     });
 
     throw err;

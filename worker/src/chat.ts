@@ -1,19 +1,47 @@
+import {
+  DEFAULT_EXACT_CACHE_TTL_SEC,
+  buildCacheHitResponse,
+  evaluateCacheability,
+  lookupExactCache,
+  storeExactCache,
+} from "./cache";
+import { canonicalCacheKey } from "./canonical";
 import { ALL_PROVIDER_IDS, loadProviderHealth } from "./circuit-breaker";
 import { GatewayError, parseJsonBody } from "./errors";
-import { checkAndIncrementRateLimit } from "./ratelimit";
+import { checkAndIncrementRateLimit, estimateInputTokens } from "./ratelimit";
 import {
   defaultModelForProvider,
   isProviderConfigured,
   resolveRoutingContext,
   selectCandidates,
 } from "./router";
-import { GatewayFailoverError, executeWithFailover } from "./stream";
-import { writeTelemetryNow, type TelemetryRecord } from "./telemetry";
+import {
+  computeSchemaHash,
+  extractJsonSchemaFromResponseFormat,
+} from "./schema-check";
+import {
+  buildSemanticVectorId,
+  extractSingleTurnSemanticText,
+  isSemanticCacheEligible,
+  lookupSemanticCache,
+  upsertSemanticCacheVector,
+} from "./semantic-cache";
+import {
+  GatewayFailoverError,
+  executeWithFailover,
+  type CacheableCompletionInfo,
+} from "./stream";
+import {
+  writeTelemetryNow,
+  writeTelemetryWaitUntil,
+  type TelemetryRecord,
+} from "./telemetry";
 import type {
   AuthContext,
   CacheStatus,
   ChatCompletionRequest,
   Env,
+  ProviderCandidate,
 } from "./types";
 
 const DEFAULT_MAX_REQUEST_BYTES = 65536;
@@ -134,9 +162,313 @@ function validateChatBody(body: unknown): ChatCompletionRequest {
   return body as ChatCompletionRequest;
 }
 
+export interface ChatPipelineOptions {
+  promptRef?: string | null;
+  experimentRef?: string | null;
+  experimentVariant?: string | null;
+  promptDefaultRoute?: string;
+  canaryOverrideCandidate?: ProviderCandidate;
+}
+
+function attachExperimentAndPromptHeaders(
+  res: Response,
+  promptRef: string | null,
+  experimentRef: string | null,
+): Response {
+  if (!promptRef && !experimentRef) {
+    return res;
+  }
+  const headers = new Headers(res.headers);
+  if (promptRef) {
+    headers.set("X-GW-Prompt-Version", promptRef);
+  }
+  if (experimentRef) {
+    headers.set("X-GW-Experiment", experimentRef);
+  }
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  });
+}
+
+/**
+ * Executes the shared chat completion pipeline: rate limiting, routing,
+ * L1/L2 cache lookup, circuit-breaker-aware failover, and async cache/telemetry
+ * persistence. Reusable by both `/v1/chat/completions` and `/mcp`.
+ */
+export async function executeChatPipeline(
+  req: Request,
+  rawBody: ChatCompletionRequest,
+  env: Env,
+  ctx: ExecutionContext,
+  auth: AuthContext,
+  requestId: string,
+  pipelineOpts?: ChatPipelineOptions,
+): Promise<Response> {
+  const requestStartMs = Date.now();
+  const nowSec = Math.floor(requestStartMs / 1000);
+  const estTokens = estimateInputTokens(rawBody);
+  await checkAndIncrementRateLimit(env.DB, auth, estTokens, nowSec);
+
+  const routingCtx = resolveRoutingContext(req, rawBody, auth, env);
+  const routeMode = routingCtx.routeMode;
+  const modelGroup =
+    routeMode === "explicit"
+      ? `explicit:${routingCtx.explicitProvider}:${routingCtx.explicitModel}`
+      : routeMode;
+  const promptRef = pipelineOpts?.promptRef ?? null;
+  const experimentRef = pipelineOpts?.experimentRef ?? null;
+  const experimentVariant = pipelineOpts?.experimentVariant ?? "none";
+
+  const schemaHash = await computeSchemaHash(
+    extractJsonSchemaFromResponseFormat(rawBody.response_format),
+  );
+  const exactCacheKey = await canonicalCacheKey({
+    tenant_scope: auth.tenantId,
+    route_mode: routeMode,
+    model_group: modelGroup,
+    prompt_ref: promptRef,
+    experiment_variant: experimentVariant,
+    temperature: rawBody.temperature ?? null,
+    max_tokens: rawBody.max_tokens ?? null,
+    response_format: rawBody.response_format ?? null,
+    tools: rawBody.tools ?? null,
+    tool_choice: rawBody.tool_choice ?? null,
+    messages: rawBody.messages,
+  });
+
+  const cacheDecision = evaluateCacheability(req, rawBody, auth);
+  const isStream = Boolean(rawBody.stream);
+  const semanticEligible = isSemanticCacheEligible(rawBody, cacheDecision, env);
+  const semanticQueryText = semanticEligible
+    ? extractSingleTurnSemanticText(rawBody)
+    : null;
+
+  if (cacheDecision.allowRead) {
+    const l1Hit = await lookupExactCache(
+      env,
+      exactCacheKey,
+      auth.tenantId,
+      nowSec,
+      ctx,
+    );
+    if (l1Hit) {
+      const totalMs = Math.max(0, Date.now() - requestStartMs);
+      writeTelemetryWaitUntil(ctx, env, auth, {
+        requestId,
+        routeMode,
+        provider: "cache",
+        modelUsed: l1Hit.modelUsed,
+        promptRef,
+        experimentRef,
+        cacheStatus: "HIT-L1",
+        statusCode: 200,
+        errorCode: null,
+        ttftMs: totalMs,
+        totalMs,
+        promptTokens: 0,
+        completionTokens: 0,
+        estimatedCostUsd: 0,
+        ok: true,
+        createdAtSec: nowSec,
+        failedAttempts: [],
+      });
+      return buildCacheHitResponse(
+        l1Hit,
+        isStream,
+        "HIT-L1",
+        requestId,
+        routeMode,
+        promptRef,
+        experimentRef,
+        totalMs,
+      );
+    }
+
+    if (semanticEligible && semanticQueryText !== null) {
+      const l2Hit = await lookupSemanticCache(env, {
+        queryText: semanticQueryText,
+        tenantId: auth.tenantId,
+        modelGroup,
+        promptRef: promptRef ?? "none",
+        schemaHash,
+        experimentVariant,
+        nowSec,
+        ctx,
+      });
+      if (l2Hit) {
+        const totalMs = Math.max(0, Date.now() - requestStartMs);
+        writeTelemetryWaitUntil(ctx, env, auth, {
+          requestId,
+          routeMode,
+          provider: "cache",
+          modelUsed: l2Hit.payload.modelUsed,
+          promptRef,
+          experimentRef,
+          cacheStatus: "HIT-L2",
+          statusCode: 200,
+          errorCode: null,
+          ttftMs: totalMs,
+          totalMs,
+          promptTokens: 0,
+          completionTokens: 0,
+          estimatedCostUsd: 0,
+          ok: true,
+          createdAtSec: nowSec,
+          failedAttempts: [],
+        });
+        return buildCacheHitResponse(
+          l2Hit.payload,
+          isStream,
+          "HIT-L2",
+          requestId,
+          routeMode,
+          promptRef,
+          experimentRef,
+          totalMs,
+        );
+      }
+    }
+  }
+
+  const cacheStatus: CacheStatus = cacheDecision.allowRead ? "MISS" : "BYPASS";
+
+  let resolveTelemetryDone!: () => void;
+  const telemetryDone = new Promise<void>((resolve) => {
+    resolveTelemetryDone = resolve;
+  });
+  let telemetrySettled = false;
+
+  const scheduleTelemetry = (record: TelemetryRecord) => {
+    if (telemetrySettled) {
+      return;
+    }
+    telemetrySettled = true;
+    void writeTelemetryNow(env, auth, record).finally(() => {
+      resolveTelemetryDone();
+    });
+  };
+
+  ctx.waitUntil(telemetryDone);
+
+  try {
+    const healthMap = await loadProviderHealth(env.DB, nowSec);
+    let candidates = selectCandidates(routingCtx, healthMap, env, nowSec);
+    if (pipelineOpts?.canaryOverrideCandidate) {
+      const override = pipelineOpts.canaryOverrideCandidate;
+      candidates = [
+        override,
+        ...candidates.filter(
+          (c) => c.provider !== override.provider || c.model !== override.model,
+        ),
+      ];
+    }
+
+    const defaultTtft =
+      candidates[0]?.provider === "modal-vllm"
+        ? MODAL_DEFAULT_TTFT_TIMEOUT_MS
+        : DEFAULT_TTFT_TIMEOUT_MS;
+    const ttftTimeoutMs = parsePositiveIntEnv(env.TTFT_TIMEOUT_MS, defaultTtft);
+    const idleChunkTimeoutMs = parsePositiveIntEnv(
+      env.IDLE_CHUNK_TIMEOUT_MS,
+      DEFAULT_IDLE_CHUNK_TIMEOUT_MS,
+    );
+
+    const onCacheableCompletion = cacheDecision.allowWrite
+      ? (info: CacheableCompletionInfo) => {
+          const shouldWriteSemantic =
+            semanticEligible && semanticQueryText !== null;
+          const vectorId = shouldWriteSemantic
+            ? buildSemanticVectorId(auth.tenantId, exactCacheKey)
+            : null;
+          const expiresAt = nowSec + DEFAULT_EXACT_CACHE_TTL_SEC;
+
+          ctx.waitUntil(
+            (async () => {
+              try {
+                const stored = await storeExactCache(env, {
+                  cacheKey: exactCacheKey,
+                  tenantId: auth.tenantId,
+                  vectorId,
+                  modelUsed: info.modelUsed,
+                  provider: info.provider,
+                  responseJson: info.responseJson,
+                  promptTokens: info.promptTokens,
+                  completionTokens: info.completionTokens,
+                  nowSec,
+                  expiresAt,
+                  responseFormat: rawBody.response_format,
+                });
+                if (
+                  stored &&
+                  shouldWriteSemantic &&
+                  vectorId !== null &&
+                  semanticQueryText !== null
+                ) {
+                  await upsertSemanticCacheVector(env, {
+                    vectorId,
+                    exactCacheKey,
+                    queryText: semanticQueryText,
+                    tenantId: auth.tenantId,
+                    modelGroup,
+                    promptRef: promptRef ?? "none",
+                    schemaHash,
+                    experimentVariant,
+                    expiresAt,
+                  });
+                }
+              } catch {
+                // Cache persistence is best-effort and must never fail responses.
+              }
+            })(),
+          );
+        }
+      : undefined;
+
+    const res = await executeWithFailover(candidates, rawBody, env, {
+      ttftTimeoutMs,
+      idleChunkTimeoutMs,
+      requestId,
+      routeMode,
+      cacheStatus,
+      promptRef,
+      experimentRef,
+      onComplete: scheduleTelemetry,
+      onCacheableCompletion,
+    });
+    return attachExperimentAndPromptHeaders(res, promptRef, experimentRef);
+  } catch (err) {
+    const isFailoverErr = err instanceof GatewayFailoverError;
+    const isGatewayErr = err instanceof GatewayError;
+
+    scheduleTelemetry({
+      requestId,
+      routeMode,
+      provider: isFailoverErr ? err.lastProvider : "none",
+      modelUsed: isFailoverErr ? err.lastModel : "none",
+      promptRef,
+      experimentRef,
+      cacheStatus,
+      statusCode: isGatewayErr ? err.status : 500,
+      errorCode: isGatewayErr ? err.code : "internal_error",
+      ttftMs: null,
+      totalMs: Date.now() - requestStartMs,
+      promptTokens: 0,
+      completionTokens: 0,
+      estimatedCostUsd: 0,
+      ok: false,
+      createdAtSec: nowSec,
+      failedAttempts: isFailoverErr ? err.failedAttempts : [],
+    });
+
+    throw err;
+  }
+}
+
 /**
  * Handles `POST /v1/chat/completions` with scope enforcement, bounded body
- * parsing, atomic rate limiting, smart routing, failover, and waitUntil telemetry.
+ * parsing, and execution of the shared chat pipeline.
  */
 export async function handleChatCompletions(
   req: Request,
@@ -160,88 +492,7 @@ export async function handleChatCompletions(
   const rawBody = await parseJsonBody<unknown>(req, maxBytes);
   const body = validateChatBody(rawBody);
 
-  const routingCtx = resolveRoutingContext(req, body, auth, env);
-  const nowSec = Math.floor(Date.now() / 1000);
-  await checkAndIncrementRateLimit(
-    env.DB,
-    auth,
-    routingCtx.estInputTokens,
-    nowSec,
-  );
-
-  const healthMap = await loadProviderHealth(env.DB, nowSec);
-  const candidates = selectCandidates(routingCtx, healthMap, env, nowSec);
-
-  const cacheHeader = req.headers.get("x-gw-cache")?.trim().toLowerCase();
-  const cacheStatus: CacheStatus =
-    cacheHeader === "bypass" || routingCtx.privacyMode === "strict"
-      ? "BYPASS"
-      : "MISS";
-
-  const defaultTtft =
-    candidates[0]?.provider === "modal-vllm"
-      ? MODAL_DEFAULT_TTFT_TIMEOUT_MS
-      : DEFAULT_TTFT_TIMEOUT_MS;
-  const ttftTimeoutMs = parsePositiveIntEnv(env.TTFT_TIMEOUT_MS, defaultTtft);
-  const idleChunkTimeoutMs = parsePositiveIntEnv(
-    env.IDLE_CHUNK_TIMEOUT_MS,
-    DEFAULT_IDLE_CHUNK_TIMEOUT_MS,
-  );
-
-  const requestStartMs = Date.now();
-  let resolveTelemetryDone!: () => void;
-  const telemetryDone = new Promise<void>((resolve) => {
-    resolveTelemetryDone = resolve;
-  });
-  let telemetrySettled = false;
-
-  const scheduleTelemetry = (record: TelemetryRecord) => {
-    if (telemetrySettled) {
-      return;
-    }
-    telemetrySettled = true;
-    void writeTelemetryNow(env, auth, record).finally(() => {
-      resolveTelemetryDone();
-    });
-  };
-
-  ctx.waitUntil(telemetryDone);
-
-  try {
-    return await executeWithFailover(candidates, body, env, {
-      ttftTimeoutMs,
-      idleChunkTimeoutMs,
-      requestId,
-      routeMode: routingCtx.routeMode,
-      cacheStatus,
-      onComplete: scheduleTelemetry,
-    });
-  } catch (err) {
-    const isFailoverErr = err instanceof GatewayFailoverError;
-    const isGatewayErr = err instanceof GatewayError;
-
-    scheduleTelemetry({
-      requestId,
-      routeMode: routingCtx.routeMode,
-      provider: isFailoverErr ? err.lastProvider : "none",
-      modelUsed: isFailoverErr ? err.lastModel : "none",
-      promptRef: null,
-      experimentRef: null,
-      cacheStatus,
-      statusCode: isGatewayErr ? err.status : 500,
-      errorCode: isGatewayErr ? err.code : "internal_error",
-      ttftMs: null,
-      totalMs: Date.now() - requestStartMs,
-      promptTokens: 0,
-      completionTokens: 0,
-      estimatedCostUsd: 0,
-      ok: false,
-      createdAtSec: nowSec,
-      failedAttempts: isFailoverErr ? err.failedAttempts : [],
-    });
-
-    throw err;
-  }
+  return await executeChatPipeline(req, body, env, ctx, auth, requestId);
 }
 
 /**

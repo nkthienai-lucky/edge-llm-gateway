@@ -17,7 +17,7 @@ export interface FailedAttempt {
 export interface TelemetryRecord {
   requestId: string;
   routeMode: RouteMode | string;
-  provider: ProviderId | "none";
+  provider: ProviderId | "cache" | "none";
   modelUsed: string;
   promptRef: string | null;
   experimentRef: string | null;
@@ -153,7 +153,7 @@ export async function writeTelemetryNow(
 
   const totalTokens = Math.max(0, record.promptTokens + record.completionTokens);
 
-  if (record.ok && record.provider !== "none") {
+  if (record.ok && record.provider !== "none" && record.provider !== "cache") {
     tasks.push(
       recordProviderOutcome(
         env.DB,
@@ -168,7 +168,11 @@ export async function writeTelemetryNow(
     );
   }
 
-  if (totalTokens > 0) {
+  if (
+    totalTokens > 0 &&
+    record.provider !== "cache" &&
+    record.provider !== "none"
+  ) {
     tasks.push(
       recordActualTokens(
         env.DB,

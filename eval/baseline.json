@@ -1,0 +1,10 @@
+{
+  "teacher_provider": "gemini",
+  "teacher_model": "gemini-2.5-flash",
+  "dataset": "eval/dev.jsonl",
+  "sample_count": 64,
+  "schema_pass_rate": 0.96,
+  "teacher_field_f1": 0.90,
+  "abstention_accuracy": 0.95,
+  "p95_ttft_ms": 1200
+}

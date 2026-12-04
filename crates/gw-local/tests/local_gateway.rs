@@ -2354,3 +2354,191 @@ async fn scenario_13_prompts_mode_override_conflict_409_and_eval_prompt_invalid(
         false
     );
 }
+
+#[tokio::test]
+async fn scenario_14_non_canonical_modifiers_and_max_completion_tokens_cache_parity() {
+    let (upstream_url, upstream_hits) = spawn_mock_openai_upstream().await;
+    let (base_url, state) = spawn_gateway(LocalConfig {
+        sqlite_path: ":memory:".to_string(),
+        llm_base_url: upstream_url,
+        llm_model: "Qwen/Qwen3.5-9B".to_string(),
+        mock_upstream: false,
+        admin_token: Some(ADMIN_TOKEN.to_string()),
+        key_pepper: Some(KEY_PEPPER.to_string()),
+        ..LocalConfig::default()
+    })
+    .await;
+
+    let client = Client::new();
+    let created = create_virtual_key(&client, &base_url, "cache-parity-key", 100, None).await;
+    let raw_key = created["raw_key"].as_str().unwrap().to_string();
+
+    let messages = vec![json!({ "role": "user", "content": "cache parity check" })];
+
+    // 1. Seed L1 with temperature: 0, max_tokens: 128 -> MISS -> writes L1
+    let r_seed = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "model": "auto:fastest",
+            "messages": messages,
+            "temperature": 0,
+            "max_tokens": 128,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_seed.status(), StatusCode::OK);
+    assert_eq!(r_seed.headers().get("x-gw-cache-status").unwrap(), "MISS");
+    wait_for_exact_cache_count(&state, 1).await;
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+    // 2. max_completion_tokens: 128 alone maps to CanonicalCacheInput.max_tokens -> HIT-L1
+    let r_mct_only = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "model": "auto:fastest",
+            "messages": messages,
+            "temperature": 0,
+            "max_completion_tokens": 128,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_mct_only.status(), StatusCode::OK);
+    assert_eq!(
+        r_mct_only.headers().get("x-gw-cache-status").unwrap(),
+        "HIT-L1"
+    );
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Matching max_tokens + max_completion_tokens + null modifiers -> HIT-L1
+    let r_mct_match = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "model": "auto:fastest",
+            "messages": messages,
+            "temperature": 0,
+            "max_tokens": 128,
+            "max_completion_tokens": 128,
+            "top_p": null,
+            "seed": null,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_mct_match.status(), StatusCode::OK);
+    assert_eq!(
+        r_mct_match.headers().get("x-gw-cache-status").unwrap(),
+        "HIT-L1"
+    );
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+    // 4. Conflicting max_completion_tokens != max_tokens -> BYPASS
+    let r_mct_conflict = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "model": "auto:fastest",
+            "messages": messages,
+            "temperature": 0,
+            "max_tokens": 128,
+            "max_completion_tokens": 256,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_mct_conflict.status(), StatusCode::OK);
+    assert_eq!(
+        r_mct_conflict.headers().get("x-gw-cache-status").unwrap(),
+        "BYPASS"
+    );
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 2);
+
+    // 5. Every NON_CANONICAL_MODIFIER bypasses L1 read
+    let modifiers: Vec<(&str, Value)> = vec![
+        ("top_p", json!(0.9)),
+        ("stop", json!(["\n"])),
+        ("presence_penalty", json!(0.2)),
+        ("frequency_penalty", json!(0.1)),
+        ("logit_bias", json!({ "100": -1 })),
+        ("logprobs", json!(true)),
+        ("top_logprobs", json!(3)),
+        ("seed", json!(42)),
+        ("parallel_tool_calls", json!(false)),
+        ("reasoning_effort", json!("low")),
+    ];
+    for (idx, (field, val)) in modifiers.iter().enumerate() {
+        let mut req_body = json!({
+            "model": "auto:fastest",
+            "messages": messages,
+            "temperature": 0,
+            "max_tokens": 128,
+            "stream": false
+        });
+        req_body
+            .as_object_mut()
+            .unwrap()
+            .insert((*field).to_string(), val.clone());
+        let resp = client
+            .post(format!("{base_url}/v1/chat/completions"))
+            .bearer_auth(&raw_key)
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "modifier {field} failed");
+        assert_eq!(
+            resp.headers().get("x-gw-cache-status").unwrap(),
+            "BYPASS",
+            "modifier {field} should bypass L1"
+        );
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 3 + idx);
+    }
+
+    // 6. Fresh prompt with seed: 42 bypasses L1 write as well
+    let fresh_messages = vec![json!({ "role": "user", "content": "fresh uncached prompt" })];
+    let r_write_bypass = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "model": "auto:fastest",
+            "messages": fresh_messages,
+            "temperature": 0,
+            "seed": 7,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_write_bypass.status(), StatusCode::OK);
+    assert_eq!(
+        r_write_bypass.headers().get("x-gw-cache-status").unwrap(),
+        "BYPASS"
+    );
+
+    // Repeating without seed must be a MISS (never written by previous BYPASS)
+    let r_after_bypass = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "model": "auto:fastest",
+            "messages": fresh_messages,
+            "temperature": 0,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_after_bypass.status(), StatusCode::OK);
+    assert_eq!(
+        r_after_bypass.headers().get("x-gw-cache-status").unwrap(),
+        "MISS"
+    );
+}

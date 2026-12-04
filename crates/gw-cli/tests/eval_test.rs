@@ -1,0 +1,827 @@
+use std::collections::{HashMap, HashSet};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::Router;
+use axum::extract::{Path, Query};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Redirect};
+use axum::routing::{get, patch, post};
+use clap::Parser;
+use gw_cli::control::{Cli, Commands, execute_command};
+use gw_cli::eval::{
+    EvalConfig, FlywheelExportConfig, FlywheelScoreConfig, ModelPromoteConfig, ModelRegisterConfig,
+    ModelTargetStatus, run_eval, run_flywheel_export, run_flywheel_score, run_model_promote,
+    run_model_register, validate_json_against_schema,
+};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use unicode_normalization::UnicodeNormalization;
+
+fn temp_path(label: &str, ext: &str) -> std::path::PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "gw_cli_eval_{label}_{}_{nanos}.{ext}",
+        std::process::id()
+    ))
+}
+
+fn repo_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn normalize_user_prompt(messages: &[Value]) -> String {
+    let joined: String = messages
+        .iter()
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .filter_map(|m| m.get("content").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let nfc: String = joined.nfc().collect::<String>().to_lowercase();
+    let cleaned: String = nfc
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn frozen_eval_corpus_has_expected_counts_zero_overlap_and_valid_schemas() {
+    let root = repo_root();
+    let dev_raw =
+        std::fs::read_to_string(root.join("eval/dev.jsonl")).expect("read eval/dev.jsonl");
+    let held_raw = std::fs::read_to_string(root.join("eval/held_out.jsonl"))
+        .expect("read eval/held_out.jsonl");
+    let baseline_raw =
+        std::fs::read_to_string(root.join("eval/baseline.json")).expect("read eval/baseline.json");
+
+    let baseline: Value = serde_json::from_str(&baseline_raw).expect("parse baseline.json");
+    assert_eq!(baseline["dataset"], "eval/dev.jsonl");
+    assert_eq!(baseline["sample_count"], 64);
+    assert_eq!(baseline["schema_pass_rate"], 0.96);
+    assert_eq!(baseline["teacher_field_f1"], 0.90);
+    assert_eq!(baseline["abstention_accuracy"], 0.95);
+    assert_eq!(baseline["p95_ttft_ms"], 1200);
+
+    let mut dev_prompts = HashSet::new();
+    let mut dev_abstain = 0usize;
+    let mut dev_count = 0usize;
+    for line in dev_raw.lines().filter(|l| !l.trim().is_empty()) {
+        dev_count += 1;
+        let row: Value = serde_json::from_str(line).expect("valid dev JSONL row");
+        assert!(row["id"].is_string());
+        let tt = row["task_type"].as_str().expect("task_type");
+        assert!(tt == "json_extract" || tt == "tool_call");
+        let msgs = row["messages"].as_array().expect("messages array");
+        assert!(dev_prompts.insert(normalize_user_prompt(msgs)));
+        if row["should_abstain"] == true {
+            dev_abstain += 1;
+        }
+        if tt == "json_extract" {
+            let schema = row["json_schema"].as_object().expect("json_schema object");
+            let expected = &row["expected_json"];
+            validate_json_against_schema(expected, schema, 0)
+                .expect("expected_json matches schema");
+        } else if row["should_abstain"] == false {
+            let tc = row["expected_tool_call"]
+                .as_object()
+                .expect("expected_tool_call");
+            let fn_name = tc["name"].as_str().expect("tool name");
+            let tools = row["tools"].as_array().expect("tools array");
+            let params = tools
+                .iter()
+                .find(|t| t["function"]["name"].as_str() == Some(fn_name))
+                .and_then(|t| t["function"]["parameters"].as_object())
+                .expect("matching tool parameters");
+            validate_json_against_schema(&tc["arguments"], params, 0)
+                .expect("expected_tool_call arguments match tool schema");
+        }
+    }
+    assert_eq!(dev_count, 64);
+    assert!(dev_abstain >= 8);
+
+    let mut held_prompts = HashSet::new();
+    let mut held_abstain = 0usize;
+    let mut held_count = 0usize;
+    for line in held_raw.lines().filter(|l| !l.trim().is_empty()) {
+        held_count += 1;
+        let row: Value = serde_json::from_str(line).expect("valid held_out JSONL row");
+        let tt = row["task_type"].as_str().expect("task_type");
+        assert!(tt == "json_extract" || tt == "tool_call");
+        let msgs = row["messages"].as_array().expect("messages array");
+        let norm = normalize_user_prompt(msgs);
+        assert!(
+            !dev_prompts.contains(&norm),
+            "overlap with dev.jsonl: {norm}"
+        );
+        assert!(held_prompts.insert(norm));
+        if row["should_abstain"] == true {
+            held_abstain += 1;
+        }
+        if tt == "json_extract" {
+            let schema = row["json_schema"].as_object().expect("json_schema object");
+            validate_json_against_schema(&row["expected_json"], schema, 0)
+                .expect("held_out expected_json matches schema");
+        } else if row["should_abstain"] == false {
+            let tc = row["expected_tool_call"]
+                .as_object()
+                .expect("expected_tool_call");
+            let fn_name = tc["name"].as_str().expect("tool name");
+            let tools = row["tools"].as_array().expect("tools array");
+            let params = tools
+                .iter()
+                .find(|t| t["function"]["name"].as_str() == Some(fn_name))
+                .and_then(|t| t["function"]["parameters"].as_object())
+                .expect("matching tool parameters");
+            validate_json_against_schema(&tc["arguments"], params, 0)
+                .expect("held_out expected_tool_call arguments match schema");
+        }
+    }
+    assert_eq!(held_count, 44);
+    assert!(held_abstain >= 6);
+}
+
+#[tokio::test]
+async fn flywheel_export_applies_double_layer_scrub_pii_and_writes_clean_jsonl() {
+    let seen_query = Arc::new(Mutex::new(HashMap::<String, String>::new()));
+    let query_clone = Arc::clone(&seen_query);
+
+    let app = Router::new().route(
+        "/admin/flywheel/export",
+        get(
+            move |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| {
+                let q_store = Arc::clone(&query_clone);
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth != "Bearer adm_secret_export" {
+                        return (StatusCode::UNAUTHORIZED, "bad token").into_response();
+                    }
+                    *q_store.lock().unwrap() = params;
+                    let row1 = json!({
+                        "id": "flw_1",
+                        "request_id": "req_1",
+                        "tenant_id": "ten_default",
+                        "task_type": "json_extract",
+                        "prompt_slug": "invoice",
+                        "teacher_provider": "gemini",
+                        "teacher_model": "gemini-2.5-flash",
+                        "input_redacted_json": "[{\"role\":\"user\",\"content\":\"Khách Nguyễn Văn An SĐT 0912345678 email an@example.com CCCD 079201001234\"}]",
+                        "output_json": "{\"name\":\"Nguyễn Văn An\",\"token\":\"gw_live_leak_1234567890\"}",
+                        "schema_valid": 1,
+                        "judge_score": 0.92,
+                        "split": "train",
+                        "created_at": 1700000000
+                    });
+                    let row2 = json!({
+                        "id": "flw_2",
+                        "request_id": "req_2",
+                        "tenant_id": "ten_default",
+                        "task_type": "tool_call",
+                        "prompt_slug": null,
+                        "teacher_provider": "groq",
+                        "teacher_model": "qwen3.8",
+                        "input_redacted_json": "[{\"role\":\"user\",\"content\":\"Bearer top_secret_tok_98765\"}]",
+                        "output_json": "{\"name\":\"lookup\",\"arguments\":{\"city\":\"Đà Nẵng\"}}",
+                        "schema_valid": 1,
+                        "judge_score": null,
+                        "split": "unassigned",
+                        "created_at": 1700000001
+                    });
+                    let ndjson = format!("{row1}\n{row2}\n");
+                    (
+                        StatusCode::OK,
+                        [("content-type", "application/x-ndjson")],
+                        ndjson,
+                    )
+                        .into_response()
+                }
+            },
+        ),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let out_path = temp_path("flywheel_export", "jsonl");
+    let outcome = run_flywheel_export(&FlywheelExportConfig {
+        out: out_path.clone(),
+        url: format!("http://{addr}"),
+        admin_token: "adm_secret_export".to_string(),
+        min_score: 0.85,
+        allow_unscored: true,
+        task_type: Some("json_extract".to_string()),
+        split: Some("train".to_string()),
+        limit: 120,
+    })
+    .await
+    .expect("run_flywheel_export");
+
+    assert!(outcome.success, "export failed: {}", outcome.stderr);
+    let summary: Value = serde_json::from_str(&outcome.stdout).unwrap();
+    assert_eq!(summary["exported"], 2);
+
+    let q = seen_query.lock().unwrap().clone();
+    assert_eq!(q.get("min_score").map(String::as_str), Some("0.85"));
+    assert_eq!(q.get("allow_unscored").map(String::as_str), Some("true"));
+    assert_eq!(q.get("limit").map(String::as_str), Some("120"));
+    assert_eq!(q.get("task_type").map(String::as_str), Some("json_extract"));
+    assert_eq!(q.get("split").map(String::as_str), Some("train"));
+
+    let exported = std::fs::read_to_string(&out_path).unwrap();
+    assert!(!exported.contains("0912345678"));
+    assert!(!exported.contains("an@example.com"));
+    assert!(!exported.contains("079201001234"));
+    assert!(!exported.contains("gw_live_leak_1234567890"));
+    assert!(!exported.contains("top_secret_tok_98765"));
+    assert!(exported.contains("[REDACTED_PHONE]"));
+    assert!(exported.contains("[REDACTED_EMAIL]"));
+    assert!(exported.contains("[REDACTED_CCCD]"));
+    assert!(exported.contains("[REDACTED_API_KEY]"));
+    assert!(exported.contains("[REDACTED_TOKEN]"));
+    assert!(exported.contains("Nguyễn Văn An"));
+    assert!(exported.contains("Đà Nẵng"));
+
+    let _ = std::fs::remove_file(&out_path);
+}
+
+#[tokio::test]
+async fn flywheel_score_offline_and_teacher_judge_with_gateway_push() {
+    let in_path = temp_path("score_in", "ndjson");
+    let out_offline = temp_path("score_offline", "jsonl");
+    let out_online = temp_path("score_online", "jsonl");
+
+    let row_valid = json!({
+        "id": "flw_valid",
+        "task_type": "json_extract",
+        "input_redacted_json": "[{\"role\":\"user\",\"content\":\"Extract item\"}]",
+        "output_json": "{\"item\":\"Cà phê sữa đá\"}",
+        "json_schema": {
+            "type": "object",
+            "properties": { "item": { "type": "string" } },
+            "required": ["item"],
+            "additionalProperties": false
+        },
+        "schema_valid": null,
+        "judge_score": null
+    });
+    let row_bad_json = json!({
+        "id": "flw_bad",
+        "task_type": "json_extract",
+        "input_redacted_json": "[{\"role\":\"user\",\"content\":\"Extract item\"}]",
+        "output_json": "{not-valid-json",
+        "schema_valid": null,
+        "judge_score": null
+    });
+    std::fs::write(&in_path, format!("{row_valid}\n{row_bad_json}\n")).unwrap();
+
+    // 1. Offline deterministic scoring
+    let offline_out = run_flywheel_score(&FlywheelScoreConfig {
+        input: in_path.clone(),
+        out: out_offline.clone(),
+        teacher_url: None,
+        teacher_api_key: None,
+        teacher_model: None,
+        push_to_gateway: false,
+        url: None,
+        admin_token: None,
+    })
+    .await
+    .expect("offline flywheel score");
+    assert!(offline_out.success);
+    let offline_lines: Vec<Value> = std::fs::read_to_string(&out_offline)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(offline_lines.len(), 2);
+    assert_eq!(offline_lines[0]["judge_score"], 0.95);
+    assert_eq!(offline_lines[0]["schema_valid"], 1);
+    assert_eq!(offline_lines[1]["judge_score"], 0.0);
+    assert_eq!(offline_lines[1]["schema_valid"], 0);
+
+    // 2. Teacher LLM judge + push to gateway
+    let patched_ids = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let patched_clone = Arc::clone(&patched_ids);
+
+    let mock_server = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": "{\"score\": 0.88}" }
+                        }]
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/admin/flywheel/samples/{id}",
+            patch(
+                move |Path(id): Path<String>, axum::Json(body): axum::Json<Value>| {
+                    let store = Arc::clone(&patched_clone);
+                    async move {
+                        store.lock().unwrap().push((id.clone(), body.clone()));
+                        (StatusCode::OK, axum::Json(json!({ "id": id, "ok": true })))
+                    }
+                },
+            ),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, mock_server).await.unwrap() });
+
+    let online_out = run_flywheel_score(&FlywheelScoreConfig {
+        input: in_path.clone(),
+        out: out_online.clone(),
+        teacher_url: Some(format!("http://{addr}/v1")),
+        teacher_api_key: Some("sk-teacher-secret-123456".to_string()),
+        teacher_model: Some("teacher-judge-v1".to_string()),
+        push_to_gateway: true,
+        url: Some(format!("http://{addr}")),
+        admin_token: Some("adm_tok".to_string()),
+    })
+    .await
+    .expect("online flywheel score");
+    assert!(
+        online_out.success,
+        "online score failed: {}",
+        online_out.stderr
+    );
+    let summary: Value = serde_json::from_str(&online_out.stdout).unwrap();
+    assert_eq!(summary["scored"], 2);
+    assert_eq!(summary["pushed"], 2);
+
+    let patches = patched_ids.lock().unwrap().clone();
+    assert_eq!(patches.len(), 2);
+    assert_eq!(patches[0].0, "flw_valid");
+    assert_eq!(patches[0].1["judge_score"], 0.88);
+    assert_eq!(patches[1].0, "flw_bad");
+    assert_eq!(patches[1].1["judge_score"], 0.0);
+
+    let _ = std::fs::remove_file(&in_path);
+    let _ = std::fs::remove_file(&out_offline);
+    let _ = std::fs::remove_file(&out_online);
+}
+
+#[derive(Clone, Copy)]
+enum MockEvalBehavior {
+    Compliant,
+    BadSchemaOnRow(usize),
+    SlowDelayMs(u64),
+    WrongFieldValues,
+}
+
+async fn spawn_eval_mock_server(behavior: MockEvalBehavior) -> String {
+    let root = repo_root();
+    let mut answer_map = HashMap::<String, Value>::new();
+    for file in ["eval/dev.jsonl", "eval/held_out.jsonl"] {
+        let raw = std::fs::read_to_string(root.join(file)).unwrap();
+        for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+            let row: Value = serde_json::from_str(line).unwrap();
+            let user = row["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["role"] == "user")
+                .unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            answer_map.insert(user, row);
+        }
+    }
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let shared_map = Arc::new(answer_map);
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(req): axum::Json<Value>| {
+            let map = Arc::clone(&shared_map);
+            let cnt = Arc::clone(&counter);
+            async move {
+                let idx = cnt.fetch_add(1, Ordering::SeqCst);
+                if let MockEvalBehavior::SlowDelayMs(ms) = behavior {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+
+                let user = req["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .rev()
+                    .find(|m| m["role"] == "user")
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or("");
+                let row = map.get(user).expect("dataset row exists in mock map");
+                let tt = row["task_type"].as_str().unwrap();
+
+                if let MockEvalBehavior::BadSchemaOnRow(bad_idx) = behavior
+                    && idx % 10 == bad_idx
+                {
+                    return (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": "NOT_JSON_AT_ALL" }
+                            }]
+                        })),
+                    );
+                }
+
+                if tt == "json_extract" {
+                    assert!(req.get("response_format").is_some());
+                    let mut reply = row["expected_json"].clone();
+                    if matches!(behavior, MockEvalBehavior::WrongFieldValues)
+                        && let Some(obj) = reply.as_object_mut()
+                    {
+                        for (k, v) in obj.iter_mut() {
+                            if k == "abstain" || k == "missing_fields" {
+                                continue;
+                            }
+                            if v.is_string() {
+                                *v = json!("WRONG_VALUE");
+                            } else if v.is_i64() {
+                                *v = json!(999999);
+                            } else if v.is_f64() {
+                                *v = json!(999.9);
+                            } else if v.is_boolean() {
+                                let b = v.as_bool().unwrap();
+                                *v = json!(!b);
+                            }
+                        }
+                    }
+                    return (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "choices": [{
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": serde_json::to_string(&reply).unwrap()
+                                }
+                            }]
+                        })),
+                    );
+                }
+
+                // tool_call
+                assert!(req.get("tools").is_some());
+                if row["should_abstain"] == true {
+                    return (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "choices": [{
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "Cannot call tool without required parameters."
+                                }
+                            }]
+                        })),
+                    );
+                }
+                let tc = &row["expected_tool_call"];
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_mock_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": tc["name"],
+                                        "arguments": serde_json::to_string(&tc["arguments"]).unwrap()
+                                    }
+                                }]
+                            }
+                        }]
+                    })),
+                )
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn eval_passes_on_compliant_mock_server_and_writes_metrics() {
+    let base_url = spawn_eval_mock_server(MockEvalBehavior::Compliant).await;
+    let root = repo_root();
+    let out_metrics = temp_path("eval_pass", "json");
+
+    let outcome = run_eval(&EvalConfig {
+        dataset: root.join("eval/dev.jsonl"),
+        limit: None,
+        route: "auto:quota".to_string(),
+        url: base_url,
+        api_key: "gw_live_eval_key_12345".to_string(),
+        baseline: Some(root.join("eval/baseline.json")),
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.2,
+        min_f1_ratio: 0.90,
+        out_metrics: Some(out_metrics.clone()),
+    })
+    .await
+    .expect("run_eval compliant");
+
+    assert!(outcome.success, "eval should pass: {}", outcome.stderr);
+    let summary: Value = serde_json::from_str(&outcome.stdout).unwrap();
+    assert_eq!(summary["sample_count"], 64);
+    assert_eq!(summary["schema_pass_rate"], 1.0);
+    assert_eq!(summary["field_f1"], 1.0);
+    assert_eq!(summary["tool_accuracy"], 1.0);
+    assert_eq!(summary["abstention_accuracy"], 1.0);
+    assert_eq!(summary["passed"], true);
+
+    let persisted: Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_metrics).unwrap()).unwrap();
+    assert_eq!(persisted["sample_count"], 64);
+    assert_eq!(persisted["passed"], true);
+
+    let _ = std::fs::remove_file(&out_metrics);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_nonzero() {
+    let root = repo_root();
+
+    // 1. < 95% schema pass (1 bad out of 10 -> 0.90 < 0.95)
+    let bad_schema_url = spawn_eval_mock_server(MockEvalBehavior::BadSchemaOnRow(2)).await;
+    let schema_fail = run_eval(&EvalConfig {
+        dataset: root.join("eval/dev.jsonl"),
+        limit: Some(10),
+        route: "auto:quota".to_string(),
+        url: bad_schema_url.clone(),
+        api_key: "gw_live_eval_key_12345".to_string(),
+        baseline: None,
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.2,
+        min_f1_ratio: 0.90,
+        out_metrics: None,
+    })
+    .await
+    .unwrap();
+    assert!(!schema_fail.success);
+    assert!(schema_fail.stderr.contains("schema_pass_rate"));
+
+    // Verify actual CLI binary exits with non-zero status code
+    let bin = env!("CARGO_BIN_EXE_gw-cli");
+    let output = Command::new(bin)
+        .args([
+            "eval",
+            "--dataset",
+            root.join("eval/dev.jsonl").to_str().unwrap(),
+            "--limit",
+            "10",
+            "--url",
+            &bad_schema_url,
+            "--api-key",
+            "gw_live_eval_key_12345",
+        ])
+        .output()
+        .expect("spawn gw-cli binary");
+    assert!(
+        !output.status.success(),
+        "gw-cli eval must exit non-zero on failure"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("schema_pass_rate"),
+        "stderr should report schema_pass_rate failure"
+    );
+
+    // 2. > 20% P95 regression vs baseline
+    let tight_baseline = temp_path("tight_baseline", "json");
+    std::fs::write(
+        &tight_baseline,
+        json!({
+            "teacher_provider": "gemini",
+            "teacher_model": "gemini-2.5-flash",
+            "dataset": "eval/dev.jsonl",
+            "sample_count": 64,
+            "schema_pass_rate": 0.96,
+            "teacher_field_f1": 0.90,
+            "abstention_accuracy": 0.95,
+            "p95_ttft_ms": 5.0
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let slow_url = spawn_eval_mock_server(MockEvalBehavior::SlowDelayMs(20)).await;
+    let p95_fail = run_eval(&EvalConfig {
+        dataset: root.join("eval/dev.jsonl"),
+        limit: Some(5),
+        route: "auto:quota".to_string(),
+        url: slow_url,
+        api_key: "gw_live_eval_key_12345".to_string(),
+        baseline: Some(tight_baseline.clone()),
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.2,
+        min_f1_ratio: 0.90,
+        out_metrics: None,
+    })
+    .await
+    .unwrap();
+    assert!(!p95_fail.success);
+    assert!(p95_fail.stderr.contains("p95_ttft_ms"));
+
+    // 3. Field F1 regression vs baseline
+    let wrong_f1_url = spawn_eval_mock_server(MockEvalBehavior::WrongFieldValues).await;
+    let f1_fail = run_eval(&EvalConfig {
+        dataset: root.join("eval/dev.jsonl"),
+        limit: Some(5),
+        route: "auto:quota".to_string(),
+        url: wrong_f1_url,
+        api_key: "gw_live_eval_key_12345".to_string(),
+        baseline: Some(root.join("eval/baseline.json")),
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.2,
+        min_f1_ratio: 0.90,
+        out_metrics: None,
+    })
+    .await
+    .unwrap();
+    assert!(!f1_fail.success);
+    assert!(f1_fail.stderr.contains("field_f1"));
+
+    let _ = std::fs::remove_file(&tight_baseline);
+}
+
+#[tokio::test]
+async fn model_register_and_promote_including_400_gate_rejection_without_secret_leaks() {
+    let seen_register = Arc::new(Mutex::new(None::<Value>));
+    let seen_promote = Arc::new(Mutex::new(None::<Value>));
+    let redirect_hits = Arc::new(AtomicUsize::new(0));
+
+    let reg_clone = Arc::clone(&seen_register);
+    let prom_clone = Arc::clone(&seen_promote);
+    let redir_clone = Arc::clone(&redirect_hits);
+
+    let app = Router::new()
+        .route(
+            "/admin/models",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let store = Arc::clone(&reg_clone);
+                async move {
+                    *store.lock().unwrap() = Some(body.clone());
+                    (StatusCode::CREATED, axum::Json(body))
+                }
+            }),
+        )
+        .route(
+            "/admin/models/mv_qwen35_4b_v1",
+            patch(move |axum::Json(body): axum::Json<Value>| {
+                let store = Arc::clone(&prom_clone);
+                async move {
+                    *store.lock().unwrap() = Some(body.clone());
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({ "id": "mv_qwen35_4b_v1", "status": body["status"] })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/admin/models/mv_gate_fail",
+            patch(|| async {
+                (
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "error": {
+                            "code": "invalid_request",
+                            "message": "Promotion gate failed for status 'canary': schema_pass_rate (0.89) must be >= 0.95 (leak check Bearer adm_tok_secret_xyz gw_live_leak_9876543210)"
+                        }
+                    })
+                    .to_string(),
+                )
+            }),
+        )
+        .route(
+            "/redir/admin/models/mv_qwen35_4b_v1",
+            patch(|| async { Redirect::temporary("/redir-target") }),
+        )
+        .route(
+            "/redir-target",
+            patch(move || {
+                let hits = Arc::clone(&redir_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base_url = format!("http://{addr}");
+
+    // 1. Register
+    let reg_out = run_model_register(&ModelRegisterConfig {
+        id: "mv_qwen35_4b_v1".to_string(),
+        base_model: "Qwen/Qwen3.5-4B".to_string(),
+        method: "bf16_lora_sft".to_string(),
+        quantization: "fp8".to_string(),
+        serving_target: "modal-vllm".to_string(),
+        artifact_uri: "hf://owner/qwen35-4b-gw@main".to_string(),
+        artifact_sha256: "abc123".to_string(),
+        eval_dataset_sha256: "def456".to_string(),
+        schema_pass_rate: 0.97,
+        field_f1: 0.88,
+        abstention_accuracy: 0.95,
+        p95_ttft_ms: 420,
+        teacher_field_f1: Some(0.90),
+        url: base_url.clone(),
+        admin_token: "adm_tok_secret_xyz".to_string(),
+    })
+    .await
+    .expect("run_model_register");
+    assert!(reg_out.success, "register failed: {}", reg_out.stderr);
+    let captured_reg = seen_register.lock().unwrap().clone().unwrap();
+    assert_eq!(captured_reg["id"], "mv_qwen35_4b_v1");
+    assert_eq!(captured_reg["p95_ttft_ms"], 420);
+    assert_eq!(captured_reg["teacher_field_f1"], 0.90);
+
+    // 2. Promote reading teacher_field_f1 from eval/baseline.json
+    let prom_out = run_model_promote(&ModelPromoteConfig {
+        id: "mv_qwen35_4b_v1".to_string(),
+        target: ModelTargetStatus::Canary,
+        baseline: Some(repo_root().join("eval/baseline.json")),
+        teacher_field_f1: None,
+        url: base_url.clone(),
+        admin_token: "adm_tok_secret_xyz".to_string(),
+    })
+    .await
+    .expect("run_model_promote");
+    assert!(prom_out.success, "promote failed: {}", prom_out.stderr);
+    let captured_prom = seen_promote.lock().unwrap().clone().unwrap();
+    assert_eq!(captured_prom["status"], "canary");
+    assert_eq!(captured_prom["teacher_field_f1"], 0.90);
+
+    // 3. 400 promotion gate rejection propagates failure without leaking secrets
+    let fail_cli = Cli::try_parse_from([
+        "gw-cli",
+        "model",
+        "promote",
+        "--id",
+        "mv_gate_fail",
+        "--target",
+        "canary",
+        "--url",
+        &base_url,
+        "--admin-token",
+        "adm_tok_secret_xyz",
+    ])
+    .unwrap();
+    assert!(matches!(fail_cli.command, Commands::Model { .. }));
+    let fail_out = execute_command(fail_cli.command).await.unwrap();
+    assert!(!fail_out.success);
+    assert!(fail_out.stderr.contains("HTTP 400"));
+    assert!(fail_out.stderr.contains("Promotion gate failed"));
+    assert!(!fail_out.stderr.contains("adm_tok_secret_xyz"));
+    assert!(!fail_out.stderr.contains("gw_live_leak_9876543210"));
+    assert!(fail_out.stderr.contains("[REDACTED_TOKEN]"));
+    assert!(fail_out.stderr.contains("[REDACTED_API_KEY]"));
+
+    // 4. Policy::none() blocks redirects
+    let redir_out = run_model_promote(&ModelPromoteConfig {
+        id: "mv_qwen35_4b_v1".to_string(),
+        target: ModelTargetStatus::Active,
+        baseline: None,
+        teacher_field_f1: None,
+        url: format!("{base_url}/redir"),
+        admin_token: "adm_tok_secret_xyz".to_string(),
+    })
+    .await
+    .unwrap();
+    assert!(!redir_out.success);
+    assert_eq!(redirect_hits.load(Ordering::SeqCst), 0);
+}

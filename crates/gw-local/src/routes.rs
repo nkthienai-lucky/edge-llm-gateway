@@ -1479,6 +1479,19 @@ fn resolve_route_and_model(
     Ok((route_mode, model_group, upstream_model))
 }
 
+const NON_CANONICAL_MODIFIERS: &[&str] = &[
+    "top_p",
+    "stop",
+    "presence_penalty",
+    "frequency_penalty",
+    "logit_bias",
+    "logprobs",
+    "top_logprobs",
+    "seed",
+    "parallel_tool_calls",
+    "reasoning_effort",
+];
+
 fn evaluate_cacheability(headers: &HeaderMap, body: &Value, auth: &AuthContext) -> (bool, bool) {
     let cache_hdr = header_str(headers, "x-gw-cache")
         .map(str::to_ascii_lowercase)
@@ -1498,12 +1511,30 @@ fn evaluate_cacheability(headers: &HeaderMap, body: &Value, auth: &AuthContext) 
         .is_some_and(|t| !t.is_finite() || !(0.0..=0.05).contains(&t));
     let multi_n = body
         .get("n")
-        .and_then(Value::as_i64)
-        .is_some_and(|n| n != 1);
+        .is_some_and(|v| !v.is_null() && v.as_f64() != Some(1.0));
     let is_bypass = cache_hdr == "bypass" || body_cache == "bypass";
     let is_strict = privacy_hdr == "strict" || auth.privacy_mode == "strict";
+    let has_non_canonical_modifier = NON_CANONICAL_MODIFIERS
+        .iter()
+        .any(|field| body.get(*field).is_some_and(|v| !v.is_null()));
+    let has_conflicting_max_tokens = match (
+        body.get("max_tokens").filter(|v| !v.is_null()),
+        body.get("max_completion_tokens").filter(|v| !v.is_null()),
+    ) {
+        (Some(mt), Some(mct)) => match (mt.as_u64(), mct.as_u64()) {
+            (Some(a), Some(b)) => a != b,
+            _ => mt != mct,
+        },
+        _ => false,
+    };
 
-    if temp_uncacheable || multi_n || is_bypass || is_strict {
+    if temp_uncacheable
+        || multi_n
+        || is_bypass
+        || is_strict
+        || has_non_canonical_modifier
+        || has_conflicting_max_tokens
+    {
         (false, false)
     } else {
         (true, true)
@@ -1566,7 +1597,14 @@ async fn execute_chat_pipeline(
         prompt_ref: prompt_ref.clone(),
         experiment_variant: Some("none".to_string()),
         temperature: effective_body.get("temperature").and_then(Value::as_f64),
-        max_tokens: effective_body.get("max_tokens").and_then(Value::as_u64),
+        max_tokens: effective_body
+            .get("max_tokens")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                effective_body
+                    .get("max_completion_tokens")
+                    .and_then(Value::as_u64)
+            }),
         response_format: effective_body.get("response_format").cloned(),
         tools: effective_body.get("tools").cloned(),
         tool_choice: effective_body.get("tool_choice").cloned(),

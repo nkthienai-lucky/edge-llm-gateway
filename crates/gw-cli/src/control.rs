@@ -12,6 +12,11 @@ use serde_json::{Value, json};
 use crate::burst::{
     BurstConfig, BurstMethod, format_summary, join_url, redact_secret, run_burst_test,
 };
+use crate::eval::{
+    EvalConfig, FlywheelExportConfig, FlywheelScoreConfig, ModelPromoteConfig, ModelRegisterConfig,
+    ModelTargetStatus, run_eval, run_flywheel_export, run_flywheel_score, run_model_promote,
+    run_model_register,
+};
 
 const REQUIRED_MCP_TOOLS: &[&str] = &[
     "gateway_complete",
@@ -76,6 +81,133 @@ pub enum Commands {
         path: String,
         #[arg(long, value_enum, ignore_case = true, default_value_t = HttpMethodArg::Post)]
         method: HttpMethodArg,
+    },
+    /// Manage data flywheel export and scoring
+    Flywheel {
+        #[command(subcommand)]
+        command: FlywheelCommands,
+    },
+    /// Evaluate a gateway route against a frozen JSONL eval suite
+    Eval {
+        #[arg(long)]
+        dataset: PathBuf,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long, default_value = "auto:quota")]
+        route: String,
+        #[arg(long, env = "GATEWAY_URL")]
+        url: String,
+        #[arg(long, env = "GATEWAY_API_KEY")]
+        api_key: String,
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        #[arg(long, default_value_t = 0.95)]
+        min_schema_pass: f64,
+        #[arg(long, default_value_t = 1.2)]
+        max_p95_multiplier: f64,
+        #[arg(long, default_value_t = 0.90)]
+        min_f1_ratio: f64,
+        #[arg(long)]
+        out_metrics: Option<PathBuf>,
+    },
+    /// Register and promote distilled student models
+    Model {
+        #[command(subcommand)]
+        command: ModelCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FlywheelCommands {
+    /// Export scrubbed flywheel samples via GET /admin/flywheel/export
+    Export {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, env = "GATEWAY_URL")]
+        url: String,
+        #[arg(long, env = "GATEWAY_ADMIN_TOKEN")]
+        admin_token: String,
+        #[arg(long, default_value_t = 0.85)]
+        min_score: f64,
+        #[arg(long)]
+        allow_unscored: bool,
+        #[arg(long)]
+        task_type: Option<String>,
+        #[arg(long)]
+        split: Option<String>,
+        #[arg(long, default_value_t = 500)]
+        limit: usize,
+    },
+    /// Score exported flywheel samples deterministically and/or via Teacher LLM judge
+    Score {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        teacher_url: Option<String>,
+        #[arg(long)]
+        teacher_api_key: Option<String>,
+        #[arg(long)]
+        teacher_model: Option<String>,
+        #[arg(long)]
+        push_to_gateway: bool,
+        #[arg(long, env = "GATEWAY_URL")]
+        url: Option<String>,
+        #[arg(long, env = "GATEWAY_ADMIN_TOKEN")]
+        admin_token: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ModelCommands {
+    /// Register a candidate student model version via POST /admin/models
+    Register {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        base_model: String,
+        #[arg(long)]
+        method: String,
+        #[arg(long)]
+        quantization: String,
+        #[arg(long)]
+        serving_target: String,
+        #[arg(long)]
+        artifact_uri: String,
+        #[arg(long)]
+        artifact_sha256: String,
+        #[arg(long)]
+        eval_dataset_sha256: String,
+        #[arg(long)]
+        schema_pass_rate: f64,
+        #[arg(long)]
+        field_f1: f64,
+        #[arg(long)]
+        abstention_accuracy: f64,
+        #[arg(long)]
+        p95_ttft_ms: u64,
+        #[arg(long)]
+        teacher_field_f1: Option<f64>,
+        #[arg(long, env = "GATEWAY_URL")]
+        url: String,
+        #[arg(long, env = "GATEWAY_ADMIN_TOKEN")]
+        admin_token: String,
+    },
+    /// Promote or transition a registered model version via PATCH /admin/models/:id
+    Promote {
+        #[arg(long)]
+        id: String,
+        #[arg(long, value_enum)]
+        target: ModelTargetStatus,
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        #[arg(long)]
+        teacher_field_f1: Option<f64>,
+        #[arg(long, env = "GATEWAY_URL")]
+        url: String,
+        #[arg(long, env = "GATEWAY_ADMIN_TOKEN")]
+        admin_token: String,
     },
 }
 
@@ -259,7 +391,7 @@ pub fn build_http_client() -> Result<Client> {
         .context("failed to build rustls HTTP client")
 }
 
-fn format_response_outcome(
+pub(crate) fn format_response_outcome(
     action: &str,
     status: StatusCode,
     body: &str,
@@ -923,5 +1055,133 @@ pub async fn execute_command(command: Commands) -> Result<CommandOutcome> {
                 stderr: String::new(),
             })
         }
+        Commands::Flywheel { command } => match command {
+            FlywheelCommands::Export {
+                out,
+                url,
+                admin_token,
+                min_score,
+                allow_unscored,
+                task_type,
+                split,
+                limit,
+            } => {
+                run_flywheel_export(&FlywheelExportConfig {
+                    out,
+                    url,
+                    admin_token,
+                    min_score,
+                    allow_unscored,
+                    task_type,
+                    split,
+                    limit,
+                })
+                .await
+            }
+            FlywheelCommands::Score {
+                input,
+                out,
+                teacher_url,
+                teacher_api_key,
+                teacher_model,
+                push_to_gateway,
+                url,
+                admin_token,
+            } => {
+                run_flywheel_score(&FlywheelScoreConfig {
+                    input,
+                    out,
+                    teacher_url,
+                    teacher_api_key,
+                    teacher_model,
+                    push_to_gateway,
+                    url,
+                    admin_token,
+                })
+                .await
+            }
+        },
+        Commands::Eval {
+            dataset,
+            limit,
+            route,
+            url,
+            api_key,
+            baseline,
+            min_schema_pass,
+            max_p95_multiplier,
+            min_f1_ratio,
+            out_metrics,
+        } => {
+            run_eval(&EvalConfig {
+                dataset,
+                limit,
+                route,
+                url,
+                api_key,
+                baseline,
+                min_schema_pass,
+                max_p95_multiplier,
+                min_f1_ratio,
+                out_metrics,
+            })
+            .await
+        }
+        Commands::Model { command } => match command {
+            ModelCommands::Register {
+                id,
+                base_model,
+                method,
+                quantization,
+                serving_target,
+                artifact_uri,
+                artifact_sha256,
+                eval_dataset_sha256,
+                schema_pass_rate,
+                field_f1,
+                abstention_accuracy,
+                p95_ttft_ms,
+                teacher_field_f1,
+                url,
+                admin_token,
+            } => {
+                run_model_register(&ModelRegisterConfig {
+                    id,
+                    base_model,
+                    method,
+                    quantization,
+                    serving_target,
+                    artifact_uri,
+                    artifact_sha256,
+                    eval_dataset_sha256,
+                    schema_pass_rate,
+                    field_f1,
+                    abstention_accuracy,
+                    p95_ttft_ms,
+                    teacher_field_f1,
+                    url,
+                    admin_token,
+                })
+                .await
+            }
+            ModelCommands::Promote {
+                id,
+                target,
+                baseline,
+                teacher_field_f1,
+                url,
+                admin_token,
+            } => {
+                run_model_promote(&ModelPromoteConfig {
+                    id,
+                    target,
+                    baseline,
+                    teacher_field_f1,
+                    url,
+                    admin_token,
+                })
+                .await
+            }
+        },
     }
 }

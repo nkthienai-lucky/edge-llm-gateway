@@ -8,10 +8,11 @@ use axum::response::{IntoResponse, Redirect};
 use axum::routing::post;
 use clap::Parser;
 use gw_cli::control::{
-    CacheCommands, CachePurgeConfig, Cli, Commands, KeyCommands, PromptCommands, PromptListConfig,
-    PromptPushConfig, execute_command, run_cache_purge, run_mcp_smoke, run_prompt_list,
-    run_prompt_push,
+    CacheCommands, CachePurgeConfig, Cli, Commands, FlywheelCommands, KeyCommands, ModelCommands,
+    PromptCommands, PromptListConfig, PromptPushConfig, execute_command, run_cache_purge,
+    run_mcp_smoke, run_prompt_list, run_prompt_push,
 };
+use gw_cli::eval::ModelTargetStatus;
 use gw_local::{LocalConfig, build_app};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -875,4 +876,238 @@ async fn prompt_list_include_inactive_flag_and_conflict() {
     assert_eq!(all_json["prompts"].as_array().unwrap().len(), 2);
 
     let _ = std::fs::remove_file(&db_path);
+}
+
+#[test]
+fn parses_m3_subcommands_and_env_fallbacks() {
+    let _lock = ENV_LOCK.lock().expect("lock env");
+    let _guard = EnvGuard::set(&[
+        ("GATEWAY_URL", Some("http://127.0.0.1:28787")),
+        ("GATEWAY_ADMIN_TOKEN", Some("env_adm_m3_token")),
+        ("GATEWAY_API_KEY", Some("gw_live_env_m3_key")),
+    ]);
+
+    let fw_export = Cli::try_parse_from([
+        "gw-cli",
+        "flywheel",
+        "export",
+        "--out",
+        "/tmp/export.jsonl",
+        "--min-score",
+        "0.9",
+        "--allow-unscored",
+        "--task-type",
+        "json_extract",
+        "--split",
+        "train",
+        "--limit",
+        "250",
+    ])
+    .expect("parse flywheel export");
+    match fw_export.command {
+        Commands::Flywheel {
+            command:
+                FlywheelCommands::Export {
+                    out,
+                    url,
+                    admin_token,
+                    min_score,
+                    allow_unscored,
+                    task_type,
+                    split,
+                    limit,
+                },
+        } => {
+            assert_eq!(out.to_string_lossy(), "/tmp/export.jsonl");
+            assert_eq!(url, "http://127.0.0.1:28787");
+            assert_eq!(admin_token, "env_adm_m3_token");
+            assert!((min_score - 0.9).abs() < 1e-9);
+            assert!(allow_unscored);
+            assert_eq!(task_type.as_deref(), Some("json_extract"));
+            assert_eq!(split.as_deref(), Some("train"));
+            assert_eq!(limit, 250);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let fw_score = Cli::try_parse_from([
+        "gw-cli",
+        "flywheel",
+        "score",
+        "--input",
+        "/tmp/in.ndjson",
+        "--out",
+        "/tmp/scored.jsonl",
+        "--teacher-url",
+        "https://api.example.com/v1",
+        "--teacher-api-key",
+        "sk-teacher-1234",
+        "--teacher-model",
+        "gemini-2.5-flash",
+        "--push-to-gateway",
+    ])
+    .expect("parse flywheel score");
+    match fw_score.command {
+        Commands::Flywheel {
+            command:
+                FlywheelCommands::Score {
+                    input,
+                    out,
+                    teacher_url,
+                    teacher_api_key,
+                    teacher_model,
+                    push_to_gateway,
+                    url,
+                    admin_token,
+                },
+        } => {
+            assert_eq!(input.to_string_lossy(), "/tmp/in.ndjson");
+            assert_eq!(out.to_string_lossy(), "/tmp/scored.jsonl");
+            assert_eq!(teacher_url.as_deref(), Some("https://api.example.com/v1"));
+            assert_eq!(teacher_api_key.as_deref(), Some("sk-teacher-1234"));
+            assert_eq!(teacher_model.as_deref(), Some("gemini-2.5-flash"));
+            assert!(push_to_gateway);
+            assert_eq!(url.as_deref(), Some("http://127.0.0.1:28787"));
+            assert_eq!(admin_token.as_deref(), Some("env_adm_m3_token"));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let eval_cmd = Cli::try_parse_from([
+        "gw-cli",
+        "eval",
+        "--dataset",
+        "eval/dev.jsonl",
+        "--limit",
+        "10",
+        "--baseline",
+        "eval/baseline.json",
+        "--out-metrics",
+        "/tmp/metrics.json",
+    ])
+    .expect("parse eval");
+    match eval_cmd.command {
+        Commands::Eval {
+            dataset,
+            limit,
+            route,
+            url,
+            api_key,
+            baseline,
+            min_schema_pass,
+            max_p95_multiplier,
+            min_f1_ratio,
+            out_metrics,
+        } => {
+            assert_eq!(dataset.to_string_lossy(), "eval/dev.jsonl");
+            assert_eq!(limit, Some(10));
+            assert_eq!(route, "auto:quota");
+            assert_eq!(url, "http://127.0.0.1:28787");
+            assert_eq!(api_key, "gw_live_env_m3_key");
+            assert_eq!(
+                baseline.as_ref().map(|p| p.to_string_lossy().to_string()),
+                Some("eval/baseline.json".to_string())
+            );
+            assert!((min_schema_pass - 0.95).abs() < 1e-9);
+            assert!((max_p95_multiplier - 1.2).abs() < 1e-9);
+            assert!((min_f1_ratio - 0.90).abs() < 1e-9);
+            assert_eq!(
+                out_metrics
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string()),
+                Some("/tmp/metrics.json".to_string())
+            );
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let reg_cmd = Cli::try_parse_from([
+        "gw-cli",
+        "model",
+        "register",
+        "--id",
+        "mv_1",
+        "--base-model",
+        "Qwen/Qwen3.5-4B",
+        "--method",
+        "bf16_lora_sft",
+        "--quantization",
+        "fp8",
+        "--serving-target",
+        "modal-vllm",
+        "--artifact-uri",
+        "hf://org/repo",
+        "--artifact-sha256",
+        "sha_art",
+        "--eval-dataset-sha256",
+        "sha_eval",
+        "--schema-pass-rate",
+        "0.97",
+        "--field-f1",
+        "0.88",
+        "--abstention-accuracy",
+        "0.95",
+        "--p95-ttft-ms",
+        "450",
+        "--teacher-field-f1",
+        "0.90",
+    ])
+    .expect("parse model register");
+    match reg_cmd.command {
+        Commands::Model {
+            command:
+                ModelCommands::Register {
+                    id,
+                    p95_ttft_ms,
+                    teacher_field_f1,
+                    url,
+                    admin_token,
+                    ..
+                },
+        } => {
+            assert_eq!(id, "mv_1");
+            assert_eq!(p95_ttft_ms, 450);
+            assert_eq!(teacher_field_f1, Some(0.90));
+            assert_eq!(url, "http://127.0.0.1:28787");
+            assert_eq!(admin_token, "env_adm_m3_token");
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let prom_cmd = Cli::try_parse_from([
+        "gw-cli",
+        "model",
+        "promote",
+        "--id",
+        "mv_1",
+        "--target",
+        "canary",
+        "--baseline",
+        "eval/baseline.json",
+    ])
+    .expect("parse model promote");
+    match prom_cmd.command {
+        Commands::Model {
+            command:
+                ModelCommands::Promote {
+                    id,
+                    target,
+                    baseline,
+                    teacher_field_f1,
+                    url,
+                    admin_token,
+                },
+        } => {
+            assert_eq!(id, "mv_1");
+            assert_eq!(target, ModelTargetStatus::Canary);
+            assert_eq!(
+                baseline.as_ref().map(|p| p.to_string_lossy().to_string()),
+                Some("eval/baseline.json".to_string())
+            );
+            assert_eq!(teacher_field_f1, None);
+            assert_eq!(url, "http://127.0.0.1:28787");
+            assert_eq!(admin_token, "env_adm_m3_token");
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
 }

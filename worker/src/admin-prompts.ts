@@ -271,7 +271,7 @@ export async function handleAdminPrompts(
   }
 
   const { schemaJsonText, schemaObj } = normalizeSchemaInput(rawBody.json_schema);
-  const promptId = `prm_${slug.replace(/[^a-zA-Z0-9_]/g, "_")}_v${version}`;
+  const promptId = `prm_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
   const createdAt = Math.floor(Date.now() / 1000);
 
   try {

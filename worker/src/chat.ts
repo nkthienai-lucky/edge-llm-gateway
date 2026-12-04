@@ -47,6 +47,8 @@ import type {
   ChatCompletionRequest,
   Env,
   ProviderCandidate,
+  ProviderHealthRow,
+  ProviderId,
 } from "./types";
 
 const DEFAULT_MAX_REQUEST_BYTES = 65536;
@@ -236,14 +238,62 @@ export async function executeChatPipeline(
     pipelineOpts?.promptRef !== undefined
       ? pipelineOpts.promptRef
       : (resolved.prompt?.promptRef ?? null);
+
+  let healthMap: Map<ProviderId, ProviderHealthRow> | null = null;
+  let canaryCandidateSpec = resolved.canaryCandidateSpec;
+  let canaryExperiment = resolved.canaryExperiment;
+  if (canaryCandidateSpec) {
+    healthMap = await loadProviderHealth(env.DB, nowSec);
+    if (
+      !isProviderEligible(
+        canaryCandidateSpec.provider,
+        routingCtx,
+        healthMap,
+        env,
+        nowSec,
+        true,
+      )
+    ) {
+      canaryCandidateSpec = null;
+      canaryExperiment = null;
+    }
+  }
+
+  let shadowCandidateSpec = resolved.shadowCandidateSpec;
+  let shadowExperiment = resolved.shadowExperiment;
+  if (
+    shadowCandidateSpec &&
+    (routingCtx.privacyMode === "strict" ||
+      (routingCtx.commercialSafe &&
+        shadowCandidateSpec.provider === "nvidia-nim") ||
+      !isProviderConfigured(shadowCandidateSpec.provider, env, true))
+  ) {
+    shadowCandidateSpec = null;
+    shadowExperiment = null;
+  }
+
+  const activeCacheVariants: string[] = [];
+  if (resolved.promptExperiment) {
+    activeCacheVariants.push(resolved.promptExperiment.experimentVariant);
+  }
+  if (canaryExperiment) {
+    activeCacheVariants.push(canaryExperiment.experimentVariant);
+  }
+
+  const activeHeaderRefs: string[] = [...activeCacheVariants];
+  if (shadowExperiment) {
+    activeHeaderRefs.push(shadowExperiment.experimentVariant);
+  }
+
+  const experimentVariant =
+    pipelineOpts?.experimentVariant ??
+    (activeCacheVariants.length > 0 ? activeCacheVariants.join(",") : "none");
   const experimentRef =
     pipelineOpts?.experimentRef !== undefined
       ? pipelineOpts.experimentRef
-      : (resolved.experiment?.experimentVariant ?? null);
-  const experimentVariant =
-    pipelineOpts?.experimentVariant ??
-    resolved.experiment?.experimentVariant ??
-    "none";
+      : activeHeaderRefs.length > 0
+        ? activeHeaderRefs.join(",")
+        : null;
 
   const schemaHash = await computeSchemaHash(
     extractJsonSchemaFromResponseFormat(effectiveBody.response_format),
@@ -381,27 +431,34 @@ export async function executeChatPipeline(
   ctx.waitUntil(telemetryDone);
 
   try {
-    const healthMap = await loadProviderHealth(env.DB, nowSec);
-    let candidates = selectCandidates(routingCtx, healthMap, env, nowSec);
+    const effectiveHealthMap =
+      healthMap ?? (await loadProviderHealth(env.DB, nowSec));
+    let candidates = selectCandidates(
+      routingCtx,
+      effectiveHealthMap,
+      env,
+      nowSec,
+    );
     const canaryCandidate: ProviderCandidate | undefined =
       pipelineOpts?.canaryOverrideCandidate ??
-      (resolved.canaryCandidateSpec
+      (canaryCandidateSpec
         ? {
-            provider: resolved.canaryCandidateSpec.provider,
-            model: resolved.canaryCandidateSpec.model,
+            provider: canaryCandidateSpec.provider,
+            model: canaryCandidateSpec.model,
             score: 0,
           }
         : undefined);
     if (
       canaryCandidate &&
-      isProviderEligible(
-        canaryCandidate.provider,
-        routingCtx,
-        healthMap,
-        env,
-        nowSec,
-        true,
-      )
+      (canaryCandidateSpec !== null ||
+        isProviderEligible(
+          canaryCandidate.provider,
+          routingCtx,
+          effectiveHealthMap,
+          env,
+          nowSec,
+          true,
+        ))
     ) {
       candidates = [
         canaryCandidate,
@@ -485,10 +542,7 @@ export async function executeChatPipeline(
       onComplete: scheduleTelemetry,
       onCacheableCompletion,
     });
-    if (
-      resolved.shadowCandidateSpec &&
-      routingCtx.privacyMode !== "strict"
-    ) {
+    if (shadowCandidateSpec && routingCtx.privacyMode !== "strict") {
       runShadowExperimentWaitUntil(
         ctx,
         env,
@@ -496,7 +550,8 @@ export async function executeChatPipeline(
         requestId,
         effectiveBody,
         resolved.prompt,
-        resolved.shadowCandidateSpec,
+        shadowCandidateSpec,
+        routingCtx.commercialSafe,
       );
     }
     return attachExperimentAndPromptHeaders(res, promptRef, experimentRef);

@@ -851,4 +851,653 @@ describe("Task 4: Prompt Registry, A/B & Canary Experiments & Runtime Resolution
     expect(strictRes.status).toBe(200);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("6. registers slugs differing only by punctuation ('json-extract' vs 'json.extract') without ID collision", async () => {
+    const resHyphen = await callWorker(
+      new Request("http://gateway.local/admin/prompts", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          slug: "json-extract",
+          system_template: "Hyphen prompt v1",
+        }),
+      }),
+    );
+    expect(resHyphen.status).toBe(201);
+    const hyphenBody = (await resHyphen.json()) as {
+      id: string;
+      slug: string;
+      version: number;
+      prompt_ref: string;
+    };
+    expect(hyphenBody.slug).toBe("json-extract");
+    expect(hyphenBody.version).toBe(1);
+    expect(hyphenBody.prompt_ref).toBe("json-extract@v1");
+
+    const resDot = await callWorker(
+      new Request("http://gateway.local/admin/prompts", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          slug: "json.extract",
+          system_template: "Dot prompt v1",
+        }),
+      }),
+    );
+    expect(resDot.status).toBe(201);
+    const dotBody = (await resDot.json()) as {
+      id: string;
+      slug: string;
+      version: number;
+      prompt_ref: string;
+    };
+    expect(dotBody.slug).toBe("json.extract");
+    expect(dotBody.version).toBe(1);
+    expect(dotBody.prompt_ref).toBe("json.extract@v1");
+    expect(dotBody.id).not.toBe(hyphenBody.id);
+  });
+
+  it("7. X-Commercial-Safe: true skips model_shadow targeting nvidia-nim and strips stream_options from shadow payloads", async () => {
+    const { rawKey } = await createVirtualKey();
+
+    const createShadowRes = await callWorker(
+      new Request("http://gateway.local/admin/experiments", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          name: "Shadow NVIDIA NIM",
+          kind: "model_shadow",
+          control_ref: "groq:openai/gpt-oss-20b",
+          treatment_ref: "nvidia-nim:qwen/qwen3.5-9b",
+          traffic_pct: 100,
+          status: "active",
+        }),
+      }),
+    );
+    expect(createShadowRes.status).toBe(201);
+    const shadowExp = (await createShadowRes.json()) as { id: string };
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (_input, init) => {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+          model?: string;
+        };
+        return makeOpenAiJsonResponse("ok", parsed.model);
+      });
+
+    // Commercial-safe request must skip nvidia-nim shadow dispatch and header
+    const safeRes = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+          "X-Commercial-Safe": "true",
+          "X-GW-Cache": "bypass",
+        },
+        body: JSON.stringify({
+          messages: [{ role: "user", content: "Commercial safe request" }],
+        }),
+      }),
+      { NVIDIA_NIM_API_KEY: "nv_test_key" },
+    );
+    expect(safeRes.status).toBe(200);
+    expect(safeRes.headers.get("X-GW-Provider")).toBe("groq");
+    expect(safeRes.headers.get("X-GW-Experiment")).toBeNull();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    const sampleCountAfterSafe = await env.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM flywheel_samples",
+    ).first<{ cnt: number }>();
+    expect(Number(sampleCountAfterSafe?.cnt ?? 0)).toBe(0);
+
+    // Without X-Commercial-Safe, shadow dispatches to nvidia-nim without stream_options
+    fetchSpy.mockClear();
+    const unsafeRes = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+          "X-GW-Cache": "bypass",
+        },
+        body: JSON.stringify({
+          stream_options: { include_usage: true },
+          messages: [{ role: "user", content: "Non commercial safe request" }],
+        }),
+      }),
+      { NVIDIA_NIM_API_KEY: "nv_test_key" },
+    );
+    expect(unsafeRes.status).toBe(200);
+    expect(unsafeRes.headers.get("X-GW-Experiment")).toBe(
+      `${shadowExp.id}:treatment`,
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    const shadowFetchCall = fetchSpy.mock.calls[1];
+    expect(String(shadowFetchCall[0])).toContain("integrate.api.nvidia.com");
+    const shadowPayload = JSON.parse(
+      String(shadowFetchCall[1]?.body ?? "{}"),
+    ) as Record<string, unknown>;
+    expect(shadowPayload.stream).toBe(false);
+    expect(shadowPayload.stream_options).toBeUndefined();
+  });
+
+  it("8. ineligible model_canary (strict privacy on gemini or OPEN circuit) neither activates canary nor leaks :treatment into X-GW-Experiment or L1 cache", async () => {
+    const { rawKey } = await createVirtualKey();
+
+    // Case A: gemini canary + X-Data-Privacy: strict
+    const geminiCanaryRes = await callWorker(
+      new Request("http://gateway.local/admin/experiments", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          name: "Gemini Canary",
+          kind: "model_canary",
+          control_ref: "groq:openai/gpt-oss-20b",
+          treatment_ref: "gemini:gemini-3.5-flash-lite",
+          traffic_pct: 100,
+          status: "active",
+        }),
+      }),
+    );
+    expect(geminiCanaryRes.status).toBe(201);
+    const geminiCanary = (await geminiCanaryRes.json()) as { id: string };
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (_input, init) => {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+          model?: string;
+        };
+        return makeOpenAiJsonResponse(
+          `from:${parsed.model ?? "unknown"}`,
+          parsed.model,
+        );
+      });
+
+    // Standard request hits gemini canary and caches under <canary>:treatment
+    const standardRes = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          temperature: 0,
+          messages: [{ role: "user", content: "Canary eligibility isolation" }],
+        }),
+      }),
+    );
+    expect(standardRes.status).toBe(200);
+    expect(standardRes.headers.get("X-GW-Cache-Status")).toBe("MISS");
+    expect(standardRes.headers.get("X-GW-Provider")).toBe("gemini");
+    expect(standardRes.headers.get("X-GW-Experiment")).toBe(
+      `${geminiCanary.id}:treatment`,
+    );
+
+    // Strict privacy request bypasses cache, MUST NOT activate gemini canary, and MUST NOT leak :treatment header
+    const strictRes = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+          "X-Data-Privacy": "strict",
+        },
+        body: JSON.stringify({
+          temperature: 0,
+          messages: [{ role: "user", content: "Canary eligibility isolation" }],
+        }),
+      }),
+    );
+    expect(strictRes.status).toBe(200);
+    expect(strictRes.headers.get("X-GW-Cache-Status")).toBe("BYPASS");
+    expect(strictRes.headers.get("X-GW-Provider")).toBe("groq");
+    expect(strictRes.headers.get("X-GW-Experiment")).toBeNull();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+    // Case A2: X-Commercial-Safe: true with nvidia-nim canary must NOT hit treatment L1 cache or leak :treatment
+    await callWorker(
+      new Request(`http://gateway.local/admin/experiments/${geminiCanary.id}`, {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ status: "rolled_back" }),
+      }),
+    );
+    const nimCanaryRes = await callWorker(
+      new Request("http://gateway.local/admin/experiments", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          name: "NVIDIA NIM Canary",
+          kind: "model_canary",
+          control_ref: "groq:openai/gpt-oss-20b",
+          treatment_ref: "nvidia-nim:qwen/qwen3.5-9b",
+          traffic_pct: 100,
+          status: "active",
+        }),
+      }),
+    );
+    expect(nimCanaryRes.status).toBe(201);
+    const nimCanary = (await nimCanaryRes.json()) as { id: string };
+
+    fetchSpy.mockClear();
+    const nimStandardRes = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          temperature: 0,
+          messages: [{ role: "user", content: "Commercial-safe canary L1 check" }],
+        }),
+      }),
+      { NVIDIA_NIM_API_KEY: "nv_test_key" },
+    );
+    expect(nimStandardRes.status).toBe(200);
+    expect(nimStandardRes.headers.get("X-GW-Cache-Status")).toBe("MISS");
+    expect(nimStandardRes.headers.get("X-GW-Provider")).toBe("nvidia-nim");
+    expect(nimStandardRes.headers.get("X-GW-Experiment")).toBe(
+      `${nimCanary.id}:treatment`,
+    );
+
+    const nimCommercialSafeRes = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+          "X-Commercial-Safe": "true",
+        },
+        body: JSON.stringify({
+          temperature: 0,
+          messages: [{ role: "user", content: "Commercial-safe canary L1 check" }],
+        }),
+      }),
+      { NVIDIA_NIM_API_KEY: "nv_test_key" },
+    );
+    expect(nimCommercialSafeRes.status).toBe(200);
+    expect(nimCommercialSafeRes.headers.get("X-GW-Cache-Status")).toBe("MISS");
+    expect(nimCommercialSafeRes.headers.get("X-GW-Provider")).toBe("groq");
+    expect(nimCommercialSafeRes.headers.get("X-GW-Experiment")).toBeNull();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+    // Second commercial-safe request hits its own "none" cache entry cleanly
+    const nimCommercialSafeHitRes = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+          "X-Commercial-Safe": "true",
+        },
+        body: JSON.stringify({
+          temperature: 0,
+          messages: [{ role: "user", content: "Commercial-safe canary L1 check" }],
+        }),
+      }),
+      { NVIDIA_NIM_API_KEY: "nv_test_key" },
+    );
+    expect(nimCommercialSafeHitRes.status).toBe(200);
+    expect(nimCommercialSafeHitRes.headers.get("X-GW-Cache-Status")).toBe("HIT-L1");
+    expect(nimCommercialSafeHitRes.headers.get("X-GW-Provider")).toBe("cache");
+    expect(nimCommercialSafeHitRes.headers.get("X-GW-Model-Used")).toBe(
+      "openai/gpt-oss-20b",
+    );
+    expect(nimCommercialSafeHitRes.headers.get("X-GW-Experiment")).toBeNull();
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+    // Case B: OPEN circuit breaker on mistral canary drops canary + header + treatment cache key
+    await callWorker(
+      new Request(`http://gateway.local/admin/experiments/${nimCanary.id}`, {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ status: "rolled_back" }),
+      }),
+    );
+
+    const mistralCanaryRes = await callWorker(
+      new Request("http://gateway.local/admin/experiments", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          name: "Mistral Open Circuit Canary",
+          kind: "model_canary",
+          control_ref: "groq:openai/gpt-oss-20b",
+          treatment_ref: "mistral:mistral-small-latest",
+          traffic_pct: 100,
+          status: "active",
+        }),
+      }),
+    );
+    expect(mistralCanaryRes.status).toBe(201);
+    const mistralCanary = (await mistralCanaryRes.json()) as { id: string };
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    await env.DB.prepare(
+      `INSERT OR REPLACE INTO provider_health (
+         provider, circuit_state, ewma_ttft_ms, consecutive_failures,
+         cooldown_until, daily_requests, daily_tokens, quota_day, last_error_code, updated_at
+       ) VALUES ('mistral', 'OPEN', 500, 3, ?1, 0, 0, '2026-12-04', 'upstream_503', ?2)`,
+    )
+      .bind(nowSec + 300, nowSec)
+      .run();
+    clearHealthCacheForTest();
+
+    fetchSpy.mockClear();
+    const openCircuitRes = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          temperature: 0,
+          messages: [{ role: "user", content: "Open circuit canary isolation" }],
+        }),
+      }),
+    );
+    expect(openCircuitRes.status).toBe(200);
+    expect(openCircuitRes.headers.get("X-GW-Cache-Status")).toBe("MISS");
+    expect(openCircuitRes.headers.get("X-GW-Provider")).toBe("groq");
+    expect(openCircuitRes.headers.get("X-GW-Experiment")).toBeNull();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // Once circuit closes, treatment request must MISS instead of reading the OPEN-circuit fallback cache
+    await env.DB.prepare(
+      "UPDATE provider_health SET circuit_state = 'CLOSED', cooldown_until = 0 WHERE provider = 'mistral'",
+    ).run();
+    clearHealthCacheForTest();
+
+    const closedCircuitRes = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          temperature: 0,
+          messages: [{ role: "user", content: "Open circuit canary isolation" }],
+        }),
+      }),
+    );
+    expect(closedCircuitRes.status).toBe(200);
+    expect(closedCircuitRes.headers.get("X-GW-Cache-Status")).toBe("MISS");
+    expect(closedCircuitRes.headers.get("X-GW-Provider")).toBe("mistral");
+    expect(closedCircuitRes.headers.get("X-GW-Experiment")).toBe(
+      `${mistralCanary.id}:treatment`,
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("9. concurrent prompt_ab + model_canary (+ model_shadow) compose cleanly in cache keys and X-GW-Experiment without collision", async () => {
+    const { rawKey } = await createVirtualKey();
+
+    await callWorker(
+      new Request("http://gateway.local/admin/prompts", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          slug: "combo-prompt",
+          system_template: "Combo V1",
+          default_route: "auto:fastest",
+        }),
+      }),
+    );
+    await callWorker(
+      new Request("http://gateway.local/admin/prompts", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          slug: "combo-prompt",
+          system_template: "Combo V2",
+          default_route: "auto:fastest",
+        }),
+      }),
+    );
+
+    const abRes = await callWorker(
+      new Request("http://gateway.local/admin/experiments", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          name: "Combo Prompt AB",
+          kind: "prompt_ab",
+          control_ref: "combo-prompt@v1",
+          treatment_ref: "combo-prompt@v2",
+          traffic_pct: 100,
+          status: "active",
+        }),
+      }),
+    );
+    expect(abRes.status).toBe(201);
+    const abExp = (await abRes.json()) as { id: string };
+
+    const canaryRes = await callWorker(
+      new Request("http://gateway.local/admin/experiments", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          name: "Combo Canary",
+          kind: "model_canary",
+          control_ref: "groq:openai/gpt-oss-20b",
+          treatment_ref: "nvidia-nim:qwen/qwen3.5-9b",
+          traffic_pct: 100,
+          status: "active",
+        }),
+      }),
+    );
+    expect(canaryRes.status).toBe(201);
+    const canaryExp = (await canaryRes.json()) as { id: string };
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (_input, init) => {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+          model?: string;
+        };
+        return makeOpenAiJsonResponse("combo-ok", parsed.model);
+      });
+
+    // Both active: prompt_ab treatment + model_canary treatment
+    const resBothTreat = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+          "X-GW-Prompt": "combo-prompt",
+        },
+        body: JSON.stringify({
+          temperature: 0,
+          messages: [{ role: "user", content: "Concurrent experiment check" }],
+        }),
+      }),
+      { NVIDIA_NIM_API_KEY: "nv_test_key" },
+    );
+    expect(resBothTreat.status).toBe(200);
+    expect(resBothTreat.headers.get("X-GW-Cache-Status")).toBe("MISS");
+    expect(resBothTreat.headers.get("X-GW-Provider")).toBe("nvidia-nim");
+    expect(resBothTreat.headers.get("X-GW-Prompt-Version")).toBe(
+      "combo-prompt@v2",
+    );
+    expect(resBothTreat.headers.get("X-GW-Experiment")).toBe(
+      `${abExp.id}:treatment,${canaryExp.id}:treatment`,
+    );
+
+    // Repeat -> HIT-L1 with identical composed header
+    const resBothHit = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+          "X-GW-Prompt": "combo-prompt",
+        },
+        body: JSON.stringify({
+          temperature: 0,
+          messages: [{ role: "user", content: "Concurrent experiment check" }],
+        }),
+      }),
+      { NVIDIA_NIM_API_KEY: "nv_test_key" },
+    );
+    expect(resBothHit.status).toBe(200);
+    expect(resBothHit.headers.get("X-GW-Cache-Status")).toBe("HIT-L1");
+    expect(resBothHit.headers.get("X-GW-Experiment")).toBe(
+      `${abExp.id}:treatment,${canaryExp.id}:treatment`,
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // Switch canary to 0% (control) while prompt_ab stays 100% -> MUST MISS (no cache collision!)
+    await callWorker(
+      new Request(`http://gateway.local/admin/experiments/${canaryExp.id}`, {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ traffic_pct: 0 }),
+      }),
+    );
+
+    const resAbTreatCanaryCtrl = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+          "X-GW-Prompt": "combo-prompt",
+        },
+        body: JSON.stringify({
+          temperature: 0,
+          messages: [{ role: "user", content: "Concurrent experiment check" }],
+        }),
+      }),
+    );
+    expect(resAbTreatCanaryCtrl.status).toBe(200);
+    expect(resAbTreatCanaryCtrl.headers.get("X-GW-Cache-Status")).toBe("MISS");
+    expect(resAbTreatCanaryCtrl.headers.get("X-GW-Provider")).toBe("groq");
+    expect(resAbTreatCanaryCtrl.headers.get("X-GW-Experiment")).toBe(
+      `${abExp.id}:treatment,${canaryExp.id}:control`,
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+    // Pause canary and activate model_shadow -> shadow is excluded from cache key (HIT-L1 on prompt_ab-only entry after warm)
+    await callWorker(
+      new Request(`http://gateway.local/admin/experiments/${canaryExp.id}`, {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ status: "paused" }),
+      }),
+    );
+
+    const resPromptOnlyWarm = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+          "X-GW-Prompt": "combo-prompt",
+        },
+        body: JSON.stringify({
+          temperature: 0,
+          messages: [{ role: "user", content: "Concurrent experiment check" }],
+        }),
+      }),
+    );
+    expect(resPromptOnlyWarm.status).toBe(200);
+    expect(resPromptOnlyWarm.headers.get("X-GW-Cache-Status")).toBe("MISS");
+    expect(resPromptOnlyWarm.headers.get("X-GW-Experiment")).toBe(
+      `${abExp.id}:treatment`,
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+
+    const shadowRes = await callWorker(
+      new Request("http://gateway.local/admin/experiments", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          name: "Combo Shadow",
+          kind: "model_shadow",
+          control_ref: "groq:openai/gpt-oss-20b",
+          treatment_ref: "mistral:mistral-small-latest",
+          traffic_pct: 100,
+          status: "active",
+        }),
+      }),
+    );
+    expect(shadowRes.status).toBe(201);
+    const shadowExp = (await shadowRes.json()) as { id: string };
+
+    // Because model_shadow does not alter client responses, it hits the prompt_ab L1 cache
+    // while reporting both prompt_ab and model_shadow in X-GW-Experiment.
+    const resAbPlusShadowHit = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+          "X-GW-Prompt": "combo-prompt",
+        },
+        body: JSON.stringify({
+          temperature: 0,
+          messages: [{ role: "user", content: "Concurrent experiment check" }],
+        }),
+      }),
+    );
+    expect(resAbPlusShadowHit.status).toBe(200);
+    expect(resAbPlusShadowHit.headers.get("X-GW-Cache-Status")).toBe("HIT-L1");
+    expect(resAbPlusShadowHit.headers.get("X-GW-Experiment")).toBe(
+      `${abExp.id}:treatment,${shadowExp.id}:treatment`,
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+  });
 });

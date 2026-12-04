@@ -54,6 +54,9 @@ export interface ShadowCandidateSpec {
 export interface PromptAndExperimentResolution {
   prompt: ResolvedPrompt | null;
   experiment: ResolvedExperiment | null;
+  promptExperiment: ResolvedExperiment | null;
+  canaryExperiment: ResolvedExperiment | null;
+  shadowExperiment: ResolvedExperiment | null;
   effectiveBody: ChatCompletionRequest;
   canaryCandidateSpec: CanaryCandidateSpec | null;
   shadowCandidateSpec: ShadowCandidateSpec | null;
@@ -163,7 +166,9 @@ export async function resolvePromptAndExperiment(
   const activeExperiments = activeExpsResult.results ?? [];
 
   let prompt: ResolvedPrompt | null = null;
-  let experiment: ResolvedExperiment | null = null;
+  let promptExperiment: ResolvedExperiment | null = null;
+  let canaryExperiment: ResolvedExperiment | null = null;
+  let shadowExperiment: ResolvedExperiment | null = null;
   let effectiveBody = body;
   let canaryCandidateSpec: CanaryCandidateSpec | null = null;
   let shadowCandidateSpec: ShadowCandidateSpec | null = null;
@@ -179,13 +184,14 @@ export async function resolvePromptAndExperiment(
       );
       if (abExp) {
         const variant: "control" | "treatment" =
-          deterministicBucket(requestId) < Number(abExp.traffic_pct)
+          deterministicBucket(`${abExp.id}:${requestId}`) <
+          Number(abExp.traffic_pct)
             ? "treatment"
             : "control";
         const targetSpec =
           variant === "treatment" ? abExp.treatment_ref : abExp.control_ref;
         prompt = await loadPromptBySpec(env.DB, targetSpec);
-        experiment = {
+        promptExperiment = {
           id: abExp.id,
           kind: "prompt_ab",
           variant,
@@ -205,14 +211,18 @@ export async function resolvePromptAndExperiment(
   const canaryExp = activeExperiments.find((exp) => exp.kind === "model_canary");
   if (canaryExp) {
     const variant: "control" | "treatment" =
-      deterministicBucket(requestId) < Number(canaryExp.traffic_pct)
+      deterministicBucket(`${canaryExp.id}:${requestId}`) <
+      Number(canaryExp.traffic_pct)
         ? "treatment"
         : "control";
     const targetRef =
       variant === "treatment" ? canaryExp.treatment_ref : canaryExp.control_ref;
 
-    if (!experiment) {
-      experiment = {
+    if (variant === "treatment") {
+      canaryCandidateSpec = parseProviderModelRef(canaryExp.treatment_ref);
+    }
+    if (variant === "control" || canaryCandidateSpec !== null) {
+      canaryExperiment = {
         id: canaryExp.id,
         kind: "model_canary",
         variant,
@@ -220,30 +230,17 @@ export async function resolvePromptAndExperiment(
         targetRef,
       };
     }
-
-    if (variant === "treatment") {
-      canaryCandidateSpec = parseProviderModelRef(canaryExp.treatment_ref);
-    }
   }
 
   const shadowExp = activeExperiments.find((exp) => exp.kind === "model_shadow");
   if (shadowExp) {
     const variant: "control" | "treatment" =
-      deterministicBucket(requestId) < Number(shadowExp.traffic_pct)
+      deterministicBucket(`${shadowExp.id}:${requestId}`) <
+      Number(shadowExp.traffic_pct)
         ? "treatment"
         : "control";
     const targetRef =
       variant === "treatment" ? shadowExp.treatment_ref : shadowExp.control_ref;
-
-    if (!experiment) {
-      experiment = {
-        id: shadowExp.id,
-        kind: "model_shadow",
-        variant,
-        experimentVariant: `${shadowExp.id}:${variant}`,
-        targetRef,
-      };
-    }
 
     if (variant === "treatment") {
       const parsedShadow = parseProviderModelRef(shadowExp.treatment_ref);
@@ -255,11 +252,25 @@ export async function resolvePromptAndExperiment(
         };
       }
     }
+    if (variant === "control" || shadowCandidateSpec !== null) {
+      shadowExperiment = {
+        id: shadowExp.id,
+        kind: "model_shadow",
+        variant,
+        experimentVariant: `${shadowExp.id}:${variant}`,
+        targetRef,
+      };
+    }
   }
+
+  const experiment = promptExperiment ?? canaryExperiment ?? shadowExperiment;
 
   return {
     prompt,
     experiment,
+    promptExperiment,
+    canaryExperiment,
+    shadowExperiment,
     effectiveBody,
     canaryCandidateSpec,
     shadowCandidateSpec,
@@ -302,11 +313,15 @@ export function runShadowExperimentWaitUntil(
   body: ChatCompletionRequest,
   prompt: ResolvedPrompt | null,
   shadowSpec: ShadowCandidateSpec,
+  commercialSafe = false,
 ): void {
   if (auth.privacyMode === "strict") {
     return;
   }
-  if (auth.tenantPlan === "pro" && shadowSpec.provider === "nvidia-nim") {
+  if (
+    (commercialSafe || auth.tenantPlan === "pro") &&
+    shadowSpec.provider === "nvidia-nim"
+  ) {
     return;
   }
   if (!isProviderConfigured(shadowSpec.provider, env, true)) {
@@ -321,6 +336,7 @@ export function runShadowExperimentWaitUntil(
   const shadowBody: ChatCompletionRequest = {
     ...body,
     stream: false,
+    stream_options: undefined,
   };
 
   ctx.waitUntil(

@@ -161,5 +161,12 @@ Append-only log. Format mỗi mục: ngày, phân loại (`SUCCESS` / `WARNING` 
 - **Why:** Whole-branch cross-layer review caught subtle edge cases in feedback data integrity, strict-privacy `429` telemetry, Grafana query validity, and `[assets]` exact-path routing.
 - **Next time:** Re-deploy Cloudflare staging from the main session after final review so live staging reflects these post-audit fixes.
 
+## 2026-12-04 SUCCESS: M3 3-agent parallel adversarial audit & full hardening pass (`133/133` Worker, `56/56` Rust, `6/6` UI, `36/36` Python, live Staging `da486aa1-9191-4c45-965a-f2c74a9c4e4f`)
+
+- **What happened:** After merging `feat/m3-flywheel-qlora-quant-llmops` to `main`, 3 parallel `Pro` auditors surfaced 3 Critical (`urllib` redirect `Authorization` leaks/unbounded reads, `fp16` quantization gate bypass, CF BYO-LoRA 2-step upload/safetensors bounds), 11 Important (`model_shadow` unbounded fetch, `sessionId`/`modelUsed` strict-privacy leaks, `PATCH` TOCTOU & lifecycle skips, cron deleting `dpo_pref`, failover metric attribution, Grafana 100%-failure empty vector & `BYPASS` TTFT, Rust↔Edge VN PII parity, `gw-cli eval` `1200ms` parity, diacritic/wrapped leakage + dataset/DPO ref policy, `modal_vllm.py` `@modal.concurrent` & `--structured-outputs-config.backend`), and Minor findings—all fixed across 3 disjoint implementers (`ad411cd`), re-verified offline (`6/6` UI, `133/133` Worker, `56/56` Rust, `36/36` Python, `eval/SHA256SUMS` OK), and live-deployed to Cloudflare Staging (`da486aa1-9191-4c45-965a-f2c74a9c4e4f`) with `_headers` security headers (`X-Frame-Options: DENY`), `/admin`/`/v1` `401`, and `/mcp/`/`/sse/`/`/health/` `404` Worker routing verified live.
+- **Why:** Cross-stack adversarial audits expose subtle boundary drifts (such as Python `urllib` forwarding `Bearer` tokens across 30x redirects, DPO `disable_adapter()` referencing pre-SFT base weights, `14d` SQL retention missing `AND split = 'unassigned'`, and Grafana empty-vector division) that unit tests in isolation miss.
+- **Next time:** Keep Edge `redact.ts` and Rust `gw-core::pii` synchronized via shared test cases, enforce `no-redirect` + byte-capped HTTP clients in every Python script too, and never exempt baseline variants from schema/error gates in benchmarks.
+
+
 
 

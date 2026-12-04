@@ -178,7 +178,7 @@ function resolveDefaultRouteMode(rawDefault: string | undefined): RouteMode {
 }
 
 /**
- * Resolves routing precedence (X-GW-Route > body.model > DEFAULT_ROUTE_MODE),
+ * Resolves routing precedence (X-GW-Route > body.model > promptDefaultRoute > DEFAULT_ROUTE_MODE),
  * enforces key allowedRoutes, and computes hard filter inputs.
  */
 export function resolveRoutingContext(
@@ -186,6 +186,7 @@ export function resolveRoutingContext(
   body: ChatCompletionRequest,
   auth: AuthContext,
   env: Env,
+  promptDefaultRoute?: string,
 ): RoutingContext {
   if (body.model !== undefined && typeof body.model !== "string") {
     throw new GatewayError(
@@ -232,6 +233,8 @@ export function resolveRoutingContext(
     routeMode = "explicit";
     explicitProvider = parsed.provider;
     explicitModel = parsed.model;
+  } else if (nonEmpty(promptDefaultRoute) !== null) {
+    routeMode = resolveDefaultRouteMode(promptDefaultRoute);
   } else {
     routeMode = resolveDefaultRouteMode(env.DEFAULT_ROUTE_MODE);
   }
@@ -343,7 +346,7 @@ export function defaultModelForProvider(
   }
 }
 
-function isProviderEligible(
+export function isProviderEligible(
   provider: ProviderId,
   ctx: RoutingContext,
   healthMap: Map<ProviderId, ProviderHealthRow>,

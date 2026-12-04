@@ -170,3 +170,29 @@ export interface StoreExactCacheInput {
   expiresAt?: number;
   responseFormat?: unknown;
 }
+
+export interface ResolvedPrompt {
+  id: string;
+  slug: string;
+  version: number;
+  promptRef: string;
+  systemTemplate: string;
+  jsonSchema: Record<string, unknown> | null;
+  defaultRoute: RouteMode;
+}
+
+export type ExperimentKind = "prompt_ab" | "model_canary" | "model_shadow";
+export type ExperimentStatus =
+  | "draft"
+  | "active"
+  | "paused"
+  | "promoted"
+  | "rolled_back";
+
+export interface ResolvedExperiment {
+  id: string;
+  kind: ExperimentKind;
+  variant: "control" | "treatment";
+  experimentVariant: string;
+  targetRef: string;
+}

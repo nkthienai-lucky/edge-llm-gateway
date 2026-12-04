@@ -3,6 +3,10 @@ import {
   handleAdminCachePurge,
 } from "./admin-cache";
 import { handleAdminKeys } from "./admin-keys";
+import {
+  handleAdminExperiments,
+  handleAdminPrompts,
+} from "./admin-prompts";
 import { verifyAdminAuth, verifyVirtualKey } from "./auth";
 import {
   handleAdminLogs,
@@ -118,6 +122,19 @@ export default {
             );
           }
           const res = await handleAdminCachePurge(req, env);
+          return withRequestId(res, requestId);
+        }
+
+        if (pathname === "/admin/prompts") {
+          const res = await handleAdminPrompts(req, env, url);
+          return withRequestId(res, requestId);
+        }
+
+        if (
+          pathname === "/admin/experiments" ||
+          pathname.startsWith("/admin/experiments/")
+        ) {
+          const res = await handleAdminExperiments(req, env, url, pathname);
           return withRequestId(res, requestId);
         }
 

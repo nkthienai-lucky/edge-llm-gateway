@@ -8,10 +8,15 @@ import {
 import { canonicalCacheKey } from "./canonical";
 import { ALL_PROVIDER_IDS, loadProviderHealth } from "./circuit-breaker";
 import { GatewayError, parseJsonBody } from "./errors";
+import {
+  resolvePromptAndExperiment,
+  runShadowExperimentWaitUntil,
+} from "./experiments";
 import { checkAndIncrementRateLimit, estimateInputTokens } from "./ratelimit";
 import {
   defaultModelForProvider,
   isProviderConfigured,
+  isProviderEligible,
   resolveRoutingContext,
   selectCandidates,
 } from "./router";
@@ -211,18 +216,37 @@ export async function executeChatPipeline(
   const estTokens = estimateInputTokens(rawBody);
   await checkAndIncrementRateLimit(env.DB, auth, estTokens, nowSec);
 
-  const routingCtx = resolveRoutingContext(req, rawBody, auth, env);
+  const resolved = await resolvePromptAndExperiment(req, rawBody, env, requestId);
+  const effectiveBody = resolved.effectiveBody;
+  const promptDefaultRoute =
+    pipelineOpts?.promptDefaultRoute ?? resolved.prompt?.defaultRoute;
+  const routingCtx = resolveRoutingContext(
+    req,
+    effectiveBody,
+    auth,
+    env,
+    promptDefaultRoute,
+  );
   const routeMode = routingCtx.routeMode;
   const modelGroup =
     routeMode === "explicit"
       ? `explicit:${routingCtx.explicitProvider}:${routingCtx.explicitModel}`
       : routeMode;
-  const promptRef = pipelineOpts?.promptRef ?? null;
-  const experimentRef = pipelineOpts?.experimentRef ?? null;
-  const experimentVariant = pipelineOpts?.experimentVariant ?? "none";
+  const promptRef =
+    pipelineOpts?.promptRef !== undefined
+      ? pipelineOpts.promptRef
+      : (resolved.prompt?.promptRef ?? null);
+  const experimentRef =
+    pipelineOpts?.experimentRef !== undefined
+      ? pipelineOpts.experimentRef
+      : (resolved.experiment?.experimentVariant ?? null);
+  const experimentVariant =
+    pipelineOpts?.experimentVariant ??
+    resolved.experiment?.experimentVariant ??
+    "none";
 
   const schemaHash = await computeSchemaHash(
-    extractJsonSchemaFromResponseFormat(rawBody.response_format),
+    extractJsonSchemaFromResponseFormat(effectiveBody.response_format),
   );
   const exactCacheKey = await canonicalCacheKey({
     tenant_scope: auth.tenantId,
@@ -230,19 +254,23 @@ export async function executeChatPipeline(
     model_group: modelGroup,
     prompt_ref: promptRef,
     experiment_variant: experimentVariant,
-    temperature: rawBody.temperature ?? null,
-    max_tokens: rawBody.max_tokens ?? null,
-    response_format: rawBody.response_format ?? null,
-    tools: rawBody.tools ?? null,
-    tool_choice: rawBody.tool_choice ?? null,
-    messages: rawBody.messages,
+    temperature: effectiveBody.temperature ?? null,
+    max_tokens: effectiveBody.max_tokens ?? null,
+    response_format: effectiveBody.response_format ?? null,
+    tools: effectiveBody.tools ?? null,
+    tool_choice: effectiveBody.tool_choice ?? null,
+    messages: effectiveBody.messages,
   });
 
-  const cacheDecision = evaluateCacheability(req, rawBody, auth);
-  const isStream = Boolean(rawBody.stream);
-  const semanticEligible = isSemanticCacheEligible(rawBody, cacheDecision, env);
+  const cacheDecision = evaluateCacheability(req, effectiveBody, auth);
+  const isStream = Boolean(effectiveBody.stream);
+  const semanticEligible = isSemanticCacheEligible(
+    effectiveBody,
+    cacheDecision,
+    env,
+  );
   const semanticQueryText = semanticEligible
-    ? extractSingleTurnSemanticText(rawBody)
+    ? extractSingleTurnSemanticText(effectiveBody)
     : null;
 
   if (cacheDecision.allowRead) {
@@ -355,12 +383,32 @@ export async function executeChatPipeline(
   try {
     const healthMap = await loadProviderHealth(env.DB, nowSec);
     let candidates = selectCandidates(routingCtx, healthMap, env, nowSec);
-    if (pipelineOpts?.canaryOverrideCandidate) {
-      const override = pipelineOpts.canaryOverrideCandidate;
+    const canaryCandidate: ProviderCandidate | undefined =
+      pipelineOpts?.canaryOverrideCandidate ??
+      (resolved.canaryCandidateSpec
+        ? {
+            provider: resolved.canaryCandidateSpec.provider,
+            model: resolved.canaryCandidateSpec.model,
+            score: 0,
+          }
+        : undefined);
+    if (
+      canaryCandidate &&
+      isProviderEligible(
+        canaryCandidate.provider,
+        routingCtx,
+        healthMap,
+        env,
+        nowSec,
+        true,
+      )
+    ) {
       candidates = [
-        override,
+        canaryCandidate,
         ...candidates.filter(
-          (c) => c.provider !== override.provider || c.model !== override.model,
+          (c) =>
+            c.provider !== canaryCandidate.provider ||
+            c.model !== canaryCandidate.model,
         ),
       ];
     }
@@ -398,7 +446,7 @@ export async function executeChatPipeline(
                   completionTokens: info.completionTokens,
                   nowSec,
                   expiresAt,
-                  responseFormat: rawBody.response_format,
+                  responseFormat: effectiveBody.response_format,
                 });
                 if (
                   stored &&
@@ -426,7 +474,7 @@ export async function executeChatPipeline(
         }
       : undefined;
 
-    const res = await executeWithFailover(candidates, rawBody, env, {
+    const res = await executeWithFailover(candidates, effectiveBody, env, {
       ttftTimeoutMs,
       idleChunkTimeoutMs,
       requestId,
@@ -437,6 +485,20 @@ export async function executeChatPipeline(
       onComplete: scheduleTelemetry,
       onCacheableCompletion,
     });
+    if (
+      resolved.shadowCandidateSpec &&
+      routingCtx.privacyMode !== "strict"
+    ) {
+      runShadowExperimentWaitUntil(
+        ctx,
+        env,
+        auth,
+        requestId,
+        effectiveBody,
+        resolved.prompt,
+        resolved.shadowCandidateSpec,
+      );
+    }
     return attachExperimentAndPromptHeaders(res, promptRef, experimentRef);
   } catch (err) {
     const isFailoverErr = err instanceof GatewayFailoverError;

@@ -17,7 +17,7 @@ Core M1 edge gateway plus all M2 capabilities (`worker/` L1/L2 cache, embeddings
 - **Rust Workspace (`crates/`):**
   - `gw-core`: NFC + deterministic JSON canonical cache key SHA-256 (`test-vectors/canonical-cache-vectors.json` parity with `worker/src/canonical.ts`) and Vietnamese-safe PII scrubber.
   - `gw-cli`: Pure-`rustls` CLI (`health`, `key create`, `prompt push`, `prompt list`, `cache purge`, `mcp-smoke`, `burst-test`) with zero `openssl-sys` or `native-tls` dependencies in `Cargo.lock`.
-  - `gw-local`: Offline-capable native Rust Axum gateway server backed by bundled SQLite (`LOCAL_MOCK_UPSTREAM`, Ollama, or `llama-server`), supporting `/health`, `/v1/models`, `/v1/chat/completions` (JSON + SSE + L1 exact cache), `/v1/embeddings`, `/mcp`, and `/admin/*` with atomic SQLite rate limiting.
+  - `gw-local`: Offline-capable native Rust Axum gateway server backed by bundled SQLite (`LOCAL_MOCK_UPSTREAM`, Ollama, or `llama-server`), supporting `/health`, `/v1/models`, `/v1/chat/completions` (JSON + SSE + L1 exact cache), `/mcp` (`GET /mcp` -> `405`, `GET /sse` -> `410`), and `/admin/{keys,keys/:id,overview,logs,prompts,cache/purge}` with atomic SQLite rate limiting.
 
 ## Verified Measurements & Test Results (Checked 2026-12-04)
 

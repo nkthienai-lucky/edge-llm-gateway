@@ -105,7 +105,7 @@ edge-llm-gateway/
 - **Data Plane (`/v1/*` & `/mcp`, yêu cầu Virtual Key + atomic rate limit):**
   - `GET /health` — Kiểm tra trạng thái gateway (`200 { status: "ok" }`, không cần key).
   - `GET /v1/models` — Danh sách model khả dụng và trạng thái health.
-  - `POST /v1/chat/completions` — OpenAI-compatible chat/SSE streaming, 2-tier L1/L2 cache, `X-GW-Prompt` / `X-GW-Experiment` A/B & Canary, `json_schema` validation.
+  - `POST /v1/chat/completions` — OpenAI-compatible chat/SSE streaming, 2-tier L1/L2 cache, request header `X-GW-Prompt` (với response headers `X-GW-Prompt-Version`, `X-GW-Experiment`, `X-GW-Cache-Status`), `json_schema` validation.
   - `POST /v1/embeddings` — OpenAI-compatible embeddings qua Workers AI `@cf/qwen/qwen3-embedding-0.6b` (`1024d`, fallback `@cf/baai/bge-m3`).
   - `POST /mcp` — Stateless Streamable HTTP MCP (JSON-RPC 2.0: `initialize`, `tools/list`, `tools/call` với `gateway_complete`, `gateway_extract_json`, `gateway_provider_status`, `gateway_eval_prompt`; `GET /sse` trả `410 Gone`).
 - **Control Plane (`/admin/*`, yêu cầu `ADMIN_TOKEN`):**

@@ -1,0 +1,366 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": { "type": "grafana", "uid": "-- Grafana --" },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Edge LLM Gateway LLMOps observability dashboard (OTLP metrics/traces/logs from worker/src/llmops.ts, SLIs/SLOs from docs/07-LLMOPS-MONITORING-AND-CICD.md)",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "id": 100,
+      "title": "1. Throughput & Availability",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "description": "Requests per second grouped by gw_route (auto:fastest, auto:smart, auto:quota, auto:distilled, explicit).",
+      "fieldConfig": {
+        "defaults": { "unit": "reqps" },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 1 },
+      "id": 101,
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true }
+      },
+      "targets": [
+        {
+          "expr": "sum by (gw_route) (rate(gw_requests_total[5m]))",
+          "legendFormat": "{{gw_route}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Throughput (Req/s) by Route",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "description": "SLO: Gateway Availability (non-5xx / total) >= 99.5% over 7d. Alert when 5xx error rate > 2% for 5m.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 0.02 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 1 },
+      "id": 102,
+      "targets": [
+        {
+          "expr": "sum(rate(gw_requests_total{http_status_code=~\"2..\"}[5m])) / clamp_min(sum(rate(gw_requests_total[5m])), 1e-9)",
+          "legendFormat": "2xx %",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rate(gw_requests_total{http_status_code=\"429\"}[5m])) / clamp_min(sum(rate(gw_requests_total[5m])), 1e-9)",
+          "legendFormat": "429 %",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(rate(gw_requests_total{http_status_code=~\"5..\"}[5m])) / clamp_min(sum(rate(gw_requests_total[5m])), 1e-9)",
+          "legendFormat": "5xx Error % (alert > 2%)",
+          "refId": "C"
+        }
+      ],
+      "title": "Availability & Status Mix (2xx / 429 / 5xx)",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 9 },
+      "id": 200,
+      "title": "2. Latency Breakdown",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "description": "SLO: Auto-Fastest TTFT P50 < 450 ms, P95 < 1200 ms. Alert: P95 > 2500 ms for 10m.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 1200 },
+              { "color": "red", "value": 2500 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 16, "x": 0, "y": 10 },
+      "id": 201,
+      "targets": [
+        {
+          "expr": "quantile_over_time(0.50, gw_ttft_ms{gw_cache_status=\"MISS\"}[5m]) by (gw_provider)",
+          "legendFormat": "P50 {{gw_provider}}",
+          "refId": "A"
+        },
+        {
+          "expr": "quantile_over_time(0.95, gw_ttft_ms{gw_cache_status=\"MISS\"}[10m]) by (gw_provider)",
+          "legendFormat": "P95 {{gw_provider}} (SLO < 1200ms, Alert > 2500ms)",
+          "refId": "B"
+        },
+        {
+          "expr": "quantile_over_time(0.99, gw_ttft_ms{gw_cache_status=\"MISS\"}[10m]) by (gw_provider)",
+          "legendFormat": "P99 {{gw_provider}}",
+          "refId": "C"
+        }
+      ],
+      "title": "TTFT Latency (P50 / P95 / P99) by Provider (gw_ttft_ms)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "description": "SLO: Cache Hit Latency P95 < 80 ms (Alert > 200 ms); Edge CPU Time Median < 5 ms, Max < 9 ms (Alert P90 >= 8 ms).",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 80 },
+              { "color": "red", "value": 200 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 10 },
+      "id": 202,
+      "targets": [
+        {
+          "expr": "quantile_over_time(0.95, gw_ttft_ms{gw_cache_status=~\"HIT-L1|HIT-L2\"}[5m]) by (gw_cache_status)",
+          "legendFormat": "Cache Hit P95 {{gw_cache_status}} (SLO < 80ms)",
+          "refId": "A"
+        },
+        {
+          "expr": "quantile_over_time(0.90, gw_worker_cpu_ms[5m])",
+          "legendFormat": "Worker CPU P90 (Alert >= 8ms)",
+          "refId": "B"
+        }
+      ],
+      "title": "Cache Hit P95 Latency & Worker CPU P90",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 18 },
+      "id": 300,
+      "title": "3. Cache Efficiency",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "description": "L1 Exact Cache (HIT-L1) vs L2 Semantic Cache (HIT-L2) vs MISS ratios from gw_cache_hits_total & gw_requests_total.",
+      "fieldConfig": {
+        "defaults": { "unit": "percentunit", "min": 0, "max": 1 },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 19 },
+      "id": 301,
+      "targets": [
+        {
+          "expr": "sum(rate(gw_cache_hits_total{gw_cache_status=\"HIT-L1\"}[5m])) / clamp_min(sum(rate(gw_requests_total[5m])), 1e-9)",
+          "legendFormat": "HIT-L1 Ratio",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rate(gw_cache_hits_total{gw_cache_status=\"HIT-L2\"}[5m])) / clamp_min(sum(rate(gw_requests_total[5m])), 1e-9)",
+          "legendFormat": "HIT-L2 Ratio",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(rate(gw_requests_total{gw_cache_status=\"MISS\"}[5m])) / clamp_min(sum(rate(gw_requests_total[5m])), 1e-9)",
+          "legendFormat": "MISS Ratio",
+          "refId": "C"
+        }
+      ],
+      "title": "Cache Hit Efficiency (L1 vs L2 vs MISS)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "description": "Total cache hits (L1 + L2) and estimated token/cost savings.",
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 19 },
+      "id": 302,
+      "targets": [
+        {
+          "expr": "sum by (gw_cache_status) (increase(gw_cache_hits_total[24h]))",
+          "legendFormat": "24h Hits {{gw_cache_status}}",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(increase(gw_cache_hits_total[24h])) * 512",
+          "legendFormat": "Est. Tokens Saved (24h)",
+          "refId": "B"
+        }
+      ],
+      "title": "Cache Hits & Estimated Tokens Saved (24h)",
+      "type": "stat"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 27 },
+      "id": 400,
+      "title": "4. Resilience & Quotas",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "description": "Provider failovers (gw_provider_failovers_total) and rate-limit 429 rejections (gw_rate_limit_429_total).",
+      "fieldConfig": {
+        "defaults": { "unit": "short" },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 28 },
+      "id": 401,
+      "targets": [
+        {
+          "expr": "sum by (gw_provider) (increase(gw_provider_failovers_total[5m]))",
+          "legendFormat": "Failovers {{gw_provider}}",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (gw_route) (increase(gw_rate_limit_429_total[5m]))",
+          "legendFormat": "429s {{gw_route}}",
+          "refId": "B"
+        }
+      ],
+      "title": "Provider Failovers & 429 Rate Limits",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "loki", "uid": "${DS_LOKI}" },
+      "description": "Circuit breaker transitions (0=CLOSED, 1=HALF_OPEN, 2=OPEN) and daily quota headroom (SLO < 80%, Alert > 85% auto-shift).",
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 1 },
+              { "color": "red", "value": 2 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 28 },
+      "id": 402,
+      "targets": [
+        {
+          "expr": "sum by (provider) (count_over_time({service_name=\"edge-llm-gateway\"} |= \"failover_count\" | json [5m]))",
+          "legendFormat": "Failover Events {{provider}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Circuit Breaker & Quota Pressure Events (Loki OTLP)",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 36 },
+      "id": 500,
+      "title": "5. Canary / Quality",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "description": "SLO: Student JSON Schema Pass Rate >= 95.0%. Alert & Canary Rollback if < 92.0%.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 0.92 },
+              { "color": "green", "value": 0.95 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 37 },
+      "id": 501,
+      "targets": [
+        {
+          "expr": "sum by (gw_provider) (rate(gw_requests_total{gw_route=~\"auto:distilled|explicit\",http_status_code=\"200\"}[15m])) / clamp_min(sum by (gw_provider) (rate(gw_requests_total{gw_route=~\"auto:distilled|explicit\"}[15m])), 1e-9)",
+          "legendFormat": "Student Success / Schema Gate ({{gw_provider}})",
+          "refId": "A"
+        }
+      ],
+      "title": "Canary / Student Pass Rate (SLO >= 95%, Rollback < 92%)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "loki", "uid": "${DS_LOKI}" },
+      "description": "Teacher vs Student SLM quality signals (schema_pass_rate, judge_score) and error_code breakdown from sanitized OTLP logs.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 37 },
+      "id": 502,
+      "targets": [
+        {
+          "expr": "{service_name=\"edge-llm-gateway\"} | json | line_format \"{{.route}} {{.provider}}:{{.model}} status={{.status_code}} ttft={{.ttft_ms}}ms\"",
+          "refId": "A"
+        }
+      ],
+      "title": "Teacher vs Student Quality & Structured Log Stream",
+      "type": "logs"
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": ["edge-llm-gateway", "llmops", "otlp", "cloudflare-workers"],
+  "templating": {
+    "list": [
+      {
+        "name": "DS_PROMETHEUS",
+        "query": "prometheus",
+        "type": "datasource"
+      },
+      {
+        "name": "DS_LOKI",
+        "query": "loki",
+        "type": "datasource"
+      }
+    ]
+  },
+  "time": { "from": "now-6h", "to": "now" },
+  "timepicker": {},
+  "timezone": "utc",
+  "title": "Edge LLM Gateway — LLMOps & SLOs",
+  "uid": "edge-llm-gateway-llmops",
+  "version": 1
+}

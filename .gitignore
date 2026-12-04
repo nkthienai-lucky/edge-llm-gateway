@@ -23,6 +23,7 @@ node_modules/
 dist/
 .wrangler/
 .vitest-cache/
+.vite/
 
 # Python / Training artifacts
 .venv/

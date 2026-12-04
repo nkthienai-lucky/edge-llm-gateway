@@ -7,6 +7,12 @@
   // from leaking provider API keys. Inherited by staging and production environments.
   "compatibility_flags": ["fetch_redirect_error"],
   // LOCAL DEV placeholders only; real deploys target `--env staging` or `--env production`.
+  "assets": {
+    "directory": "../ui/dist",
+    "binding": "ASSETS",
+    "run_worker_first": ["/v1/*", "/mcp", "/sse", "/admin/*", "/health"],
+    "not_found_handling": "single-page-application"
+  },
   "ai": { "binding": "AI" },
   "vectorize": [{ "binding": "VEC", "index_name": "gw-semantic-cache" }],
   "d1_databases": [

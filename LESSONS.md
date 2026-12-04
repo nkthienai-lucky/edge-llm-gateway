@@ -167,6 +167,12 @@ Append-only log. Format mỗi mục: ngày, phân loại (`SUCCESS` / `WARNING` 
 - **Why:** Cross-stack adversarial audits expose subtle boundary drifts (such as Python `urllib` forwarding `Bearer` tokens across 30x redirects, DPO `disable_adapter()` referencing pre-SFT base weights, `14d` SQL retention missing `AND split = 'unassigned'`, and Grafana empty-vector division) that unit tests in isolation miss.
 - **Next time:** Keep Edge `redact.ts` and Rust `gw-core::pii` synchronized via shared test cases, enforce `no-redirect` + byte-capped HTTP clients in every Python script too, and never exempt baseline variants from schema/error gates in benchmarks.
 
+## 2026-12-04 SUCCESS & NOTE: M4 CI/CD, Load Testing, Production Provisioning & Live Staging Drills (`a8d2a37`)
+
+- **What happened:** Implemented M4 (`gw-cli` `prompt rollback`, `experiment rollback`, `load-test`; `ops/k6-load.js`, `ops/grafana-alerts.yaml`, `ops/runbook-drills.sh`, `ops/provision-prod.sh`, `ops/test_ops_artifacts.py`; `.github/workflows/{ci,deploy}.yml`; `docs/08` updates), passed all 5 offline suites (`6/6` UI, `133/133` Worker, `68/68` Rust, `45/45` Python + ops, `eval/SHA256SUMS` OK), and executed live drills on Staging (`f4e06cd0-000d-4278-864e-442861e26dc8`): `ops/runbook-drills.sh` passed RB-01 (`10/25` ok, `15` `429`), RB-03 purge, RB-04 rollback in `1,617 ms` (`< 30s`), and RB-05 `401` revocation; `gw-cli load-test` passed `10 VUs x 40 reqs` (`40/40`, `0` Error `1102`, P95 `850.55 ms`, `21.21 RPS`) + `4 VUs x 8 reqs` `cache-only` (`4` `HIT-L1` / `4` `MISS`). Also observed Python `urllib` default `User-Agent` triggering HTTP `403` against Cloudflare edge and Vectorize L2 paraphrase returning `MISS` at `75s` (even though `cache purge --vectorize` cleared `purged_vectors=2`).
+- **Why:** Cloudflare bot protection may challenge `Python-urllib` user agents without an explicit `User-Agent`, and Vectorize async indexing / `0.96` cosine threshold can keep close Vietnamese paraphrases at `MISS` within `75s`.
+- **Next time:** Always send an explicit client `User-Agent` in Python HTTP smoke scripts targeting Cloudflare Workers, run `ops/provision-prod.sh --apply` before enabling `deploy_production=true` in GitHub Actions, and wait `>= 120s` (or log raw cosine score in staging debug runs) when testing L2 Vectorize `HIT-L2`.
+
 
 
 

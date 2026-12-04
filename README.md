@@ -90,16 +90,16 @@ edge-llm-gateway/
 │       ├── admin-cache.ts               #   [M2] POST /admin/cache/purge & chunked Vectorize purge
 │       ├── admin-flywheel.ts            #   [M3] /admin/flywheel/*, /admin/feedback & /admin/models* promotion gate
 │       └── mcp.ts                       #   [M2] Stateless Streamable HTTP JSON-RPC 2.0 POST /mcp
-├── crates/                              # [M1-M3] Rust Workspace (pure rustls, zero openssl-sys)
+├── crates/                              # [M1-M4] Rust Workspace (pure rustls, zero openssl-sys)
 │   ├── gw-core/                         #   [M1] Canonical NFC/JSON hash, VN-safe PII scrub
-│   ├── gw-cli/                          #   [M1-M3] health, key, prompt, cache, mcp-smoke, burst-test, eval, flywheel, model
+│   ├── gw-cli/                          #   [M1-M4] health, key, prompt, experiment, cache, mcp-smoke, burst-test, eval, flywheel, model, load-test
 │   └── gw-local/                        #   [M2] Local native Axum server (SQLite + Ollama/llama-server/mock)
 ├── eval/                                # [M3] Frozen bilingual VN/EN datasets (`dev.jsonl`, `held_out.jsonl`, `baseline.json`, `SHA256SUMS`)
 ├── training/                            # [M3] Python `gw_train` under `training/src/gw_train/` (`common.py`, `synth_teacher.py`, `train_qlora_local.py`, `train_modal_bf16_dpo.py`, `quant_benchmark.py`)
 ├── serving/                             # [M3] Python `gw-serving` (`modal_vllm.py` for vLLM V1+XGrammar+Snapshots, `cf_byo_lora_upload.py`)
 ├── ui/                                  # [M3] Admin Console (React 19 + Vite + TypeScript, served via Wrangler `[assets]` -> `ui/dist`)
-├── ops/                                 # [M3-M4] `grafana-dashboard.json` (alerts & k6 scripts M4 Planned)
-└── .github/workflows/                   # [M4 Planned] CI/CD + Eval Regression Gate
+├── ops/                                 # [M3-M4] `grafana-dashboard.json`, `grafana-alerts.yaml`, `k6-load.js`, `runbook-drills.sh`, `provision-prod.sh`
+└── .github/workflows/                   # [M4] CI/CD (`ci.yml`, `deploy.yml` with Eval Regression & Burst Gate)
 ```
 
 ### API Endpoints & `gw-cli` Commands (M1–M3)
@@ -123,12 +123,15 @@ edge-llm-gateway/
 - **Rust CLI (`gw-cli`) & Local Server (`gw-local`):**
   - Biến môi trường `gw-cli`: `GATEWAY_URL`, `GATEWAY_ADMIN_TOKEN`, `GATEWAY_API_KEY`.
   - Lệnh M1–M2: `health`, `key create`, `prompt push`, `prompt list`, `cache purge`, `mcp-smoke`, `burst-test`.
-  - Lệnh M3 (`gw-cli`):
+  - Lệnh M3–M4 (`gw-cli`):
     - `eval --dataset <PATH> [--limit N] [--route auto:quota] [--baseline eval/baseline.json] [--min-schema-pass 0.95] [--max-p95-multiplier 1.0] [--min-f1-ratio 0.90] [--out-metrics PATH]`
     - `flywheel export --out <PATH> [--min-score 0.85] [--allow-unscored] [--task-type TYPE] [--split SPLIT] [--limit 500]`
     - `flywheel score --input <PATH> --out <PATH> [--teacher-url URL] [--teacher-api-key KEY] [--teacher-model MODEL] [--push-to-gateway]`
     - `model register --id ID --base-model MODEL --method METHOD --quantization QUANT --serving-target TARGET --artifact-uri URI --artifact-sha256 HEX --eval-dataset-sha256 HEX --schema-pass-rate F --field-f1 F --abstention-accuracy F --p95-ttft-ms MS [--teacher-field-f1 F]`
     - `model promote --id ID --target <candidate|canary|active|archived> [--baseline eval/baseline.json] [--teacher-field-f1 F]`
+    - `prompt rollback <SLUG> --to <vN|N>` — Kích hoạt lại phiên bản ổn định trước rồi tắt các phiên bản active khác cùng slug.
+    - `experiment rollback <ID>` — Chuyển experiment sang `rolled_back` (`traffic_pct = 0`).
+    - `load-test [--mode mixed|cache-only|health-models] [--vus 10] [--requests 40] [--route auto:fastest] [--max-error-rate 0.02] [--max-p95-ms MS] [--fail-on-1102 true]` — Load test Rust thuần `rustls` kiểm tra `0` lỗi CPU `1102` và phân bổ L1/L2 cache.
   - Server offline `gw-local`: chạy trên SQLite cục bộ + `llama-server` / Ollama hoặc `LOCAL_MOCK_UPSTREAM=true` (`LISTEN_ADDR`, `LOCAL_SQLITE_PATH`, `LOCAL_LLM_BASE_URL`, `LOCAL_LLM_MODEL`, `ADMIN_TOKEN`/`GATEWAY_ADMIN_TOKEN`, `KEY_PEPPER`, `INTERNAL_TOKEN`, `MAX_REQUEST_BYTES`).
 
 ---

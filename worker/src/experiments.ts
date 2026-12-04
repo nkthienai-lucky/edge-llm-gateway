@@ -1,4 +1,5 @@
 import { ALL_PROVIDER_IDS } from "./circuit-breaker";
+import { redactPiiText } from "./redact";
 import {
   applyPromptToBody,
   loadPromptBySpec,
@@ -75,6 +76,9 @@ export function deterministicBucket(seed: string): number {
   return (hash >>> 0) % 100;
 }
 
+const MAX_REDACT_DEPTH = 32;
+const SAFE_HEADER_TOKEN_RE = /^[\x21-\x7E]+$/;
+
 /**
  * Parses `<provider>:<model>` references used in `model_canary` / `model_shadow`
  * experiment definitions. Returns `null` when invalid.
@@ -83,6 +87,9 @@ export function parseProviderModelRef(
   ref: string,
 ): { provider: ProviderId; model: string } | null {
   const trimmed = ref.trim();
+  if (!SAFE_HEADER_TOKEN_RE.test(trimmed)) {
+    return null;
+  }
   const colonIdx = trimmed.indexOf(":");
   if (colonIdx <= 0) {
     return null;
@@ -99,30 +106,23 @@ export function parseProviderModelRef(
 }
 
 function redactPiiString(text: string): string {
-  return text
-    .replace(/\bBearer\s+[A-Za-z0-9._-]{8,}\b/gi, "Bearer [REDACTED]")
-    .replace(/\b(?:gw_live|sk|gsk|pk)_[A-Za-z0-9_-]{6,}\b/g, "[REDACTED_KEY]")
-    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_KEY]")
-    .replace(
-      /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g,
-      "[REDACTED_EMAIL]",
-    )
-    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, "[REDACTED_IP]")
-    .replace(/(?:\+84|0)\d{8,10}\b/g, "[REDACTED_PHONE]")
-    .replace(/\b\d{9,16}\b/g, "[REDACTED_NUM]");
+  return redactPiiText(text);
 }
 
-function redactContentValue(value: unknown): unknown {
+function redactContentValue(value: unknown, depth = 0): unknown {
+  if (depth > MAX_REDACT_DEPTH) {
+    return "[REDACTED_DEPTH]";
+  }
   if (typeof value === "string") {
     return redactPiiString(value);
   }
   if (Array.isArray(value)) {
-    return value.map((item) => redactContentValue(item));
+    return value.map((item) => redactContentValue(item, depth + 1));
   }
   if (typeof value === "object" && value !== null) {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = redactContentValue(v);
+      out[k] = redactContentValue(v, depth + 1);
     }
     return out;
   }

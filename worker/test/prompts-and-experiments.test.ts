@@ -5,7 +5,10 @@ import {
 } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearHealthCacheForTest } from "../src/circuit-breaker";
-import { deterministicBucket } from "../src/experiments";
+import {
+  deterministicBucket,
+  runShadowExperimentWaitUntil,
+} from "../src/experiments";
 import worker from "../src/index";
 import { applyPromptToBody, loadPromptBySpec } from "../src/prompts";
 import type { ChatCompletionRequest, Env, ResolvedPrompt } from "../src/types";
@@ -1501,5 +1504,273 @@ describe("Task 4: Prompt Registry, A/B & Canary Experiments & Runtime Resolution
       `${abExp.id}:treatment,${shadowExp.id}:treatment`,
     );
     expect(fetchSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it("10. Spec Imp #1 & I-1/I-6: model_canary falls back to Teacher on JSON schema failure without caching, and shadow flywheel caps redaction depth + secrets", async () => {
+    const { rawKey } = await createVirtualKey();
+
+    // Activate model_canary targeting mistral (HTTP Student) with 100% traffic
+    const canaryRes = await callWorker(
+      new Request("http://gateway.local/admin/experiments", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          name: "Schema Canary Fallback",
+          kind: "model_canary",
+          control_ref: "groq:openai/gpt-oss-20b",
+          treatment_ref: "mistral:mistral-small-latest",
+          traffic_pct: 100,
+          status: "active",
+        }),
+      }),
+    );
+    expect(canaryRes.status).toBe(201);
+    const canaryExp = (await canaryRes.json()) as { id: string };
+
+    // Student (mistral) returns HTTP 200 with invalid JSON against json_schema -> fails over to Teacher (groq)
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes("api.mistral.ai")) {
+          return makeOpenAiJsonResponse(
+            JSON.stringify({ customer_name: "OnlyNameMissingTotal" }),
+            "mistral-small-latest",
+          );
+        }
+        return makeOpenAiJsonResponse(
+          JSON.stringify({ customer_name: "Chi Lan", total_vnd: 250000 }),
+          "openai/gpt-oss-20b",
+        );
+      });
+
+    const schemaBody = {
+      temperature: 0,
+      response_format: {
+        type: "json_schema",
+        json_schema: {
+          name: "order",
+          strict: true,
+          schema: makeOrderSchema(),
+        },
+      },
+      messages: [{ role: "user", content: "Canary schema fallback order test" }],
+    };
+
+    const res1 = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(schemaBody),
+      }),
+    );
+    expect(res1.status).toBe(200);
+    expect(res1.headers.get("X-GW-Provider")).toBe("groq");
+    expect(res1.headers.get("X-GW-Experiment")).toBe(`${canaryExp.id}:treatment`);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    const json1 = (await res1.json()) as {
+      choices: Array<{ message: { content: string } }>;
+    };
+    expect(JSON.parse(json1.choices[0].message.content)).toEqual({
+      customer_name: "Chi Lan",
+      total_vnd: 250000,
+    });
+
+    // Verify mistral recorded canary_schema_invalid failure in provider_health
+    const mistralHealth = await env.DB.prepare(
+      "SELECT consecutive_failures, last_error_code FROM provider_health WHERE provider = 'mistral'",
+    ).first<{ consecutive_failures: number; last_error_code: string | null }>();
+    expect(mistralHealth).toEqual({
+      consecutive_failures: 1,
+      last_error_code: "canary_schema_invalid",
+    });
+
+    // Next identical request hits L1 cache populated ONLY by Teacher's valid output (never Student's invalid output)
+    fetchSpy.mockClear();
+    const res2 = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(schemaBody),
+      }),
+    );
+    expect(res2.status).toBe(200);
+    expect(res2.headers.get("X-GW-Cache-Status")).toBe("HIT-L1");
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Pause HTTP canary, test cf-byo-lora canary non-JSON HTTP 200 falling back to Teacher
+    await callWorker(
+      new Request(`http://gateway.local/admin/experiments/${canaryExp.id}`, {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ status: "paused" }),
+      }),
+    );
+    const loraCanaryRes = await callWorker(
+      new Request("http://gateway.local/admin/experiments", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          name: "LoRA Schema Canary",
+          kind: "model_canary",
+          control_ref: "groq:openai/gpt-oss-20b",
+          treatment_ref: "cf-byo-lora:@cf/mistral/mistral-7b-instruct-v0.2-lora",
+          traffic_pct: 100,
+          status: "active",
+        }),
+      }),
+    );
+    expect(loraCanaryRes.status).toBe(201);
+    const loraCanary = (await loraCanaryRes.json()) as { id: string };
+
+    const aiRunBad = vi.fn(async () => ({ response: "not-valid-json-from-lora" }));
+    fetchSpy.mockResolvedValueOnce(
+      makeOpenAiJsonResponse(
+        JSON.stringify({ customer_name: "Anh Tuan", total_vnd: 99000 }),
+        "openai/gpt-oss-20b",
+      ),
+    );
+    const loraFallbackRes = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+          "X-GW-Cache": "bypass",
+        },
+        body: JSON.stringify(schemaBody),
+      }),
+      { AI: { run: aiRunBad } as unknown as Ai },
+    );
+    expect(loraFallbackRes.status).toBe(200);
+    expect(aiRunBad).toHaveBeenCalledTimes(1);
+    expect(loraFallbackRes.headers.get("X-GW-Provider")).toBe("groq");
+
+    // Roll back canary, activate model_shadow with deeply nested content (>32) & new key prefixes
+    await callWorker(
+      new Request(`http://gateway.local/admin/experiments/${loraCanary.id}`, {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ status: "rolled_back" }),
+      }),
+    );
+    await callWorker(
+      new Request("http://gateway.local/admin/experiments", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          name: "Shadow Redact Depth",
+          kind: "model_shadow",
+          control_ref: "groq:openai/gpt-oss-20b",
+          treatment_ref: "mistral:mistral-small-latest",
+          traffic_pct: 100,
+          status: "active",
+        }),
+      }),
+    );
+
+    fetchSpy.mockReset();
+    fetchSpy
+      .mockResolvedValueOnce(makeOpenAiJsonResponse("primary ok"))
+      .mockResolvedValueOnce(
+        makeOpenAiJsonResponse("shadow AQ.secret1234567890 csk-secretkey1234"),
+      );
+
+    const shadowSecretsRes = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+          "X-GW-Cache": "bypass",
+        },
+        body: JSON.stringify({
+          messages: [
+            {
+              role: "user",
+              content: "Check nvapi-secret123456 hf_secret123456",
+            },
+          ],
+        }),
+      }),
+    );
+    expect(shadowSecretsRes.status).toBe(200);
+
+    const sampleRow = await env.DB.prepare(
+      "SELECT input_redacted_json, output_json FROM flywheel_samples ORDER BY created_at DESC LIMIT 1",
+    ).first<{ input_redacted_json: string; output_json: string }>();
+    expect(sampleRow).toBeTruthy();
+    expect(sampleRow?.input_redacted_json).not.toContain("nvapi-secret123456");
+    expect(sampleRow?.input_redacted_json).not.toContain("hf_secret123456");
+    expect(sampleRow?.output_json).not.toContain("AQ.secret1234567890");
+    expect(sampleRow?.output_json).not.toContain("csk-secretkey1234");
+
+    // I-1: Direct shadow redaction depth guard truncates > 32 nesting cleanly
+    let deepContent: unknown = "nvapi-secretkey1234 hf_secretkey1234";
+    for (let i = 0; i < 36; i += 1) {
+      deepContent = { nested: deepContent };
+    }
+    fetchSpy.mockReset();
+    fetchSpy.mockResolvedValueOnce(makeOpenAiJsonResponse("shadow depth ok"));
+    const shadowCtx = createExecutionContext();
+    runShadowExperimentWaitUntil(
+      shadowCtx,
+      { ...(env as unknown as Env), ...BASE_TEST_ENV },
+      {
+        tenantId: "ten_default",
+        tenantPlan: "free",
+        privacyMode: "standard",
+        dailyBudgetUsd: 0,
+        apiKeyId: "key_shadow_depth",
+        scopes: ["chat"],
+        allowedRoutes: ["auto:fastest"],
+        rpmLimit: 100,
+        rpdLimit: 1000,
+        tpmLimit: 100000,
+        isInternal: false,
+      },
+      "req-shadow-depth-1",
+      {
+        messages: [
+          {
+            role: "user",
+            content: [deepContent as Record<string, unknown>],
+          },
+        ],
+      },
+      null,
+      {
+        provider: "mistral",
+        model: "mistral-small-latest",
+        experimentRef: "exp_shadow_depth:treatment",
+      },
+    );
+    await waitOnExecutionContext(shadowCtx);
+    const depthSample = await env.DB.prepare(
+      "SELECT input_redacted_json FROM flywheel_samples WHERE request_id = 'req-shadow-depth-1'",
+    ).first<{ input_redacted_json: string }>();
+    expect(depthSample?.input_redacted_json).toContain("[REDACTED_DEPTH]");
+    expect(depthSample?.input_redacted_json).not.toContain("nvapi-secretkey1234");
   });
 });

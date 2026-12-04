@@ -498,42 +498,49 @@ describe("Task 1: Edge JSON Schema validator & POST /v1/embeddings", () => {
   });
 
   it("4. enforces atomic RPM rate limiting on POST /v1/embeddings", async () => {
-    const limitedKey = await createVirtualKey({
-      name: "embed-rpm-limited",
-      scopes: ["embed"],
-      rpm_limit: 2,
-      rpd_limit: 100,
-    });
-
-    const aiRun = vi.fn().mockResolvedValue({ data: [[0.1, 0.2]] });
-    const makeReq = () =>
-      new Request("http://gateway.local/v1/embeddings", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${limitedKey.raw_key}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ input: "rate limit check" }),
+    const nowSpy = vi
+      .spyOn(Date, "now")
+      .mockReturnValue(Date.parse("2026-12-03T12:00:10.000Z"));
+    try {
+      const limitedKey = await createVirtualKey({
+        name: "embed-rpm-limited",
+        scopes: ["embed"],
+        rpm_limit: 2,
+        rpd_limit: 100,
       });
 
-    const r1 = await callWorker(makeReq(), {
-      AI: { run: aiRun } as unknown as Ai,
-    });
-    expect(r1.status).toBe(200);
+      const aiRun = vi.fn().mockResolvedValue({ data: [[0.1, 0.2]] });
+      const makeReq = () =>
+        new Request("http://gateway.local/v1/embeddings", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${limitedKey.raw_key}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ input: "rate limit check" }),
+        });
 
-    const r2 = await callWorker(makeReq(), {
-      AI: { run: aiRun } as unknown as Ai,
-    });
-    expect(r2.status).toBe(200);
+      const r1 = await callWorker(makeReq(), {
+        AI: { run: aiRun } as unknown as Ai,
+      });
+      expect(r1.status).toBe(200);
 
-    const r3 = await callWorker(makeReq(), {
-      AI: { run: aiRun } as unknown as Ai,
-    });
-    expect(r3.status).toBe(429);
-    expect(r3.headers.get("retry-after")).toBeTruthy();
-    const errBody = (await r3.json()) as { error: { code: string } };
-    expect(errBody.error.code).toBe("rate_limit_exceeded");
-    expect(aiRun).toHaveBeenCalledTimes(2);
+      const r2 = await callWorker(makeReq(), {
+        AI: { run: aiRun } as unknown as Ai,
+      });
+      expect(r2.status).toBe(200);
+
+      const r3 = await callWorker(makeReq(), {
+        AI: { run: aiRun } as unknown as Ai,
+      });
+      expect(r3.status).toBe(429);
+      expect(r3.headers.get("retry-after")).toBeTruthy();
+      const errBody = (await r3.json()) as { error: { code: string } };
+      expect(errBody.error.code).toBe("rate_limit_exceeded");
+      expect(aiRun).toHaveBeenCalledTimes(2);
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 
   it("5. rejects unauthenticated GET /v1/embeddings with 401 and does not burn TPM or inflate hourly_rollups.sum_tokens on 502 all_providers_failed", async () => {
@@ -589,5 +596,47 @@ describe("Task 1: Edge JSON Schema validator & POST /v1/embeddings", () => {
     ).first<{ total_tokens: number; total_errors: number }>();
     expect(afterRollup?.total_tokens).toBe(beforeRollup?.total_tokens ?? 0);
     expect(afterRollup?.total_errors).toBe((beforeRollup?.total_errors ?? 0) + 1);
+  });
+
+  it("6. validates malformed schemas cleanly and supports object/array enum deep equality", () => {
+    expect(
+      validateJsonAgainstSchema("a", { type: 123 as unknown as string }).valid,
+    ).toBe(false);
+    expect(
+      validateJsonAgainstSchema({}, { required: "not-array" }).valid,
+    ).toBe(false);
+    expect(
+      validateJsonAgainstSchema({}, { required: [123] }).valid,
+    ).toBe(false);
+    expect(
+      validateJsonAgainstSchema({}, { properties: "bad" }).valid,
+    ).toBe(false);
+    expect(
+      validateJsonAgainstSchema({ a: 1 }, { properties: { a: "bad" } }).valid,
+    ).toBe(false);
+    expect(
+      validateJsonAgainstSchema([1], { items: "bad" }).valid,
+    ).toBe(false);
+    expect(
+      validateJsonAgainstSchema("x", { enum: "bad" }).valid,
+    ).toBe(false);
+
+    const enumSchema: Record<string, unknown> = {
+      enum: [
+        { role: "user", tags: [1, 2], zero: -0 },
+        ["a", "b"],
+      ],
+    };
+    expect(
+      validateJsonAgainstSchema(
+        { zero: 0, tags: [1, 2], role: "user" },
+        enumSchema,
+      ).valid,
+    ).toBe(true);
+    expect(validateJsonAgainstSchema(["a", "b"], enumSchema).valid).toBe(true);
+    expect(
+      validateJsonAgainstSchema({ role: "user", tags: [1, 3], zero: 0 }, enumSchema)
+        .valid,
+    ).toBe(false);
   });
 });

@@ -238,10 +238,10 @@ export function isSemanticCacheEligible(
  * exact cache entry.
  */
 export function buildSemanticVectorId(
-  tenantId: string,
+  _tenantId: string,
   exactCacheKey: string,
 ): string {
-  return `sc_${tenantId}_${exactCacheKey.slice(0, 24)}`;
+  return `sc_${exactCacheKey.slice(0, 48)}`;
 }
 
 /**
@@ -265,7 +265,7 @@ export async function lookupSemanticCache(
     }
 
     const queryResult = await env.VEC.query(vector, {
-      topK: 1,
+      topK: 5,
       filter: {
         tenant_id: params.tenantId,
         model_group: params.modelGroup,
@@ -276,44 +276,46 @@ export async function lookupSemanticCache(
       returnMetadata: "all",
     });
 
-    const match = queryResult?.matches?.[0];
+    const matches = queryResult?.matches ?? [];
     const threshold = parseSemanticThreshold(env.SEMANTIC_CACHE_THRESHOLD);
-    if (
-      !match ||
-      typeof match.score !== "number" ||
-      !Number.isFinite(match.score) ||
-      match.score < threshold
-    ) {
-      return null;
+    for (const match of matches) {
+      if (
+        !match ||
+        typeof match.score !== "number" ||
+        !Number.isFinite(match.score) ||
+        match.score < threshold
+      ) {
+        continue;
+      }
+
+      const metadata = isPlainObject(match.metadata) ? match.metadata : null;
+      const exactCacheKey = metadata?.exact_cache_key;
+      if (typeof exactCacheKey !== "string" || exactCacheKey.length === 0) {
+        continue;
+      }
+
+      const metaExpiresAt = metadata?.expires_at;
+      if (
+        typeof metaExpiresAt === "number" &&
+        Number.isFinite(metaExpiresAt) &&
+        metaExpiresAt <= params.nowSec
+      ) {
+        continue;
+      }
+
+      const payload = await lookupExactCache(
+        env,
+        exactCacheKey,
+        params.tenantId,
+        params.nowSec,
+        params.ctx,
+      );
+      if (payload) {
+        return { payload, score: match.score };
+      }
     }
 
-    const metadata = isPlainObject(match.metadata) ? match.metadata : null;
-    const exactCacheKey = metadata?.exact_cache_key;
-    if (typeof exactCacheKey !== "string" || exactCacheKey.length === 0) {
-      return null;
-    }
-
-    const metaExpiresAt = metadata?.expires_at;
-    if (
-      typeof metaExpiresAt === "number" &&
-      Number.isFinite(metaExpiresAt) &&
-      metaExpiresAt <= params.nowSec
-    ) {
-      return null;
-    }
-
-    const payload = await lookupExactCache(
-      env,
-      exactCacheKey,
-      params.tenantId,
-      params.nowSec,
-      params.ctx,
-    );
-    if (!payload) {
-      return null;
-    }
-
-    return { payload, score: match.score };
+    return null;
   } catch {
     // Semantic cache failures must degrade safely to MISS without 500s.
     return null;

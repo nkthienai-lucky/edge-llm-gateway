@@ -1,5 +1,5 @@
 import { recordProviderOutcome } from "./circuit-breaker";
-import { recordActualTokens } from "./ratelimit";
+import { recordActualTokens, recordShadowCost } from "./ratelimit";
 import type {
   AuthContext,
   CacheStatus,
@@ -179,6 +179,22 @@ export async function writeTelemetryNow(
         env.DB,
         auth,
         totalTokens,
+        record.estimatedCostUsd,
+        record.createdAtSec,
+      ),
+    );
+  }
+
+  if (
+    record.ok &&
+    record.estimatedCostUsd > 0 &&
+    record.provider !== "cache" &&
+    record.provider !== "none"
+  ) {
+    tasks.push(
+      recordShadowCost(
+        env.DB,
+        auth.tenantId,
         record.estimatedCostUsd,
         record.createdAtSec,
       ),

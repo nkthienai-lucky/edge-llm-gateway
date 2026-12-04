@@ -309,7 +309,8 @@ describe("Task 3: L2 Semantic Cache & /v1/chat/completions L1/L2 Integration", (
       messages: originalMessages,
     });
     const vectorId = buildSemanticVectorId("ten_default", exactKey);
-    expect(vectorId).toBe(`sc_ten_default_${exactKey.slice(0, 24)}`);
+    expect(vectorId).toBe(`sc_${exactKey.slice(0, 48)}`);
+    expect(vectorId.length).toBeLessThanOrEqual(64);
 
     const cachedContent = JSON.stringify({ customer_name: "Lan", total_vnd: 450000 });
     const stored = await storeExactCache(env as unknown as Env, {
@@ -388,7 +389,7 @@ describe("Task 3: L2 Semantic Cache & /v1/chat/completions L1/L2 Integration", (
     });
     expect(vecQuery).toHaveBeenCalledTimes(1);
     expect(vecQuery).toHaveBeenCalledWith(embeddingVec, {
-      topK: 1,
+      topK: 5,
       filter: {
         tenant_id: "ten_default",
         model_group: "auto:fastest",
@@ -868,5 +869,73 @@ describe("Task 3: L2 Semantic Cache & /v1/chat/completions L1/L2 Integration", (
     expect(overview.cache.hit_l2).toBe(0);
     expect(overview.cache.miss).toBe(1);
     expect(overview.cache.hit_rate).toBe(0.5);
+  });
+
+  it("6. I-10/I-11: bounds vector ID <= 64 chars for long tenantIds and falls through topK=5 to live match when top match is dangling", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const longTenantId = "ten_" + "x".repeat(60);
+    const sampleKey = "a".repeat(64);
+    const vecId = buildSemanticVectorId(longTenantId, sampleKey);
+    expect(vecId).toBe(`sc_${"a".repeat(48)}`);
+    expect(vecId.length).toBe(51);
+    expect(vecId.length).toBeLessThanOrEqual(64);
+
+    // Seed live D1 entry for match #2 while match #1 points to missing/expired key
+    const liveKey = "live_topk_key_" + "b".repeat(50);
+    await storeExactCache(env as unknown as Env, {
+      cacheKey: liveKey,
+      tenantId: "ten_default",
+      modelUsed: "openai/gpt-oss-20b",
+      provider: "groq",
+      responseJson: makeCompletionPayload("Recovered from match #2"),
+      promptTokens: 12,
+      completionTokens: 6,
+      nowSec,
+      expiresAt: nowSec + 3600,
+    });
+
+    const mockAi = {
+      run: vi.fn(async () => ({ data: [[0.1, 0.2, 0.3]] })),
+    } as unknown as Ai;
+    const mockVec = {
+      query: vi.fn(async () => ({
+        count: 2,
+        matches: [
+          {
+            id: "sc_dangling_top1",
+            score: 0.99,
+            metadata: {
+              exact_cache_key: "missing_dangling_key",
+              expires_at: nowSec + 3600,
+            },
+          },
+          {
+            id: "sc_live_top2",
+            score: 0.97,
+            metadata: {
+              exact_cache_key: liveKey,
+              expires_at: nowSec + 3600,
+            },
+          },
+        ],
+      })),
+    } as unknown as VectorizeIndex;
+
+    const hit = await lookupSemanticCache(
+      { ...(env as unknown as Env), AI: mockAi, VEC: mockVec },
+      {
+        queryText: "Valid query text exceeding sixteen chars",
+        tenantId: "ten_default",
+        modelGroup: "auto:fastest",
+        promptRef: "none",
+        schemaHash: "none",
+        experimentVariant: "none",
+        nowSec,
+      },
+    );
+
+    expect(hit).not.toBeNull();
+    expect(hit?.score).toBe(0.97);
+    expect(hit?.payload.cacheKey).toBe(liveKey);
   });
 });

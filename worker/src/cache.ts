@@ -18,6 +18,18 @@ export const MAX_CACHE_RESPONSE_BYTES = 32768;
 const UPSTASH_TIMEOUT_MS = 800;
 const UPSTASH_DELETE_CHUNK_SIZE = 500;
 const TEXT_ENCODER = new TextEncoder();
+const NON_CANONICAL_MODIFIERS = [
+  "top_p",
+  "stop",
+  "presence_penalty",
+  "frequency_penalty",
+  "logit_bias",
+  "logprobs",
+  "top_logprobs",
+  "seed",
+  "parallel_tool_calls",
+  "reasoning_effort",
+] as const;
 
 interface ExactCacheRow {
   cache_key: string;
@@ -249,8 +261,24 @@ export function evaluateCacheability(
   const isBypass = cacheHeader === "bypass" || bodyCache === "bypass";
   const isStrictPrivacy =
     privacyHeader === "strict" || auth.privacyMode === "strict";
+  const hasNonCanonicalModifier = NON_CANONICAL_MODIFIERS.some(
+    (field) => body[field] !== undefined && body[field] !== null,
+  );
+  const hasConflictingMaxTokens =
+    body.max_completion_tokens !== undefined &&
+    body.max_completion_tokens !== null &&
+    body.max_tokens !== undefined &&
+    body.max_tokens !== null &&
+    body.max_completion_tokens !== body.max_tokens;
 
-  if (isTempUncacheable || isMultiN || isBypass || isStrictPrivacy) {
+  if (
+    isTempUncacheable ||
+    isMultiN ||
+    isBypass ||
+    isStrictPrivacy ||
+    hasNonCanonicalModifier ||
+    hasConflictingMaxTokens
+  ) {
     return {
       allowRead: false,
       allowWrite: false,
@@ -358,7 +386,11 @@ export async function storeExactCache(
   } catch {
     return false;
   }
-  if (!isPlainObject(parsedResponse)) {
+  if (
+    !isPlainObject(parsedResponse) ||
+    parsedResponse.error !== undefined ||
+    !Array.isArray(parsedResponse.choices)
+  ) {
     return false;
   }
 

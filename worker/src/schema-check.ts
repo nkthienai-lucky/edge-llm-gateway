@@ -295,3 +295,22 @@ export async function computeSchemaHash(
   }
   return hex;
 }
+
+/**
+ * Computes a deterministic hash over `response_format`: hashes the extracted
+ * JSON schema when `type === "json_schema"`, hashes the full normalized
+ * `response_format` object when any other plain object (e.g. `json_object`),
+ * or hashes `"none"` when absent.
+ */
+export async function computeResponseFormatHash(
+  responseFormat: unknown,
+): Promise<string> {
+  const schema = extractJsonSchemaFromResponseFormat(responseFormat);
+  if (schema !== null) {
+    return computeSchemaHash(schema);
+  }
+  if (isPlainObject(responseFormat)) {
+    return computeSchemaHash(responseFormat);
+  }
+  return computeSchemaHash(null);
+}

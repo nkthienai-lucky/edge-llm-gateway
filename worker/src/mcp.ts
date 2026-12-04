@@ -3,6 +3,7 @@ import { loadProviderHealth } from "./circuit-breaker";
 import { GatewayError, parseJsonBody } from "./errors";
 import { listActivePrompts, loadPromptBySpec } from "./prompts";
 import { checkAndIncrementRateLimit } from "./ratelimit";
+import { redactSecrets } from "./redact";
 import { validateJsonAgainstSchema } from "./schema-check";
 import type {
   AuthContext,
@@ -162,15 +163,10 @@ function jsonRpcError(id: JsonRpcId, code: number, message: string): Response {
   );
 }
 
+const SAFE_HEADER_TOKEN_RE = /^[\x21-\x7E]+$/;
+
 function redactErrorText(text: string): string {
-  return text
-    .replace(/\bBearer\s+[A-Za-z0-9._-]{6,}\b/gi, "Bearer [REDACTED]")
-    .replace(
-      /\b(?:gw_live|gsk|gem|mis|sk|pk)_[A-Za-z0-9_-]{4,}\b/g,
-      "[REDACTED_KEY]",
-    )
-    .replace(/\bsk-[A-Za-z0-9_-]{6,}\b/g, "[REDACTED_KEY]")
-    .replace(/\bAIza[A-Za-z0-9_-]{10,}\b/g, "[REDACTED_KEY]");
+  return redactSecrets(text);
 }
 
 function parseHeaderInt(raw: string | null): number {
@@ -226,6 +222,13 @@ function buildSyntheticRequest(
   let explicitModel: string | undefined;
   const trimmedRoute = opts.route?.trim();
   if (trimmedRoute && trimmedRoute.length > 0) {
+    if (!SAFE_HEADER_TOKEN_RE.test(trimmedRoute)) {
+      throw new GatewayError(
+        400,
+        "invalid_request",
+        "Route contains invalid characters.",
+      );
+    }
     if (trimmedRoute.includes(":") && !trimmedRoute.startsWith("auto:")) {
       headers.set("X-GW-Route", "explicit");
       explicitModel = trimmedRoute;
@@ -344,12 +347,22 @@ async function handleToolComplete(
       "Invalid params: 'prompt' must be a non-empty string.",
     );
   }
-  if (args.route !== undefined && typeof args.route !== "string") {
-    return jsonRpcError(
-      rpcId,
-      -32602,
-      "Invalid params: 'route' must be a string when provided.",
-    );
+  if (args.route !== undefined) {
+    if (typeof args.route !== "string") {
+      return jsonRpcError(
+        rpcId,
+        -32602,
+        "Invalid params: 'route' must be a string when provided.",
+      );
+    }
+    const trimmedRoute = args.route.trim();
+    if (trimmedRoute.length > 0 && !SAFE_HEADER_TOKEN_RE.test(trimmedRoute)) {
+      return jsonRpcError(
+        rpcId,
+        -32602,
+        "Invalid params: 'route' must contain printable ASCII characters without whitespace.",
+      );
+    }
   }
   if (args.system !== undefined && typeof args.system !== "string") {
     return jsonRpcError(
@@ -434,12 +447,22 @@ async function handleToolExtractJson(
       "Invalid params: 'json_schema' must be a JSON object.",
     );
   }
-  if (args.route !== undefined && typeof args.route !== "string") {
-    return jsonRpcError(
-      rpcId,
-      -32602,
-      "Invalid params: 'route' must be a string when provided.",
-    );
+  if (args.route !== undefined) {
+    if (typeof args.route !== "string") {
+      return jsonRpcError(
+        rpcId,
+        -32602,
+        "Invalid params: 'route' must be a string when provided.",
+      );
+    }
+    const trimmedRoute = args.route.trim();
+    if (trimmedRoute.length > 0 && !SAFE_HEADER_TOKEN_RE.test(trimmedRoute)) {
+      return jsonRpcError(
+        rpcId,
+        -32602,
+        "Invalid params: 'route' must contain printable ASCII characters without whitespace.",
+      );
+    }
   }
 
   const jsonSchemaObj = args.json_schema;
@@ -573,7 +596,7 @@ async function handleToolEvalPrompt(
       err instanceof GatewayError &&
       (err.status === 400 || err.status === 404)
     ) {
-      return jsonRpcError(rpcId, -32602, err.message);
+      return jsonRpcError(rpcId, -32602, redactErrorText(err.message));
     }
     throw err;
   }
@@ -758,10 +781,10 @@ async function handlePromptsGet(
   } catch (err) {
     if (err instanceof GatewayError) {
       if (err.status === 400) {
-        return jsonRpcError(rpcId, -32602, err.message);
+        return jsonRpcError(rpcId, -32602, redactErrorText(err.message));
       }
       if (err.status === 404) {
-        return jsonRpcError(rpcId, -32004, err.message);
+        return jsonRpcError(rpcId, -32004, redactErrorText(err.message));
       }
     }
     throw err;

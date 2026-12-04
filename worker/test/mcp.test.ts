@@ -944,38 +944,45 @@ describe("Task 5: Stateless MCP Streamable HTTP Endpoint (POST /mcp)", () => {
     expect(errRedactedBody.result.isError).toBe(true);
     expect(errRedactedBody.result.content[0].text.length).toBeGreaterThan(0);
 
-    // Rate limit enforcement on gateway_provider_status
-    const tightKey = await createVirtualKey({
-      name: "mcp-tight-rpm",
-      scopes: ["mcp"],
-      rpm_limit: 1,
-    });
-    const firstStatus = await callWorker(
-      mcpPostRequest(tightKey.rawKey, {
-        jsonrpc: "2.0",
-        id: 20,
-        method: "tools/call",
-        params: { name: "gateway_provider_status", arguments: {} },
-      }),
-    );
-    const firstStatusBody = (await firstStatus.json()) as {
-      result: { isError?: boolean };
-    };
-    expect(firstStatusBody.result.isError).toBeUndefined();
+    // Rate limit enforcement on gateway_provider_status (frozen clock prevents minute boundary flake)
+    const rlNowSpy = vi
+      .spyOn(Date, "now")
+      .mockReturnValue(Date.parse("2026-12-03T12:00:10.000Z"));
+    try {
+      const tightKey = await createVirtualKey({
+        name: "mcp-tight-rpm",
+        scopes: ["mcp"],
+        rpm_limit: 1,
+      });
+      const firstStatus = await callWorker(
+        mcpPostRequest(tightKey.rawKey, {
+          jsonrpc: "2.0",
+          id: 20,
+          method: "tools/call",
+          params: { name: "gateway_provider_status", arguments: {} },
+        }),
+      );
+      const firstStatusBody = (await firstStatus.json()) as {
+        result: { isError?: boolean };
+      };
+      expect(firstStatusBody.result.isError).toBeUndefined();
 
-    const secondStatus = await callWorker(
-      mcpPostRequest(tightKey.rawKey, {
-        jsonrpc: "2.0",
-        id: 21,
-        method: "tools/call",
-        params: { name: "gateway_provider_status", arguments: {} },
-      }),
-    );
-    const secondStatusBody = (await secondStatus.json()) as {
-      result: { isError: boolean; content: Array<{ text: string }> };
-    };
-    expect(secondStatusBody.result.isError).toBe(true);
-    expect(secondStatusBody.result.content[0].text).toContain("RPM");
+      const secondStatus = await callWorker(
+        mcpPostRequest(tightKey.rawKey, {
+          jsonrpc: "2.0",
+          id: 21,
+          method: "tools/call",
+          params: { name: "gateway_provider_status", arguments: {} },
+        }),
+      );
+      const secondStatusBody = (await secondStatus.json()) as {
+        result: { isError: boolean; content: Array<{ text: string }> };
+      };
+      expect(secondStatusBody.result.isError).toBe(true);
+      expect(secondStatusBody.result.content[0].text).toContain("RPM");
+    } finally {
+      rlNowSpy.mockRestore();
+    }
   });
 
   it("4. gateway_eval_prompt evaluates unversioned prompt_ab control and treatment against each selected variant's json_schema", async () => {
@@ -1152,5 +1159,99 @@ describe("Task 5: Stateless MCP Streamable HTTP Endpoint (POST /mcp)", () => {
       customer_name: "Minh",
       total_vnd: 50000,
     });
+  });
+
+  it("5. I-6/I-8 & MCP edge coverage: strict -32004 prompts/get, invalid tools/call args, invalid route -32602, notifications/* 202, and multi-prefix redaction", async () => {
+    const { rawKey } = await createVirtualKey({
+      name: "mcp-edge-cov",
+      scopes: ["chat", "mcp"],
+      rpm_limit: 50,
+    });
+
+    // Strict -32004 when prompts/get target does not exist
+    const missingPromptRes = await callWorker(
+      mcpPostRequest(rawKey, {
+        jsonrpc: "2.0",
+        id: 50,
+        method: "prompts/get",
+        params: { name: "no-such-prompt" },
+      }),
+    );
+    expect(missingPromptRes.status).toBe(200);
+    const missingPromptJson = (await missingPromptRes.json()) as {
+      error: { code: number; message: string };
+    };
+    expect(missingPromptJson.error.code).toBe(-32004);
+
+    // notifications/* (arbitrary notification without id) -> 202 empty body
+    const customNotifRes = await callWorker(
+      mcpPostRequest(rawKey, {
+        jsonrpc: "2.0",
+        method: "notifications/cancelled",
+      }),
+    );
+    expect(customNotifRes.status).toBe(202);
+    expect(await customNotifRes.text()).toBe("");
+
+    // Invalid tools/call arguments -> -32602
+    const invalidArgCases = [
+      { name: "gateway_complete", arguments: "not-an-object" },
+      { name: "gateway_complete", arguments: { prompt: 123 } },
+      { name: "gateway_complete", arguments: { prompt: "hi", max_tokens: -1 } },
+      { name: "gateway_complete", arguments: { prompt: "hi", route: "groq:bad\nmodel" } },
+      { name: "gateway_extract_json", arguments: { text: "hi", json_schema: "bad" } },
+      { name: "gateway_extract_json", arguments: { text: "hi", json_schema: {}, route: "groq:bad model" } },
+      { name: "gateway_eval_prompt", arguments: { prompt_slug: "x", sample_input: "y", expected_schema: [] } },
+    ];
+    for (let i = 0; i < invalidArgCases.length; i++) {
+      const res = await callWorker(
+        mcpPostRequest(rawKey, {
+          jsonrpc: "2.0",
+          id: 100 + i,
+          method: "tools/call",
+          params: invalidArgCases[i],
+        }),
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { error: { code: number } };
+      expect(body.error.code).toBe(-32602);
+    }
+
+    // Multi-prefix secret redaction in MCP GatewayError messages (e.g. nvapi-, hf_, AQ., csk-)
+    const { GatewayError } = await import("../src/errors");
+    const { loadPromptBySpec } = await import("../src/prompts");
+    void loadPromptBySpec;
+    vi.spyOn(globalThis, "fetch").mockRejectedValueOnce(
+      new Error(
+        "upstream failed nvapi-secret123456 hf_secret123456 AQ.secret12345678 csk-secret123456",
+      ),
+    );
+    const errRes = await callWorker(
+      mcpPostRequest(rawKey, {
+        jsonrpc: "2.0",
+        id: 200,
+        method: "tools/call",
+        params: {
+          name: "gateway_complete",
+          arguments: { prompt: "trigger error", route: "groq:openai/gpt-oss-20b" },
+        },
+      }),
+    );
+    expect(errRes.status).toBe(200);
+    const errBody = (await errRes.json()) as { result: { isError: boolean } };
+    expect(errBody.result.isError).toBe(true);
+
+    // Direct redactSecrets verification on nvapi-, hf_, AQ., csk-, AIza, Bearer +/=:-
+    const { redactSecrets } = await import("../src/redact");
+    const redacted = redactSecrets(
+      "Authorization: Bearer abc+/=:-123 nvapi-secret123456 hf_secret123456 AQ.secret12345678 csk-secret123456 AIzaSySecret12345",
+    );
+    expect(redacted).not.toContain("abc+/=:-123");
+    expect(redacted).not.toContain("nvapi-secret123456");
+    expect(redacted).not.toContain("hf_secret123456");
+    expect(redacted).not.toContain("AQ.secret12345678");
+    expect(redacted).not.toContain("csk-secret123456");
+    expect(redacted).not.toContain("AIzaSySecret12345");
+    void GatewayError;
   });
 });

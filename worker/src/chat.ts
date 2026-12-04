@@ -21,8 +21,9 @@ import {
   selectCandidates,
 } from "./router";
 import {
-  computeSchemaHash,
+  computeResponseFormatHash,
   extractJsonSchemaFromResponseFormat,
+  validateJsonAgainstSchema,
 } from "./schema-check";
 import {
   buildSemanticVectorId,
@@ -298,17 +299,25 @@ export async function executeChatPipeline(
         ? activeHeaderRefs.join(",")
         : null;
 
-  const schemaHash = await computeSchemaHash(
-    extractJsonSchemaFromResponseFormat(effectiveBody.response_format),
+  const schemaHash = await computeResponseFormatHash(
+    effectiveBody.response_format,
   );
+  const cacheModelGroup = routingCtx.commercialSafe
+    ? `${modelGroup}:commercial`
+    : modelGroup;
+  const maxTokensForCache =
+    effectiveBody.max_tokens ??
+    (typeof effectiveBody.max_completion_tokens === "number"
+      ? effectiveBody.max_completion_tokens
+      : null);
   const exactCacheKey = await canonicalCacheKey({
     tenant_scope: auth.tenantId,
     route_mode: routeMode,
-    model_group: modelGroup,
+    model_group: cacheModelGroup,
     prompt_ref: promptRef,
     experiment_variant: experimentVariant,
     temperature: effectiveBody.temperature ?? null,
-    max_tokens: effectiveBody.max_tokens ?? null,
+    max_tokens: maxTokensForCache,
     response_format: effectiveBody.response_format ?? null,
     tools: effectiveBody.tools ?? null,
     tool_choice: effectiveBody.tool_choice ?? null,
@@ -371,7 +380,7 @@ export async function executeChatPipeline(
       const l2Hit = await lookupSemanticCache(env, {
         queryText: semanticQueryText,
         tenantId: auth.tenantId,
-        modelGroup,
+        modelGroup: cacheModelGroup,
         promptRef: promptRef ?? "none",
         schemaHash,
         experimentVariant,
@@ -451,6 +460,7 @@ export async function executeChatPipeline(
             score: 0,
           }
         : undefined);
+    let hasCanaryCandidate = false;
     if (
       canaryCandidate &&
       (canaryCandidateSpec !== null ||
@@ -463,6 +473,7 @@ export async function executeChatPipeline(
           true,
         ))
     ) {
+      hasCanaryCandidate = true;
       candidates = [
         canaryCandidate,
         ...candidates.filter(
@@ -472,6 +483,11 @@ export async function executeChatPipeline(
         ),
       ];
     }
+
+    const canaryJsonSchema =
+      hasCanaryCandidate && !isStream
+        ? extractJsonSchemaFromResponseFormat(effectiveBody.response_format)
+        : null;
 
     const defaultTtft =
       candidates[0]?.provider === "modal-vllm"
@@ -519,7 +535,7 @@ export async function executeChatPipeline(
                     exactCacheKey,
                     queryText: semanticQueryText,
                     tenantId: auth.tenantId,
-                    modelGroup,
+                    modelGroup: cacheModelGroup,
                     promptRef: promptRef ?? "none",
                     schemaHash,
                     experimentVariant,
@@ -544,6 +560,33 @@ export async function executeChatPipeline(
       experimentRef,
       onComplete: scheduleTelemetry,
       onCacheableCompletion,
+      validateResponse: canaryJsonSchema
+        ? (parsed, candidateIndex) => {
+            if (candidateIndex !== 0) {
+              return true;
+            }
+            const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
+            const firstChoice = choices[0];
+            const msg =
+              typeof firstChoice === "object" && firstChoice !== null
+                ? (firstChoice as { message?: unknown }).message
+                : null;
+            const content =
+              typeof msg === "object" && msg !== null
+                ? (msg as { content?: unknown }).content
+                : null;
+            if (typeof content !== "string") {
+              return false;
+            }
+            try {
+              const parsedContent = JSON.parse(content) as unknown;
+              return validateJsonAgainstSchema(parsedContent, canaryJsonSchema)
+                .valid;
+            } catch {
+              return false;
+            }
+          }
+        : undefined,
     });
     if (shadowCandidateSpec && routingCtx.privacyMode !== "strict") {
       runShadowExperimentWaitUntil(

@@ -1,5 +1,5 @@
 import { env, createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
 import { GatewayError, errorResponse, parseJsonBody } from "../src/errors";
 
@@ -237,88 +237,136 @@ describe("Task 1: /health, fail-closed gate, unified error envelope, and D1 migr
   });
 
   it("6. scheduled cron prunes expired rate limits, exact_cache, >7d request_logs, and resets stale provider daily quotas", async () => {
-    const nowSec = Math.floor(Date.now() / 1000);
-    const todayUtc = new Date(nowSec * 1000).toISOString().slice(0, 10);
-    const yesterdayUtc = new Date((nowSec - 86400) * 1000)
-      .toISOString()
-      .slice(0, 10);
+    const fixedNowMs = Date.parse("2026-12-03T12:00:10.000Z");
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(fixedNowMs);
+    try {
+      const nowSec = Math.floor(fixedNowMs / 1000);
+      const todayUtc = new Date(nowSec * 1000).toISOString().slice(0, 10);
+      const yesterdayUtc = new Date((nowSec - 86400) * 1000)
+        .toISOString()
+        .slice(0, 10);
 
-    await env.DB.batch([
-      env.DB.prepare(
-        "INSERT INTO rate_limit_windows (scope_key, window_type, count, expires_at) VALUES (?1, 'rpm', 5, ?2)",
-      ).bind("rpm:expired", nowSec - 60),
-      env.DB.prepare(
-        "INSERT INTO rate_limit_windows (scope_key, window_type, count, expires_at) VALUES (?1, 'rpm', 2, ?2)",
-      ).bind("rpm:active", nowSec + 3600),
-      env.DB.prepare(
-        "INSERT INTO exact_cache (cache_key, tenant_id, vector_id, model_used, provider, response_json, prompt_tokens, completion_tokens, hit_count, created_at, expires_at) VALUES (?1, 'ten_default', 'sc_ten_default_abc123', 'm', 'groq', '{}', 1, 1, 0, ?2, ?3)",
-      ).bind("cache:expired", nowSec - 120, nowSec - 10),
-      env.DB.prepare(
-        "INSERT INTO exact_cache (cache_key, tenant_id, vector_id, model_used, provider, response_json, prompt_tokens, completion_tokens, hit_count, created_at, expires_at) VALUES (?1, 'ten_default', 'sc_ten_default_keep', 'm', 'groq', '{}', 1, 1, 0, ?2, ?3)",
-      ).bind("cache:active", nowSec - 10, nowSec + 3600),
-      env.DB.prepare(
-        "INSERT INTO request_logs (id, tenant_id, api_key_id, route_mode, provider, model_used, cache_status, status_code, ttft_ms, total_ms, prompt_tokens, completion_tokens, estimated_cost_usd, created_at) VALUES (?1, 'ten_default', 'key_1', 'auto:fastest', 'groq', 'm', 'MISS', 200, 10, 20, 1, 1, 0, ?2)",
-      ).bind("log_old", nowSec - 8 * 86400),
-      env.DB.prepare(
-        "INSERT INTO request_logs (id, tenant_id, api_key_id, route_mode, provider, model_used, cache_status, status_code, ttft_ms, total_ms, prompt_tokens, completion_tokens, estimated_cost_usd, created_at) VALUES (?1, 'ten_default', 'key_1', 'auto:fastest', 'groq', 'm', 'MISS', 200, 10, 20, 1, 1, 0, ?2)",
-      ).bind("log_recent", nowSec - 3600),
-      env.DB.prepare(
-        "INSERT INTO provider_health (provider, circuit_state, ewma_ttft_ms, consecutive_failures, cooldown_until, daily_requests, daily_tokens, quota_day, last_error_code, updated_at) VALUES (?1, 'CLOSED', 200, 0, 0, 42, 9000, ?2, NULL, ?3)",
-      ).bind("groq", yesterdayUtc, nowSec - 86400),
-      env.DB.prepare(
-        "INSERT INTO provider_health (provider, circuit_state, ewma_ttft_ms, consecutive_failures, cooldown_until, daily_requests, daily_tokens, quota_day, last_error_code, updated_at) VALUES (?1, 'CLOSED', 150, 0, 0, 7, 300, ?2, NULL, ?3)",
-      ).bind("workers-ai", todayUtc, nowSec - 60),
-    ]);
+      await env.DB.batch([
+        env.DB.prepare(
+          "INSERT INTO rate_limit_windows (scope_key, window_type, count, expires_at) VALUES (?1, 'rpm', 5, ?2)",
+        ).bind("rpm:expired", nowSec - 60),
+        env.DB.prepare(
+          "INSERT INTO rate_limit_windows (scope_key, window_type, count, expires_at) VALUES (?1, 'rpm', 2, ?2)",
+        ).bind("rpm:active", nowSec + 3600),
+        env.DB.prepare(
+          "INSERT INTO exact_cache (cache_key, tenant_id, vector_id, model_used, provider, response_json, prompt_tokens, completion_tokens, hit_count, created_at, expires_at) VALUES (?1, 'ten_default', 'sc_ten_default_abc123', 'm', 'groq', '{}', 1, 1, 0, ?2, ?3)",
+        ).bind("cache:expired", nowSec - 120, nowSec - 10),
+        env.DB.prepare(
+          "INSERT INTO exact_cache (cache_key, tenant_id, vector_id, model_used, provider, response_json, prompt_tokens, completion_tokens, hit_count, created_at, expires_at) VALUES (?1, 'ten_default', 'sc_ten_default_keep', 'm', 'groq', '{}', 1, 1, 0, ?2, ?3)",
+        ).bind("cache:active", nowSec - 10, nowSec + 3600),
+        env.DB.prepare(
+          "INSERT INTO request_logs (id, tenant_id, api_key_id, route_mode, provider, model_used, cache_status, status_code, ttft_ms, total_ms, prompt_tokens, completion_tokens, estimated_cost_usd, created_at) VALUES (?1, 'ten_default', 'key_1', 'auto:fastest', 'groq', 'm', 'MISS', 200, 10, 20, 1, 1, 0, ?2)",
+        ).bind("log_old", nowSec - 8 * 86400),
+        env.DB.prepare(
+          "INSERT INTO request_logs (id, tenant_id, api_key_id, route_mode, provider, model_used, cache_status, status_code, ttft_ms, total_ms, prompt_tokens, completion_tokens, estimated_cost_usd, created_at) VALUES (?1, 'ten_default', 'key_1', 'auto:fastest', 'groq', 'm', 'MISS', 200, 10, 20, 1, 1, 0, ?2)",
+        ).bind("log_recent", nowSec - 3600),
+        env.DB.prepare(
+          "INSERT INTO provider_health (provider, circuit_state, ewma_ttft_ms, consecutive_failures, cooldown_until, daily_requests, daily_tokens, quota_day, last_error_code, updated_at) VALUES (?1, 'CLOSED', 200, 0, 0, 42, 9000, ?2, NULL, ?3)",
+        ).bind("groq", yesterdayUtc, nowSec - 86400),
+        env.DB.prepare(
+          "INSERT INTO provider_health (provider, circuit_state, ewma_ttft_ms, consecutive_failures, cooldown_until, daily_requests, daily_tokens, quota_day, last_error_code, updated_at) VALUES (?1, 'CLOSED', 150, 0, 0, 7, 300, ?2, NULL, ?3)",
+        ).bind("workers-ai", todayUtc, nowSec - 60),
+      ]);
 
-    const deletedVectorIds: string[][] = [];
-    const mockVec = {
-      deleteByIds: async (ids: string[]) => {
-        deletedVectorIds.push(ids);
-        return { mutationId: "mut_1" };
-      },
-    } as unknown as VectorizeIndex;
+      const deletedVectorIds: string[][] = [];
+      const mockVec = {
+        deleteByIds: async (ids: string[]) => {
+          deletedVectorIds.push(ids);
+          return { mutationId: "mut_1" };
+        },
+      } as unknown as VectorizeIndex;
 
-    const ctx = createExecutionContext();
-    await worker.scheduled(
-      { cron: "0 */6 * * *", scheduledTime: nowSec * 1000, noRetry() {} },
-      { ...env, VEC: mockVec },
-      ctx,
-    );
-    await waitOnExecutionContext(ctx);
+      const ctx = createExecutionContext();
+      await worker.scheduled(
+        { cron: "0 */6 * * *", scheduledTime: nowSec * 1000, noRetry() {} },
+        { ...env, VEC: mockVec },
+        ctx,
+      );
+      await waitOnExecutionContext(ctx);
 
-    expect(deletedVectorIds).toEqual([["sc_ten_default_abc123"]]);
+      expect(deletedVectorIds).toEqual([["sc_ten_default_abc123"]]);
 
-    const rlRows = await env.DB.prepare(
-      "SELECT scope_key FROM rate_limit_windows ORDER BY scope_key",
-    ).all<{ scope_key: string }>();
-    expect(rlRows.results.map((r) => r.scope_key)).toEqual(["rpm:active"]);
+      const rlRows = await env.DB.prepare(
+        "SELECT scope_key FROM rate_limit_windows ORDER BY scope_key",
+      ).all<{ scope_key: string }>();
+      expect(rlRows.results.map((r) => r.scope_key)).toEqual(["rpm:active"]);
 
-    const cacheRows = await env.DB.prepare(
-      "SELECT cache_key FROM exact_cache ORDER BY cache_key",
-    ).all<{ cache_key: string }>();
-    expect(cacheRows.results.map((r) => r.cache_key)).toEqual(["cache:active"]);
+      const cacheRows = await env.DB.prepare(
+        "SELECT cache_key FROM exact_cache ORDER BY cache_key",
+      ).all<{ cache_key: string }>();
+      expect(cacheRows.results.map((r) => r.cache_key)).toEqual(["cache:active"]);
 
-    const logRows = await env.DB.prepare(
-      "SELECT id FROM request_logs ORDER BY id",
-    ).all<{ id: string }>();
-    expect(logRows.results.map((r) => r.id)).toEqual(["log_recent"]);
+      const logRows = await env.DB.prepare(
+        "SELECT id FROM request_logs ORDER BY id",
+      ).all<{ id: string }>();
+      expect(logRows.results.map((r) => r.id)).toEqual(["log_recent"]);
 
-    const groqHealth = await env.DB.prepare(
-      "SELECT daily_requests, daily_tokens, quota_day FROM provider_health WHERE provider = 'groq'",
-    ).first<{ daily_requests: number; daily_tokens: number; quota_day: string }>();
-    expect(groqHealth).toEqual({
-      daily_requests: 0,
-      daily_tokens: 0,
-      quota_day: todayUtc,
-    });
+      const groqHealth = await env.DB.prepare(
+        "SELECT daily_requests, daily_tokens, quota_day FROM provider_health WHERE provider = 'groq'",
+      ).first<{ daily_requests: number; daily_tokens: number; quota_day: string }>();
+      expect(groqHealth).toEqual({
+        daily_requests: 0,
+        daily_tokens: 0,
+        quota_day: todayUtc,
+      });
 
-    const workersAiHealth = await env.DB.prepare(
-      "SELECT daily_requests, daily_tokens, quota_day FROM provider_health WHERE provider = 'workers-ai'",
-    ).first<{ daily_requests: number; daily_tokens: number; quota_day: string }>();
-    expect(workersAiHealth).toEqual({
-      daily_requests: 7,
-      daily_tokens: 300,
-      quota_day: todayUtc,
-    });
+      const workersAiHealth = await env.DB.prepare(
+        "SELECT daily_requests, daily_tokens, quota_day FROM provider_health WHERE provider = 'workers-ai'",
+      ).first<{ daily_requests: number; daily_tokens: number; quota_day: string }>();
+      expect(workersAiHealth).toEqual({
+        daily_requests: 7,
+        daily_tokens: 300,
+        quota_day: todayUtc,
+      });
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("7. scheduled() still completes D1 cleanup when VEC.deleteByIds throws", async () => {
+    const fixedNowMs = Date.parse("2026-12-03T12:00:10.000Z");
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(fixedNowMs);
+    try {
+      const nowSec = Math.floor(fixedNowMs / 1000);
+      await env.DB.batch([
+        env.DB.prepare("DELETE FROM rate_limit_windows"),
+        env.DB.prepare("DELETE FROM exact_cache"),
+        env.DB.prepare(
+          "INSERT INTO rate_limit_windows (scope_key, window_type, count, expires_at) VALUES (?1, 'rpm', 3, ?2)",
+        ).bind("rpm:vec_err_expired", nowSec - 60),
+        env.DB.prepare(
+          "INSERT INTO exact_cache (cache_key, tenant_id, vector_id, model_used, provider, response_json, prompt_tokens, completion_tokens, hit_count, created_at, expires_at) VALUES (?1, 'ten_default', 'sc_err_1', 'm', 'groq', '{}', 1, 1, 0, ?2, ?3)",
+        ).bind("cache:vec_err_expired", nowSec - 120, nowSec - 10),
+      ]);
+
+      const failingVec = {
+        deleteByIds: vi.fn().mockRejectedValue(new Error("Vectorize down")),
+      } as unknown as VectorizeIndex;
+
+      const ctx = createExecutionContext();
+      await worker.scheduled(
+        { cron: "0 */6 * * *", scheduledTime: nowSec * 1000, noRetry() {} },
+        { ...env, VEC: failingVec },
+        ctx,
+      );
+      await waitOnExecutionContext(ctx);
+
+      expect(failingVec.deleteByIds).toHaveBeenCalledTimes(1);
+      const rlCnt = await env.DB.prepare(
+        "SELECT COUNT(*) AS cnt FROM rate_limit_windows WHERE scope_key = 'rpm:vec_err_expired'",
+      ).first<{ cnt: number }>();
+      const cacheCnt = await env.DB.prepare(
+        "SELECT COUNT(*) AS cnt FROM exact_cache WHERE cache_key = 'cache:vec_err_expired'",
+      ).first<{ cnt: number }>();
+      expect(rlCnt?.cnt).toBe(0);
+      expect(cacheCnt?.cnt).toBe(0);
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 });

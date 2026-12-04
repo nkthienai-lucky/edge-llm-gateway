@@ -19,6 +19,7 @@ import {
   recordProviderOutcome,
 } from "../src/circuit-breaker";
 import worker from "../src/index";
+import { computeResponseFormatHash } from "../src/schema-check";
 import { executeWithFailover } from "../src/stream";
 import type {
   AuthContext,
@@ -1121,5 +1122,153 @@ describe("Task 2: L1 Exact Cache, Streaming Capture <= 32 KB, /admin/cache/purge
       ),
     ).rejects.toThrow();
     expect(hangingAiStream.locked).toBe(false);
+  });
+
+  it("8. I-7 & I-9: isolates commercialSafe/json_object/modifiers in cache and rejects error/no-choices payloads in storeExactCache", async () => {
+    const typedEnv = env as unknown as Env;
+    const auth = makeAuth();
+    const baseReq = new Request("http://gateway.local/v1/chat/completions", {
+      method: "POST",
+    });
+
+    // I-7: Non-canonical generation modifiers bypass cache
+    const modifierPayloads: Array<Partial<ChatCompletionRequest>> = [
+      { top_p: 0.9 },
+      { stop: ["\n"] },
+      { presence_penalty: 0.2 },
+      { frequency_penalty: 0.2 },
+      { logit_bias: { "123": -5 } },
+      { logprobs: true },
+      { top_logprobs: 2 },
+      { seed: 42 },
+      { parallel_tool_calls: false },
+      { reasoning_effort: "low" },
+      { max_tokens: 100, max_completion_tokens: 50 },
+    ];
+    for (const mod of modifierPayloads) {
+      expect(
+        evaluateCacheability(baseReq, makeChatBody(mod), auth),
+      ).toMatchObject({
+        allowRead: false,
+        allowWrite: false,
+        allowSemantic: false,
+        cacheControl: "bypass",
+      });
+    }
+
+    // max_completion_tokens alone (or equal to max_tokens) remains cacheable
+    expect(
+      evaluateCacheability(baseReq, makeChatBody({ max_completion_tokens: 64 }), auth),
+    ).toMatchObject({ allowRead: true, allowWrite: true, cacheControl: "default" });
+    expect(
+      evaluateCacheability(
+        baseReq,
+        makeChatBody({ max_tokens: 64, max_completion_tokens: 64 }),
+        auth,
+      ),
+    ).toMatchObject({ allowRead: true, allowWrite: true, cacheControl: "default" });
+
+    // I-7: distinct response_format hashes for json_object vs text vs null
+    const noneHash = await computeResponseFormatHash(undefined);
+    const jsonObjectHash = await computeResponseFormatHash({ type: "json_object" });
+    const textFormatHash = await computeResponseFormatHash({ type: "text" });
+    expect(new Set([noneHash, jsonObjectHash, textFormatHash]).size).toBe(3);
+
+    // I-7: commercialSafe isolates L1 cache key across standard vs X-Commercial-Safe: true
+    const keyRes = await callAdmin("/admin/keys", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "l1-commercial-iso",
+        scopes: ["chat"],
+        allowed_routes: ["auto:fastest"],
+        rpm_limit: 50,
+        rpd_limit: 500,
+      }),
+    });
+    expect(keyRes.status).toBe(201);
+    const { raw_key: rawKey } = (await keyRes.json()) as { raw_key: string };
+
+    const fetchMock = vi.fn(async () =>
+      new Response(makeCompletionJson("ok-answer"), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const stdReq = () =>
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "auto:fastest",
+          temperature: 0,
+          messages: [{ role: "user", content: "Commercial safe cache isolation prompt" }],
+        }),
+      });
+    const commReq = () =>
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+          "X-Commercial-Safe": "true",
+        },
+        body: JSON.stringify({
+          model: "auto:fastest",
+          temperature: 0,
+          messages: [{ role: "user", content: "Commercial safe cache isolation prompt" }],
+        }),
+      });
+
+    const ctx1 = createExecutionContext();
+    const r1 = await worker.fetch(
+      stdReq(),
+      { ...(env as unknown as Env), GROQ_API_KEY: "gsk_test" },
+      ctx1,
+    );
+    await waitOnExecutionContext(ctx1);
+    expect(r1.headers.get("x-gw-cache-status")).toBe("MISS");
+
+    const ctx2 = createExecutionContext();
+    const r2 = await worker.fetch(
+      commReq(),
+      { ...(env as unknown as Env), GROQ_API_KEY: "gsk_test" },
+      ctx2,
+    );
+    await waitOnExecutionContext(ctx2);
+    expect(r2.headers.get("x-gw-cache-status")).toBe("MISS");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // I-9: storeExactCache refuses error payloads or missing choices
+    const nowSec = Math.floor(Date.now() / 1000);
+    expect(
+      await storeExactCache(typedEnv, {
+        cacheKey: "err-payload-1",
+        tenantId: "ten_default",
+        modelUsed: "m",
+        provider: "groq",
+        responseJson: JSON.stringify({ error: { message: "bad" }, choices: [] }),
+        promptTokens: 1,
+        completionTokens: 1,
+        nowSec,
+      }),
+    ).toBe(false);
+    expect(
+      await storeExactCache(typedEnv, {
+        cacheKey: "no-choices-1",
+        tenantId: "ten_default",
+        modelUsed: "m",
+        provider: "groq",
+        responseJson: JSON.stringify({ id: "x", status: "ok" }),
+        promptTokens: 1,
+        completionTokens: 1,
+        nowSec,
+      }),
+    ).toBe(false);
   });
 });

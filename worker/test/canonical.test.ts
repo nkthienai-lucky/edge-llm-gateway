@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import vectorFile from "../../test-vectors/canonical-cache-vectors.json";
 import {
+  MAX_CANONICAL_DEPTH,
   canonicalCacheKey,
   canonicalJson,
   type CanonicalCacheInput,
 } from "../src/canonical";
+import { GatewayError } from "../src/errors";
 
 interface TestVector {
   id: string;
@@ -90,5 +92,24 @@ describe("canonicalCacheKey cross-language parity vectors", () => {
       response_format: { "10": "ten", "2": "two", a: 1 },
     };
     expect(canonicalJson(a)).toContain('"response_format":{"10":"ten","2":"two","a":1}');
+  });
+
+  it("rejects payloads exceeding MAX_CANONICAL_DEPTH (32) with GatewayError(400 invalid_request)", async () => {
+    let deep: unknown = "leaf";
+    for (let i = 0; i < MAX_CANONICAL_DEPTH + 2; i += 1) {
+      deep = { next: deep };
+    }
+    const input: CanonicalCacheInput = {
+      route_mode: "auto:fastest",
+      model_group: "auto:fastest",
+      tenant_scope: "tenant-1",
+      messages: [{ role: "user", content: deep }],
+    };
+
+    expect(() => canonicalJson(input)).toThrow(GatewayError);
+    await expect(canonicalCacheKey(input)).rejects.toMatchObject({
+      status: 400,
+      code: "invalid_request",
+    });
   });
 });

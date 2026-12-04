@@ -4,7 +4,9 @@ import { GatewayError } from "../src/errors";
 import {
   checkAndIncrementRateLimit,
   estimateInputTokens,
+  estimateRequestCostUsd,
   recordActualTokens,
+  recordShadowCost,
 } from "../src/ratelimit";
 import type { AuthContext } from "../src/types";
 
@@ -260,5 +262,117 @@ describe("Task 3: Atomic D1 Rate Limiting (rpm, rpd, tpm, daily_budget_usd)", ()
     const circular: Record<string, unknown> = {};
     circular.self = circular;
     expect(estimateInputTokens(circular)).toBe(0);
+  });
+
+  it("6. I-3: TPM 429, Budget 402, and exhausted RPD 429 burn 0 RPM and 0 RPD", async () => {
+    const nowSec = Math.floor(Date.parse("2026-12-03T12:00:10Z") / 1000);
+    const minuteBucket = Math.floor(nowSec / 60);
+
+    // 6a. TPM 429 burns 0 RPM and 0 RPD
+    const tpmAuth = makeAuth({
+      apiKeyId: "key_burn_tpm",
+      tenantId: "ten_burn_tpm",
+      rpmLimit: 10,
+      rpdLimit: 10,
+      tpmLimit: 100,
+    });
+    await recordActualTokens(env.DB, tpmAuth, 95, 0, nowSec);
+    await expect(
+      checkAndIncrementRateLimit(env.DB, tpmAuth, 20, nowSec),
+    ).rejects.toMatchObject({ status: 429, code: "rate_limit_exceeded" });
+
+    const tpmRpm = await env.DB.prepare(
+      "SELECT count FROM rate_limit_windows WHERE scope_key = ?1 AND window_type = 'rpm'",
+    )
+      .bind(`rpm:key_burn_tpm:${minuteBucket}`)
+      .first<{ count: number }>();
+    const tpmRpd = await env.DB.prepare(
+      "SELECT count FROM rate_limit_windows WHERE scope_key = ?1 AND window_type = 'rpd'",
+    )
+      .bind("rpd:key_burn_tpm:20261203")
+      .first<{ count: number }>();
+    expect(tpmRpm).toBeNull();
+    expect(tpmRpd).toBeNull();
+
+    // 6b. Budget 402 burns 0 RPM and 0 RPD
+    const budgetAuth = makeAuth({
+      apiKeyId: "key_burn_budget",
+      tenantId: "ten_burn_budget",
+      rpmLimit: 10,
+      rpdLimit: 10,
+      tpmLimit: 10000,
+      dailyBudgetUsd: 1.0,
+    });
+    await recordShadowCost(env.DB, "ten_burn_budget", 1.25, nowSec);
+    await expect(
+      checkAndIncrementRateLimit(env.DB, budgetAuth, 10, nowSec),
+    ).rejects.toMatchObject({ status: 402, code: "budget_exceeded" });
+
+    const budgetRpm = await env.DB.prepare(
+      "SELECT count FROM rate_limit_windows WHERE scope_key = ?1 AND window_type = 'rpm'",
+    )
+      .bind(`rpm:key_burn_budget:${minuteBucket}`)
+      .first<{ count: number }>();
+    const budgetRpd = await env.DB.prepare(
+      "SELECT count FROM rate_limit_windows WHERE scope_key = ?1 AND window_type = 'rpd'",
+    )
+      .bind("rpd:key_burn_budget:20261203")
+      .first<{ count: number }>();
+    expect(budgetRpm).toBeNull();
+    expect(budgetRpd).toBeNull();
+
+    // 6c. Exhausted RPD 429 burns 0 RPM (and keeps RPD at rpdLimit)
+    const rpdAuth = makeAuth({
+      apiKeyId: "key_burn_rpd",
+      tenantId: "ten_burn_rpd",
+      rpmLimit: 10,
+      rpdLimit: 1,
+      tpmLimit: 10000,
+    });
+    await checkAndIncrementRateLimit(env.DB, rpdAuth, 10, nowSec);
+    await expect(
+      checkAndIncrementRateLimit(env.DB, rpdAuth, 10, nowSec),
+    ).rejects.toMatchObject({ status: 429, code: "rate_limit_exceeded" });
+
+    const rpdRpm = await env.DB.prepare(
+      "SELECT count FROM rate_limit_windows WHERE scope_key = ?1 AND window_type = 'rpm'",
+    )
+      .bind(`rpm:key_burn_rpd:${minuteBucket}`)
+      .first<{ count: number }>();
+    const rpdRpd = await env.DB.prepare(
+      "SELECT count FROM rate_limit_windows WHERE scope_key = ?1 AND window_type = 'rpd'",
+    )
+      .bind("rpd:key_burn_rpd:20261203")
+      .first<{ count: number }>();
+    expect(rpdRpm?.count).toBe(1);
+    expect(rpdRpd?.count).toBe(1);
+  });
+
+  it("7. I-5: estimateRequestCostUsd and unsampled cost window enforce dailyBudgetUsd without request_logs", async () => {
+    expect(estimateRequestCostUsd("cache", "any", 1000, 1000)).toBe(0);
+    expect(estimateRequestCostUsd("none", "any", 1000, 1000)).toBe(0);
+    expect(estimateRequestCostUsd("groq", "openai/gpt-oss-20b", 0, 0)).toBe(0);
+    const groqCost = estimateRequestCostUsd("groq", "openai/gpt-oss-20b", 10000, 5000);
+    expect(groqCost).toBeGreaterThan(0);
+
+    const nowSec = Math.floor(Date.parse("2026-12-03T15:00:00Z") / 1000);
+    const auth = makeAuth({
+      apiKeyId: "key_shadow_cost_1",
+      tenantId: "ten_shadow_cost_1",
+      rpmLimit: 50,
+      rpdLimit: 500,
+      tpmLimit: 0,
+      dailyBudgetUsd: 0.005,
+    });
+
+    await recordShadowCost(env.DB, "ten_shadow_cost_1", 0.004, nowSec);
+    await expect(
+      checkAndIncrementRateLimit(env.DB, auth, 10, nowSec),
+    ).resolves.toBeUndefined();
+
+    await recordShadowCost(env.DB, "ten_shadow_cost_1", 0.002, nowSec);
+    await expect(
+      checkAndIncrementRateLimit(env.DB, auth, 10, nowSec),
+    ).rejects.toMatchObject({ status: 402, code: "budget_exceeded" });
   });
 });

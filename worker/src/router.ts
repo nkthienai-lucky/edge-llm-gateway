@@ -142,10 +142,19 @@ function isRouteMode(value: string): value is RouteMode {
   return (VALID_ROUTE_MODES as readonly string[]).includes(value);
 }
 
+const SAFE_HEADER_TOKEN_RE = /^[\x21-\x7E]+$/;
+
 function parseExplicitModel(
   rawModel: string | undefined,
 ): { provider: ProviderId; model: string } {
   const trimmed = typeof rawModel === "string" ? rawModel.trim() : "";
+  if (trimmed.length === 0 || !SAFE_HEADER_TOKEN_RE.test(trimmed)) {
+    throw new GatewayError(
+      400,
+      "invalid_request",
+      "Explicit route requires printable ASCII model in '<provider>:<model>' format without whitespace.",
+    );
+  }
   const colonIdx = trimmed.indexOf(":");
   if (colonIdx <= 0) {
     throw new GatewayError(

@@ -12,6 +12,7 @@ interface WindowContext {
   minuteExpiresAt: number;
   minuteRetryAfterSec: number;
   dayScopeRpd: string;
+  dayScopeCost: string;
   utcMidnight: number;
   nextUtcMidnight: number;
   rpdExpiresAt: number;
@@ -31,7 +32,11 @@ function utcDateYYYYMMDD(utcMidnightSec: number): string {
     .replace(/-/g, "");
 }
 
-function getWindowContext(apiKeyId: string, nowSec: number): WindowContext {
+function getWindowContext(
+  apiKeyId: string,
+  tenantId: string,
+  nowSec: number,
+): WindowContext {
   const ts = normalizeNowSec(nowSec);
   const minuteBucket = Math.floor(ts / SECONDS_PER_MINUTE);
   const minuteOffset =
@@ -41,6 +46,7 @@ function getWindowContext(apiKeyId: string, nowSec: number): WindowContext {
   const dayBucket = Math.floor(ts / SECONDS_PER_DAY);
   const utcMidnight = dayBucket * SECONDS_PER_DAY;
   const nextUtcMidnight = (dayBucket + 1) * SECONDS_PER_DAY;
+  const utcDay = utcDateYYYYMMDD(utcMidnight);
 
   return {
     minuteScopeRpm: `rpm:${apiKeyId}:${minuteBucket}`,
@@ -48,7 +54,8 @@ function getWindowContext(apiKeyId: string, nowSec: number): WindowContext {
     // Keep expired windows around briefly so cron cleanup never races active edges.
     minuteExpiresAt: (minuteBucket + 2) * SECONDS_PER_MINUTE,
     minuteRetryAfterSec,
-    dayScopeRpd: `rpd:${apiKeyId}:${utcDateYYYYMMDD(utcMidnight)}`,
+    dayScopeRpd: `rpd:${apiKeyId}:${utcDay}`,
+    dayScopeCost: `cost:${tenantId}:${utcDay}`,
     utcMidnight,
     nextUtcMidnight,
     rpdExpiresAt: nextUtcMidnight + RPD_EXPIRY_GRACE_SECONDS,
@@ -103,8 +110,100 @@ export function estimateInputTokens(body: unknown): number {
 }
 
 /**
- * Atomically checks and increments RPM and RPD counters (plus optional TPM and
- * daily shadow budget reads when enabled) in a single D1 `db.batch()` round-trip.
+ * Estimates shadow request cost in USD from provider, model, and token counts
+ * using conservative per-1M-token pricing for daily budget enforcement.
+ */
+export function estimateRequestCostUsd(
+  provider: string,
+  model: string,
+  promptTokens: number,
+  completionTokens: number,
+): number {
+  if (provider === "cache" || provider === "none") {
+    return 0;
+  }
+  const safePrompt =
+    Number.isFinite(promptTokens) && promptTokens > 0 ? promptTokens : 0;
+  const safeCompletion =
+    Number.isFinite(completionTokens) && completionTokens > 0
+      ? completionTokens
+      : 0;
+  if (safePrompt === 0 && safeCompletion === 0) {
+    return 0;
+  }
+
+  const normalizedModel = model.toLowerCase();
+  let inputPer1M: number;
+  let outputPer1M: number;
+
+  switch (provider) {
+    case "groq":
+      if (normalizedModel.includes("70b")) {
+        [inputPer1M, outputPer1M] = [0.59, 0.79];
+      } else if (
+        normalizedModel.includes("27b") ||
+        normalizedModel.includes("32b")
+      ) {
+        [inputPer1M, outputPer1M] = [0.2, 0.6];
+      } else {
+        [inputPer1M, outputPer1M] = [0.08, 0.12];
+      }
+      break;
+    case "gemini":
+      if (normalizedModel.includes("pro")) {
+        [inputPer1M, outputPer1M] = [1.25, 10.0];
+      } else if (normalizedModel.includes("lite")) {
+        [inputPer1M, outputPer1M] = [0.1, 0.4];
+      } else {
+        [inputPer1M, outputPer1M] = [0.15, 0.6];
+      }
+      break;
+    case "mistral":
+      [inputPer1M, outputPer1M] = normalizedModel.includes("large")
+        ? [2.0, 6.0]
+        : [0.1, 0.3];
+      break;
+    case "sambanova":
+      [inputPer1M, outputPer1M] = [0.2, 0.6];
+      break;
+    case "nvidia-nim":
+      [inputPer1M, outputPer1M] = [0.15, 0.45];
+      break;
+    case "openrouter":
+      [inputPer1M, outputPer1M] = [0.2, 0.6];
+      break;
+    case "cerebras-opt":
+      [inputPer1M, outputPer1M] = [0.1, 0.3];
+      break;
+    case "workers-ai":
+      [inputPer1M, outputPer1M] =
+        normalizedModel.includes("embedding") || normalizedModel.includes("bge")
+          ? [0.02, 0]
+          : [0.05, 0.1];
+      break;
+    case "cf-byo-lora":
+      [inputPer1M, outputPer1M] = [0.08, 0.16];
+      break;
+    case "modal-vllm":
+      [inputPer1M, outputPer1M] = [0.1, 0.25];
+      break;
+    case "custom-openai":
+      [inputPer1M, outputPer1M] = [0.2, 0.6];
+      break;
+    default:
+      [inputPer1M, outputPer1M] = [0.15, 0.45];
+      break;
+  }
+
+  return (
+    (safePrompt * inputPer1M + safeCompletion * outputPer1M) / 1_000_000
+  );
+}
+
+/**
+ * Checks RPD, TPM, and daily shadow budget with a read-only batch before
+ * atomically incrementing RPM and RPD counters so rejected requests never burn
+ * unrelated quota windows.
  */
 export async function checkAndIncrementRateLimit(
   db: D1Database,
@@ -112,27 +211,11 @@ export async function checkAndIncrementRateLimit(
   estTokens: number,
   nowSec: number,
 ): Promise<void> {
-  const win = getWindowContext(auth.apiKeyId, nowSec);
+  const win = getWindowContext(auth.apiKeyId, auth.tenantId, nowSec);
+  const safeEstTokens =
+    Number.isFinite(estTokens) && estTokens > 0 ? Math.ceil(estTokens) : 0;
 
   if (auth.rpmLimit <= 0) {
-    throw new GatewayError(
-      429,
-      "rate_limit_exceeded",
-      `Virtual key RPM limit exceeded. Retry after ${win.minuteRetryAfterSec}s.`,
-      win.minuteRetryAfterSec,
-    );
-  }
-
-  // Enforce RPM before touching RPD so 429 RPM bursts do not burn daily RPD or extra D1 writes.
-  const rpmRow = await buildAtomicCounterIncrement(
-    db,
-    win.minuteScopeRpm,
-    "rpm",
-    win.minuteExpiresAt,
-    auth.rpmLimit,
-  ).first<{ count?: number }>();
-
-  if (!rpmRow || typeof rpmRow.count !== "number") {
     throw new GatewayError(
       429,
       "rate_limit_exceeded",
@@ -150,20 +233,21 @@ export async function checkAndIncrementRateLimit(
     );
   }
 
-  const statements: D1PreparedStatement[] = [
-    buildAtomicCounterIncrement(
-      db,
-      win.dayScopeRpd,
-      "rpd",
-      win.rpdExpiresAt,
-      auth.rpdLimit,
-    ),
+  const readStatements: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `SELECT count
+         FROM rate_limit_windows
+         WHERE scope_key = ?1 AND window_type = 'rpd'
+         LIMIT 1`,
+      )
+      .bind(win.dayScopeRpd),
   ];
 
-  let tpmResultIndex = -1;
+  let tpmReadIndex = -1;
   if (auth.tpmLimit > 0) {
-    tpmResultIndex = statements.length;
-    statements.push(
+    tpmReadIndex = readStatements.length;
+    readStatements.push(
       db
         .prepare(
           `SELECT count
@@ -175,10 +259,22 @@ export async function checkAndIncrementRateLimit(
     );
   }
 
-  let budgetResultIndex = -1;
+  let costWindowIndex = -1;
+  let logsCostIndex = -1;
   if (auth.dailyBudgetUsd > 0) {
-    budgetResultIndex = statements.length;
-    statements.push(
+    costWindowIndex = readStatements.length;
+    readStatements.push(
+      db
+        .prepare(
+          `SELECT count
+           FROM rate_limit_windows
+           WHERE scope_key = ?1 AND window_type = 'cost'
+           LIMIT 1`,
+        )
+        .bind(win.dayScopeCost),
+    );
+    logsCostIndex = readStatements.length;
+    readStatements.push(
       db
         .prepare(
           `SELECT COALESCE(SUM(estimated_cost_usd), 0) AS total_cost
@@ -189,10 +285,12 @@ export async function checkAndIncrementRateLimit(
     );
   }
 
-  const results = await db.batch(statements);
+  const readResults = await db.batch(readStatements);
 
-  const rpdRows = results[0]?.results ?? [];
-  if (rpdRows.length === 0) {
+  const currentRpd = Number(
+    (readResults[0]?.results?.[0] as { count?: number } | undefined)?.count ?? 0,
+  );
+  if (currentRpd >= auth.rpdLimit) {
     throw new GatewayError(
       429,
       "rate_limit_exceeded",
@@ -201,13 +299,11 @@ export async function checkAndIncrementRateLimit(
     );
   }
 
-  if (tpmResultIndex !== -1) {
+  if (tpmReadIndex !== -1) {
     const currentTpm = Number(
-      (results[tpmResultIndex]?.results?.[0] as { count?: number } | undefined)
+      (readResults[tpmReadIndex]?.results?.[0] as { count?: number } | undefined)
         ?.count ?? 0,
     );
-    const safeEstTokens =
-      Number.isFinite(estTokens) && estTokens > 0 ? Math.ceil(estTokens) : 0;
     if (currentTpm + safeEstTokens > auth.tpmLimit) {
       throw new GatewayError(
         429,
@@ -218,14 +314,22 @@ export async function checkAndIncrementRateLimit(
     }
   }
 
-  if (budgetResultIndex !== -1) {
-    const todaySpent = Number(
+  if (costWindowIndex !== -1 && logsCostIndex !== -1) {
+    const windowMicroUsd = Number(
       (
-        results[budgetResultIndex]?.results?.[0] as
+        readResults[costWindowIndex]?.results?.[0] as
+          | { count?: number }
+          | undefined
+      )?.count ?? 0,
+    );
+    const logsTotalUsd = Number(
+      (
+        readResults[logsCostIndex]?.results?.[0] as
           | { total_cost?: number }
           | undefined
       )?.total_cost ?? 0,
     );
+    const todaySpent = Math.max(windowMicroUsd / 1_000_000, logsTotalUsd);
     if (todaySpent >= auth.dailyBudgetUsd) {
       throw new GatewayError(
         402,
@@ -234,11 +338,45 @@ export async function checkAndIncrementRateLimit(
       );
     }
   }
+
+  // Enforce RPM before touching RPD so 429 RPM bursts never burn daily RPD.
+  const rpmRow = await buildAtomicCounterIncrement(
+    db,
+    win.minuteScopeRpm,
+    "rpm",
+    win.minuteExpiresAt,
+    auth.rpmLimit,
+  ).first<{ count?: number }>();
+
+  if (!rpmRow || typeof rpmRow.count !== "number") {
+    throw new GatewayError(
+      429,
+      "rate_limit_exceeded",
+      `Virtual key RPM limit exceeded. Retry after ${win.minuteRetryAfterSec}s.`,
+      win.minuteRetryAfterSec,
+    );
+  }
+
+  const rpdRow = await buildAtomicCounterIncrement(
+    db,
+    win.dayScopeRpd,
+    "rpd",
+    win.rpdExpiresAt,
+    auth.rpdLimit,
+  ).first<{ count?: number }>();
+
+  if (!rpdRow || typeof rpdRow.count !== "number") {
+    throw new GatewayError(
+      429,
+      "rate_limit_exceeded",
+      `Virtual key RPD limit exceeded. Retry after ${win.dayRetryAfterSec}s.`,
+      win.dayRetryAfterSec,
+    );
+  }
 }
 
 /**
  * Atomically adds actual consumed tokens to the current minute's TPM window.
- * Shadow cost (`estimatedCostUsd`) is persisted separately via `request_logs`.
  */
 export async function recordActualTokens(
   db: D1Database,
@@ -254,7 +392,7 @@ export async function recordActualTokens(
     return;
   }
 
-  const win = getWindowContext(auth.apiKeyId, nowSec);
+  const win = getWindowContext(auth.apiKeyId, auth.tenantId, nowSec);
   await db
     .prepare(
       `INSERT INTO rate_limit_windows (scope_key, window_type, count, expires_at)
@@ -263,5 +401,36 @@ export async function recordActualTokens(
          count = count + excluded.count`,
     )
     .bind(win.minuteScopeTpm, safeTokens, win.minuteExpiresAt)
+    .run();
+}
+
+/**
+ * Persists unsampled daily shadow spend in micro-USD (`window_type = 'cost'`)
+ * so `daily_budget_usd` remains enforced even when `DETAIL_LOG_SAMPLE_RATE = 0`.
+ */
+export async function recordShadowCost(
+  db: D1Database,
+  tenantId: string,
+  estimatedCostUsd: number,
+  nowSec: number,
+): Promise<void> {
+  if (!Number.isFinite(estimatedCostUsd) || estimatedCostUsd <= 0) {
+    return;
+  }
+  const microUsd = Math.max(1, Math.round(estimatedCostUsd * 1_000_000));
+  const ts = normalizeNowSec(nowSec);
+  const dayBucket = Math.floor(ts / SECONDS_PER_DAY);
+  const utcMidnight = dayBucket * SECONDS_PER_DAY;
+  const nextUtcMidnight = (dayBucket + 1) * SECONDS_PER_DAY;
+  const scopeKey = `cost:${tenantId}:${utcDateYYYYMMDD(utcMidnight)}`;
+
+  await db
+    .prepare(
+      `INSERT INTO rate_limit_windows (scope_key, window_type, count, expires_at)
+       VALUES (?1, 'cost', ?2, ?3)
+       ON CONFLICT(scope_key, window_type) DO UPDATE SET
+         count = count + excluded.count`,
+    )
+    .bind(scopeKey, microUsd, nextUtcMidnight)
     .run();
 }

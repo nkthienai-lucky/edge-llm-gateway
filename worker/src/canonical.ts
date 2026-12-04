@@ -1,3 +1,7 @@
+import { GatewayError } from "./errors";
+
+export const MAX_CANONICAL_DEPTH = 32;
+
 export interface CanonicalCacheInput {
   experiment_variant?: string | null;
   max_tokens?: number | null;
@@ -18,7 +22,14 @@ function compareAscii(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function serializeValue(val: unknown): string {
+function serializeValue(val: unknown, depth = 0): string {
+  if (depth > MAX_CANONICAL_DEPTH) {
+    throw new GatewayError(
+      400,
+      "invalid_request",
+      "Request payload exceeds maximum canonicalization depth",
+    );
+  }
   if (val === null || val === undefined) {
     return "null";
   }
@@ -36,7 +47,7 @@ function serializeValue(val: unknown): string {
   }
   if (Array.isArray(val)) {
     const parts = val.map((item) =>
-      item === undefined ? "null" : serializeValue(item),
+      item === undefined ? "null" : serializeValue(item, depth + 1),
     );
     return `[${parts.join(",")}]`;
   }
@@ -51,7 +62,7 @@ function serializeValue(val: unknown): string {
     }
     const keys = Array.from(normalized.keys()).sort(compareAscii);
     const entries = keys.map(
-      (k) => `${JSON.stringify(k)}:${serializeValue(normalized.get(k))}`,
+      (k) => `${JSON.stringify(k)}:${serializeValue(normalized.get(k), depth + 1)}`,
     );
     return `{${entries.join(",")}}`;
   }

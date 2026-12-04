@@ -1,5 +1,9 @@
 import { GatewayError, parseJsonBody } from "./errors";
-import { checkAndIncrementRateLimit, estimateInputTokens } from "./ratelimit";
+import {
+  checkAndIncrementRateLimit,
+  estimateInputTokens,
+  estimateRequestCostUsd,
+} from "./ratelimit";
 import { writeTelemetryWaitUntil } from "./telemetry";
 import type { AuthContext, Env } from "./types";
 
@@ -221,7 +225,9 @@ export async function handleEmbeddings(
       totalMs,
       promptTokens: ok ? estTokens : 0,
       completionTokens: 0,
-      estimatedCostUsd: 0,
+      estimatedCostUsd: ok
+        ? estimateRequestCostUsd("workers-ai", modelUsed, estTokens, 0)
+        : 0,
       ok,
       createdAtSec: nowSec,
       failedAttempts: [],

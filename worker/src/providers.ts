@@ -269,6 +269,9 @@ function sanitizeUpstreamBody(
       payload[field] = val;
     }
   }
+  if (body.stream === true && body.stream_options === undefined) {
+    payload.stream_options = { include_usage: true };
+  }
   return payload;
 }
 

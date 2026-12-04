@@ -5,6 +5,7 @@ import {
   invokeWorkersAi,
   isWorkersAiProvider,
 } from "./providers";
+import { estimateRequestCostUsd } from "./ratelimit";
 import type { FailedAttempt, TelemetryRecord } from "./telemetry";
 import type {
   CacheStatus,
@@ -17,6 +18,7 @@ import type {
 
 const MAX_ATTEMPTS = 3; // Initial attempt + up to 2 failovers
 const MAX_UPSTREAM_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB cap per upstream non-streaming payload
+export const MAX_SSE_BUFFER_BYTES = 1024 * 1024; // 1 MiB cap on unframed SSE buffer
 const TEXT_ENCODER = new TextEncoder();
 
 export interface CacheableCompletionInfo {
@@ -33,6 +35,10 @@ export interface FailoverOptions {
   idleChunkTimeoutMs: number;
   onComplete: (meta: TelemetryRecord) => void;
   onCacheableCompletion?: (info: CacheableCompletionInfo) => void;
+  validateResponse?: (
+    parsed: Record<string, unknown>,
+    candidateIndex: number,
+  ) => boolean;
   requestId?: string;
   routeMode?: RouteMode | string;
   cacheStatus?: CacheStatus;
@@ -63,6 +69,52 @@ export class GatewayFailoverError extends GatewayError {
 interface ParsedUsage {
   promptTokens: number;
   completionTokens: number;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function computeEstimatedPromptTokens(messages: unknown): number {
+  try {
+    const serialized = JSON.stringify(messages ?? []);
+    return Math.max(1, Math.ceil((serialized?.length ?? 0) / 4));
+  } catch {
+    return 1;
+  }
+}
+
+function countChunkOutputChars(chunk: Record<string, unknown> | null): number {
+  if (!chunk || !Array.isArray(chunk.choices)) {
+    return 0;
+  }
+  let count = 0;
+  for (const choice of chunk.choices) {
+    if (!isPlainObject(choice) || !isPlainObject(choice.delta)) {
+      continue;
+    }
+    const delta = choice.delta;
+    if (typeof delta.content === "string") {
+      count += delta.content.length;
+    }
+    if (typeof delta.reasoning_content === "string") {
+      count += delta.reasoning_content.length;
+    }
+    if (Array.isArray(delta.tool_calls)) {
+      for (const rawTc of delta.tool_calls) {
+        if (!isPlainObject(rawTc) || !isPlainObject(rawTc.function)) {
+          continue;
+        }
+        if (typeof rawTc.function.name === "string") {
+          count += rawTc.function.name.length;
+        }
+        if (typeof rawTc.function.arguments === "string") {
+          count += rawTc.function.arguments.length;
+        }
+      }
+    }
+  }
+  return count;
 }
 
 function parseRetryAfterHeader(raw: string | null): number | null {
@@ -534,6 +586,7 @@ export async function executeWithFailover(
   const ttftTimeoutMs = normalizeTimeoutMs(opts.ttftTimeoutMs, 8000);
   const idleChunkTimeoutMs = normalizeTimeoutMs(opts.idleChunkTimeoutMs, 10000);
   const isStream = Boolean(body.stream);
+  const estPromptTokens = computeEstimatedPromptTokens(body.messages);
   const requestStartMs = Date.now();
   const createdAtSec = Math.floor(requestStartMs / 1000);
 
@@ -603,11 +656,27 @@ export async function executeWithFailover(
             createdAtSec,
             requestId,
           );
+          if (opts.validateResponse && !opts.validateResponse(normalized, i)) {
+            failedAttempts.push({
+              provider: candidate.provider,
+              errorCode: "canary_schema_invalid",
+              retryAfterSec: null,
+            });
+            lastTimedOut = false;
+            continue;
+          }
           const usage = extractUsage(normalized) ?? {
             promptTokens: 0,
             completionTokens: 0,
           };
           const responseJson = JSON.stringify(normalized);
+          const diagnosticHeaders = buildDiagnosticHeaders(
+            requestId,
+            candidate,
+            cacheStatus,
+            ttftMs,
+            "application/json; charset=utf-8",
+          );
 
           opts.onComplete({
             requestId,
@@ -623,7 +692,12 @@ export async function executeWithFailover(
             totalMs,
             promptTokens: usage.promptTokens,
             completionTokens: usage.completionTokens,
-            estimatedCostUsd: 0,
+            estimatedCostUsd: estimateRequestCostUsd(
+              candidate.provider,
+              candidate.model,
+              usage.promptTokens,
+              usage.completionTokens,
+            ),
             ok: true,
             createdAtSec,
             failedAttempts,
@@ -638,13 +712,7 @@ export async function executeWithFailover(
 
           return new Response(responseJson, {
             status: 200,
-            headers: buildDiagnosticHeaders(
-              requestId,
-              candidate,
-              cacheStatus,
-              ttftMs,
-              "application/json; charset=utf-8",
-            ),
+            headers: diagnosticHeaders,
           });
         }
 
@@ -682,11 +750,31 @@ export async function executeWithFailover(
           }
 
           const ttftMs = Date.now() - attemptStartMs;
+          let diagnosticHeaders: Headers;
+          try {
+            diagnosticHeaders = buildDiagnosticHeaders(
+              requestId,
+              candidate,
+              cacheStatus,
+              ttftMs,
+              "text/event-stream; charset=utf-8",
+            );
+          } catch (err) {
+            await reader.cancel().catch(() => {});
+            try {
+              reader.releaseLock();
+            } catch {
+              // ignore if already released
+            }
+            throw err;
+          }
+
           const responseStream = createSseResponseStream({
             reader,
             firstChunk,
             candidate,
             idleChunkTimeoutMs,
+            estPromptTokens,
             requestId,
             routeMode,
             cacheStatus,
@@ -702,13 +790,7 @@ export async function executeWithFailover(
 
           return new Response(responseStream, {
             status: 200,
-            headers: buildDiagnosticHeaders(
-              requestId,
-              candidate,
-              cacheStatus,
-              ttftMs,
-              "text/event-stream; charset=utf-8",
-            ),
+            headers: diagnosticHeaders,
           });
         }
 
@@ -832,11 +914,43 @@ export async function executeWithFailover(
             fatal: true,
             ignoreBOM: false,
           }).decode(fullBytes);
-          parsed = JSON.parse(text) as Record<string, unknown>;
+          const rawParsed = JSON.parse(text) as unknown;
+          if (!isPlainObject(rawParsed)) {
+            failedAttempts.push({
+              provider: candidate.provider,
+              errorCode: "invalid_upstream_json",
+              retryAfterSec: null,
+            });
+            lastTimedOut = false;
+            continue;
+          }
+          if (rawParsed.error !== undefined || !Array.isArray(rawParsed.choices)) {
+            failedAttempts.push({
+              provider: candidate.provider,
+              errorCode:
+                rawParsed.error !== undefined
+                  ? "upstream_error"
+                  : "invalid_upstream_json",
+              retryAfterSec: null,
+            });
+            lastTimedOut = false;
+            continue;
+          }
+          parsed = rawParsed;
         } catch {
           failedAttempts.push({
             provider: candidate.provider,
             errorCode: "invalid_upstream_json",
+            retryAfterSec: null,
+          });
+          lastTimedOut = false;
+          continue;
+        }
+
+        if (opts.validateResponse && !opts.validateResponse(parsed, i)) {
+          failedAttempts.push({
+            provider: candidate.provider,
+            errorCode: "canary_schema_invalid",
             retryAfterSec: null,
           });
           lastTimedOut = false;
@@ -849,6 +963,13 @@ export async function executeWithFailover(
           completionTokens: 0,
         };
         const responseJson = JSON.stringify(parsed);
+        const diagnosticHeaders = buildDiagnosticHeaders(
+          requestId,
+          candidate,
+          cacheStatus,
+          ttftMs,
+          "application/json; charset=utf-8",
+        );
 
         opts.onComplete({
           requestId,
@@ -864,7 +985,12 @@ export async function executeWithFailover(
           totalMs,
           promptTokens: usage.promptTokens,
           completionTokens: usage.completionTokens,
-          estimatedCostUsd: 0,
+          estimatedCostUsd: estimateRequestCostUsd(
+            candidate.provider,
+            candidate.model,
+            usage.promptTokens,
+            usage.completionTokens,
+          ),
           ok: true,
           createdAtSec,
           failedAttempts,
@@ -879,22 +1005,36 @@ export async function executeWithFailover(
 
         return new Response(responseJson, {
           status: 200,
-          headers: buildDiagnosticHeaders(
-            requestId,
-            candidate,
-            cacheStatus,
-            ttftMs,
-            "application/json; charset=utf-8",
-          ),
+          headers: diagnosticHeaders,
         });
       }
 
       // Streaming SSE pass-through after first byte arrived
+      let diagnosticHeaders: Headers;
+      try {
+        diagnosticHeaders = buildDiagnosticHeaders(
+          requestId,
+          candidate,
+          cacheStatus,
+          ttftMs,
+          "text/event-stream; charset=utf-8",
+        );
+      } catch (err) {
+        await reader.cancel().catch(() => {});
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore if already released
+        }
+        throw err;
+      }
+
       const responseStream = createSseResponseStream({
         reader,
         firstChunk,
         candidate,
         idleChunkTimeoutMs,
+        estPromptTokens,
         requestId,
         routeMode,
         cacheStatus,
@@ -910,13 +1050,7 @@ export async function executeWithFailover(
 
       return new Response(responseStream, {
         status: 200,
-        headers: buildDiagnosticHeaders(
-          requestId,
-          candidate,
-          cacheStatus,
-          ttftMs,
-          "text/event-stream; charset=utf-8",
-        ),
+        headers: diagnosticHeaders,
       });
     } catch (err) {
       clearTtftTimer();
@@ -971,6 +1105,7 @@ interface SseStreamContext {
   firstChunk: Uint8Array;
   candidate: ProviderCandidate;
   idleChunkTimeoutMs: number;
+  estPromptTokens: number;
   requestId: string;
   routeMode: RouteMode | string;
   cacheStatus: CacheStatus;
@@ -1002,6 +1137,7 @@ function createSseResponseStream(
   let sawDone = false;
   let promptTokens = 0;
   let completionTokens = 0;
+  let streamedOutputChars = 0;
   let completed = false;
   let cancelled = false;
 
@@ -1106,6 +1242,22 @@ function createSseResponseStream(
       return;
     }
     completed = true;
+
+    let finalPromptTokens = promptTokens;
+    let finalCompletionTokens = completionTokens;
+    if (ok && finalPromptTokens + finalCompletionTokens === 0) {
+      finalPromptTokens = ctx.estPromptTokens;
+      finalCompletionTokens = Math.max(1, Math.ceil(streamedOutputChars / 4));
+    }
+    const estimatedCostUsd = ok
+      ? estimateRequestCostUsd(
+          ctx.candidate.provider,
+          ctx.candidate.model,
+          finalPromptTokens,
+          finalCompletionTokens,
+        )
+      : 0;
+
     ctx.onComplete({
       requestId: ctx.requestId,
       routeMode: ctx.routeMode,
@@ -1118,9 +1270,9 @@ function createSseResponseStream(
       errorCode,
       ttftMs: ctx.ttftMs,
       totalMs: Date.now() - ctx.requestStartMs,
-      promptTokens,
-      completionTokens,
-      estimatedCostUsd: 0,
+      promptTokens: finalPromptTokens,
+      completionTokens: finalCompletionTokens,
+      estimatedCostUsd,
       ok,
       createdAtSec: ctx.createdAtSec,
       failedAttempts: ctx.failedAttempts,
@@ -1169,9 +1321,9 @@ function createSseResponseStream(
           },
         ],
         usage: {
-          prompt_tokens: promptTokens,
-          completion_tokens: completionTokens,
-          total_tokens: promptTokens + completionTokens,
+          prompt_tokens: finalPromptTokens,
+          completion_tokens: finalCompletionTokens,
+          total_tokens: finalPromptTokens + finalCompletionTokens,
         },
       };
       const responseJson = JSON.stringify(responsePayload);
@@ -1179,7 +1331,10 @@ function createSseResponseStream(
         ctx.onCacheableCompletion,
         responsePayload,
         responseJson,
-        { promptTokens, completionTokens },
+        {
+          promptTokens: finalPromptTokens,
+          completionTokens: finalCompletionTokens,
+        },
         ctx.candidate,
       );
     }
@@ -1200,6 +1355,11 @@ function createSseResponseStream(
         completionId,
         isWorkersAi,
       );
+      if (processed.parsedChunk) {
+        streamedOutputChars += countChunkOutputChars(processed.parsedChunk);
+      } else if (!processed.isDone && processed.outFrame.startsWith("data:")) {
+        streamedOutputChars += Math.max(0, processed.outFrame.length - 8);
+      }
       if (processed.shouldAbortCapture) {
         abortCapture();
       }
@@ -1223,6 +1383,10 @@ function createSseResponseStream(
 
       try {
         textBuffer += decoder.decode(ctx.firstChunk, { stream: true });
+        if (textBuffer.length > MAX_SSE_BUFFER_BYTES) {
+          textBuffer = "";
+          throw new Error("sse_buffer_exceeded");
+        }
         emitFrames(streamController, false);
 
         while (!cancelled) {
@@ -1235,6 +1399,10 @@ function createSseResponseStream(
           }
           if (value && value.byteLength > 0) {
             textBuffer += decoder.decode(value, { stream: true });
+            if (textBuffer.length > MAX_SSE_BUFFER_BYTES) {
+              textBuffer = "";
+              throw new Error("sse_buffer_exceeded");
+            }
             emitFrames(streamController, false);
           }
         }

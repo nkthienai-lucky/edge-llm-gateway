@@ -7,8 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearHealthCacheForTest } from "../src/circuit-breaker";
 import { GatewayError } from "../src/errors";
 import worker from "../src/index";
-import { buildUpstreamRequest, validateOutboundUrl } from "../src/providers";
-import { executeWithFailover } from "../src/stream";
+import { buildUpstreamRequest, invokeWorkersAi, validateOutboundUrl } from "../src/providers";
+import { MAX_SSE_BUFFER_BYTES, executeWithFailover } from "../src/stream";
 import type { ChatCompletionRequest, Env, ProviderCandidate } from "../src/types";
 
 const TEST_ENV_OVERRIDES: Partial<Env> = {
@@ -460,8 +460,8 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
           attempt++;
           if (attempt === 1) {
             expect(String(input)).toContain("api.groq.com");
-            // Headers arrive after 60ms (within ttftTimeoutMs=100ms), then body stalls forever
-            await new Promise((r) => setTimeout(r, 60));
+            // Headers arrive after 130ms (within ttftTimeoutMs=220ms), then body stalls forever
+            await new Promise((r) => setTimeout(r, 130));
             const stallingStream = new ReadableStream<Uint8Array>({
               start(controller) {
                 init?.signal?.addEventListener("abort", () => {
@@ -511,7 +511,7 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
             stream: true,
           }),
         }),
-        { TTFT_TIMEOUT_MS: "100", IDLE_CHUNK_TIMEOUT_MS: "200" },
+        { TTFT_TIMEOUT_MS: "220", IDLE_CHUNK_TIMEOUT_MS: "400" },
       );
 
       const elapsedMs = Date.now() - startMs;
@@ -520,8 +520,8 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
       expect(res.headers.get("x-gw-provider")).toBe("mistral");
       expect(text).toContain("Recovered");
       expect(text).toContain("data: [DONE]");
-      // Shared timer should fire at ~100ms total, NOT 60ms + 100ms = 160ms+
-      expect(elapsedMs).toBeLessThan(155);
+      // Shared timer should fire at ~220ms total, NOT 130ms + 220ms = 350ms+
+      expect(elapsedMs).toBeLessThan(335);
 
       const groqHealth = await env.DB.prepare(
         "SELECT consecutive_failures, last_error_code FROM provider_health WHERE provider = 'groq'",
@@ -543,22 +543,22 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
         vi.fn(async () => {
           const stream = new ReadableStream<Uint8Array>({
             async start(controller) {
-              // First chunk at 25ms (< 80ms TTFT)
-              await new Promise((r) => setTimeout(r, 25));
+              // First chunk at 40ms (< 150ms TTFT)
+              await new Promise((r) => setTimeout(r, 40));
               controller.enqueue(
                 encoder.encode(
                   'data: {"id":"1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"A"}}]}\n\n',
                 ),
               );
-              // Two more chunks each spaced 55ms apart: total ~135ms > 80ms TTFT,
-              // but every chunk pause (55ms) < 120ms idleChunkTimeoutMs!
-              await new Promise((r) => setTimeout(r, 55));
+              // Two more chunks each spaced 95ms apart: total ~230ms > 150ms TTFT,
+              // but every chunk pause (95ms) < 250ms idleChunkTimeoutMs!
+              await new Promise((r) => setTimeout(r, 95));
               controller.enqueue(
                 encoder.encode(
                   'data: {"id":"2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"B"}}]}\n\n',
                 ),
               );
-              await new Promise((r) => setTimeout(r, 55));
+              await new Promise((r) => setTimeout(r, 95));
               controller.enqueue(
                 encoder.encode(
                   'data: {"id":"3","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"C"}}]}\n\ndata: [DONE]\n\n',
@@ -584,8 +584,8 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
         },
         { ...env, ...TEST_ENV_OVERRIDES },
         {
-          ttftTimeoutMs: 80,
-          idleChunkTimeoutMs: 120,
+          ttftTimeoutMs: 150,
+          idleChunkTimeoutMs: 250,
           onComplete: (meta) => {
             completedOk = meta.ok;
           },
@@ -1165,7 +1165,7 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
 
       // Client cancels mid-stream while downstream reader is awaiting next chunk
       await reader.cancel("client aborted");
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => setTimeout(r, 50));
 
       expect(upstreamCancelled).toBe(true);
       expect(telemetryCalls).toEqual([{ ok: true, errorCode: null }]);
@@ -1261,6 +1261,555 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
         promptTokens: 54,
         completionTokens: 8,
       });
+    });
+  });
+
+  describe("7. Hardening regressions (I-1, I-2, I-4, I-5, I-8, I-9) & provider/SSE coverage", () => {
+    it("I-1 & 413 & 402 E2E: /v1/chat/completions enforces recursion depth (400), max payload bytes (413), and unsampled budget (402)", async () => {
+      const chatKey = await createTestVirtualKey();
+
+      // 413 payload_too_large E2E
+      const tooLargeRes = await callWorker(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${chatKey.rawKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model: "auto:fastest",
+            messages: [{ role: "user", content: "x".repeat(500) }],
+          }),
+        }),
+        { MAX_REQUEST_BYTES: "128" },
+      );
+      expect(tooLargeRes.status).toBe(413);
+      expect(((await tooLargeRes.json()) as { error: { code: string } }).error.code).toBe(
+        "payload_too_large",
+      );
+
+      // I-1 E2E: > 32 nested payload in messages returns 400 invalid_request (never 500)
+      let deepObj: unknown = "leaf";
+      for (let i = 0; i < 35; i++) {
+        deepObj = { nested: deepObj };
+      }
+      const deepRes = await callWorker(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${chatKey.rawKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model: "auto:fastest",
+            messages: [{ role: "user", content: deepObj }],
+          }),
+        }),
+      );
+      expect(deepRes.status).toBe(400);
+      expect(((await deepRes.json()) as { error: { code: string } }).error.code).toBe(
+        "invalid_request",
+      );
+
+      // I-5 E2E: DETAIL_LOG_SAMPLE_RATE=0 still enforces daily_budget_usd via rate_limit_windows 'cost'
+      await env.DB.prepare(
+        `INSERT OR REPLACE INTO tenants (id, name, plan, privacy_mode, daily_budget_usd, is_active, created_at)
+         VALUES ('ten_budget_e2e', 'Budget E2E', 'free', 'standard', 0.00001, 1, 0)`,
+      ).run();
+      const budgetKeyRes = await callWorker(
+        new Request("http://gateway.local/admin/keys", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            name: "budget-e2e-key",
+            tenant_id: "ten_budget_e2e",
+            scopes: ["chat"],
+            allowed_routes: ["auto:fastest"],
+            rpm_limit: 50,
+            rpd_limit: 500,
+          }),
+        }),
+      );
+      expect(budgetKeyRes.status).toBe(201);
+      const budgetKey = (await budgetKeyRes.json()) as { raw_key: string };
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () =>
+          new Response(
+            JSON.stringify({
+              id: "chatcmpl-cost-1",
+              object: "chat.completion",
+              created: 1796300000,
+              model: "openai/gpt-oss-20b",
+              choices: [
+                {
+                  index: 0,
+                  message: { role: "assistant", content: "Cost recorded!" },
+                  finish_reason: "stop",
+                },
+              ],
+              usage: { prompt_tokens: 100, completion_tokens: 100, total_tokens: 200 },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        ),
+      );
+
+      const firstOk = await callWorker(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${budgetKey.raw_key}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model: "auto:fastest",
+            messages: [{ role: "user", content: "Charge shadow budget" }],
+          }),
+        }),
+        { DETAIL_LOG_SAMPLE_RATE: "0" },
+      );
+      expect(firstOk.status).toBe(200);
+
+      // Verify request_logs has 0 rows for ten_budget_e2e while cost window blocked 2nd request with 402
+      const logCount = await env.DB.prepare(
+        "SELECT COUNT(*) AS cnt FROM request_logs WHERE tenant_id = 'ten_budget_e2e'",
+      ).first<{ cnt: number }>();
+      expect(logCount?.cnt).toBe(0);
+
+      const secondBlocked = await callWorker(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${budgetKey.raw_key}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model: "auto:fastest",
+            messages: [{ role: "user", content: "Should hit 402" }],
+          }),
+        }),
+        { DETAIL_LOG_SAMPLE_RATE: "0" },
+      );
+      expect(secondBlocked.status).toBe(402);
+      expect(((await secondBlocked.json()) as { error: { code: string } }).error.code).toBe(
+        "budget_exceeded",
+      );
+    });
+
+    it("I-2: aborts SSE stream exceeding MAX_SSE_BUFFER_BYTES (1 MiB) cleanly with upstream_stream_error", async () => {
+      const encoder = new TextEncoder();
+      const candidates: ProviderCandidate[] = [
+        { provider: "groq", model: "openai/gpt-oss-20b", score: 0.2 },
+      ];
+      let upstreamCancelled = false;
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              // Single huge unframed chunk (> 1 MiB without \n\n)
+              controller.enqueue(encoder.encode("data: " + "a".repeat(MAX_SSE_BUFFER_BYTES + 64)));
+            },
+            cancel() {
+              upstreamCancelled = true;
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }),
+      );
+
+      let telemetryMeta: { ok: boolean; errorCode: string | null } | null = null;
+      const res = await executeWithFailover(
+        candidates,
+        {
+          model: "auto:fastest",
+          messages: [{ role: "user", content: "overflow sse" }],
+          stream: true,
+        },
+        { ...env, ...TEST_ENV_OVERRIDES },
+        {
+          ttftTimeoutMs: 500,
+          idleChunkTimeoutMs: 500,
+          onComplete: (meta) => {
+            telemetryMeta = { ok: meta.ok, errorCode: meta.errorCode };
+          },
+        },
+      );
+
+      const text = await res.text();
+      expect(res.status).toBe(200);
+      expect(upstreamCancelled).toBe(true);
+      expect(text).toContain('"code":"upstream_stream_error"');
+      expect(text).toContain("data: [DONE]");
+      expect(telemetryMeta).toEqual({ ok: false, errorCode: "upstream_stream_error" });
+    });
+
+    it("I-4: prevents streaming TPM bypass (including >32KB stream & early cancel) and injects stream_options.include_usage", async () => {
+      const chatKey = await createTestVirtualKey({ tpm_limit: 5000 });
+      const encoder = new TextEncoder();
+      let seenOutboundBody: Record<string, unknown> = {};
+
+      // > 32 KB SSE stream with NO upstream usage frame -> must still record prompt + completion TPM tokens
+      const bigDelta = "x".repeat(20000);
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+          seenOutboundBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  `data: {"id":"s1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":${JSON.stringify(bigDelta)}}}]}\n\n`,
+                ),
+              );
+              controller.enqueue(
+                encoder.encode(
+                  `data: {"id":"s2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":${JSON.stringify(bigDelta)}}}]}\n\ndata: [DONE]\n\n`,
+                ),
+              );
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }),
+      );
+
+      const { res } = await callWorkerStream(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${chatKey.rawKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model: "auto:fastest",
+            messages: [{ role: "user", content: "Stream 40k chars without usage" }],
+            stream: true,
+          }),
+        }),
+      );
+      expect(res.status).toBe(200);
+      expect(seenOutboundBody.stream_options).toEqual({ include_usage: true });
+
+      const tpmRow = await env.DB.prepare(
+        "SELECT count FROM rate_limit_windows WHERE scope_key LIKE ?1 AND window_type = 'tpm'",
+      )
+        .bind(`tpm:${chatKey.id}:%`)
+        .first<{ count: number }>();
+      // 40000 chars / 4 = 10000 completion tokens + prompt tokens -> > 5000 tpm_limit
+      expect(tpmRow?.count).toBeGreaterThan(5000);
+
+      // Next request must be rejected with 429 TPM exceeded
+      const blockedRes = await callWorker(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${chatKey.rawKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model: "auto:fastest",
+            messages: [{ role: "user", content: "Blocked by streaming TPM" }],
+          }),
+        }),
+      );
+      expect(blockedRes.status).toBe(429);
+
+      // Early client cancel without usage also records fallback tokens
+      const cancelTelemetry: Array<{ ok: boolean; promptTokens: number; completionTokens: number }> = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  'data: {"id":"1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Partial output"}}]}\n\n',
+                ),
+              );
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }),
+      );
+      const cancelRes = await executeWithFailover(
+        [{ provider: "groq", model: "openai/gpt-oss-20b", score: 0.2 }],
+        {
+          model: "auto:fastest",
+          messages: [{ role: "user", content: "Cancel early test" }],
+          stream: true,
+        },
+        { ...env, ...TEST_ENV_OVERRIDES },
+        {
+          ttftTimeoutMs: 200,
+          idleChunkTimeoutMs: 500,
+          onComplete: (m) =>
+            cancelTelemetry.push({
+              ok: m.ok,
+              promptTokens: m.promptTokens,
+              completionTokens: m.completionTokens,
+            }),
+        },
+      );
+      const reader = cancelRes.body!.getReader();
+      await reader.read();
+      await reader.cancel();
+      await new Promise((r) => setTimeout(r, 50));
+      expect(cancelTelemetry[0]?.ok).toBe(true);
+      expect(cancelTelemetry[0]?.promptTokens).toBeGreaterThan(0);
+      expect(cancelTelemetry[0]?.completionTokens).toBeGreaterThan(0);
+    });
+
+    it("I-8 & I-9: rejects non-printable/whitespace explicit models, guards diagnosticHeaders before onComplete/stream, and fails over on HTTP 200 error/non-object JSON", async () => {
+      const chatKey = await createTestVirtualKey();
+      for (const badModel of ["groq:bad\nmodel", "groq:bad model", "groq:môdel"]) {
+        const res = await callWorker(
+          new Request("http://gateway.local/v1/chat/completions", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${chatKey.rawKey}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              model: badModel,
+              messages: [{ role: "user", content: "hi" }],
+            }),
+          }),
+        );
+        expect(res.status).toBe(400);
+        expect(((await res.json()) as { error: { code: string } }).error.code).toBe(
+          "invalid_request",
+        );
+      }
+
+      // I-8: invalid ByteString model passed directly to executeWithFailover throws before calling onComplete or leaking reader
+      let streamReaderCancelled = false;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('data: {"choices":[]}\n\n'));
+            },
+            cancel() {
+              streamReaderCancelled = true;
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }),
+      );
+      const onCompleteSpy = vi.fn();
+      await expect(
+        executeWithFailover(
+          [{ provider: "groq", model: "bad\nmodel", score: 0.1 }],
+          {
+            model: "auto:fastest",
+            messages: [{ role: "user", content: "hi" }],
+            stream: true,
+          },
+          { ...env, ...TEST_ENV_OVERRIDES },
+          {
+            ttftTimeoutMs: 200,
+            idleChunkTimeoutMs: 200,
+            onComplete: onCompleteSpy,
+          },
+        ),
+      ).rejects.toThrow();
+      expect(onCompleteSpy).not.toHaveBeenCalled();
+      expect(streamReaderCancelled).toBe(true);
+
+      // I-9: HTTP 200 with { error: ... } or non-object [] or missing choices fails over cleanly
+      let callCount = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          callCount++;
+          if (callCount === 1) {
+            return new Response(JSON.stringify({ error: { message: "soft 200 error" } }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          if (callCount === 2) {
+            return new Response(JSON.stringify(["not-an-object"]), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              id: "chatcmpl-ok-3",
+              object: "chat.completion",
+              choices: [
+                {
+                  index: 0,
+                  message: { role: "assistant", content: "Recovered on #3" },
+                  finish_reason: "stop",
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }),
+      );
+
+      const failoverRes = await callWorker(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${chatKey.rawKey}`,
+            "Content-Type": "application/json",
+            "X-GW-Cache": "bypass",
+          },
+          body: JSON.stringify({
+            model: "auto:fastest",
+            messages: [{ role: "user", content: "Failover on HTTP 200 error" }],
+          }),
+        }),
+      );
+      expect(failoverRes.status).toBe(200);
+      expect(callCount).toBe(3);
+      expect(failoverRes.headers.get("x-gw-provider")).toBe("gemini");
+    });
+
+    it("covers cf-byo-lora (inputs.lora), modal-vllm (buildUpstreamRequest + 15s TTFT default), and SSE multi-line/keepalive/EOF without [DONE]", async () => {
+      // cf-byo-lora passes inputs.lora
+      const aiRun = vi.fn(async () => ({ response: "LoRA ok" }));
+      await invokeWorkersAi(
+        {
+          provider: "cf-byo-lora",
+          model: "@cf/mistral/mistral-7b-instruct-v0.2-lora",
+          score: 0.1,
+        },
+        { messages: [{ role: "user", content: "hi" }], temperature: 0.1, max_tokens: 32 },
+        {
+          ...(env as unknown as Env),
+          AI: { run: aiRun } as unknown as Ai,
+          CF_BYO_LORA_ID: "lora_adapter_vn_v1",
+        },
+      );
+      expect(aiRun).toHaveBeenCalledWith("@cf/mistral/mistral-7b-instruct-v0.2-lora", {
+        messages: [{ role: "user", content: "hi" }],
+        stream: false,
+        temperature: 0.1,
+        max_tokens: 32,
+        lora: "lora_adapter_vn_v1",
+      });
+
+      // modal-vllm works without auth token and appends /v1/chat/completions
+      const modalReq = buildUpstreamRequest(
+        { provider: "modal-vllm", model: "default", score: 0.1 },
+        { messages: [{ role: "user", content: "hi" }] },
+        {
+          ...(env as unknown as Env),
+          MODAL_VLLM_BASE_URL: "https://my-app--vllm.modal.run",
+        },
+      );
+      expect(modalReq.url).toBe("https://my-app--vllm.modal.run/v1/chat/completions");
+      expect(new Headers(modalReq.init.headers).get("authorization")).toBeNull();
+
+      // Verify modal-vllm uses 15s default TTFT timeout when TTFT_TIMEOUT_MS is unset
+      const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () =>
+          new Response(
+            JSON.stringify({
+              id: "modal-1",
+              object: "chat.completion",
+              choices: [
+                { index: 0, message: { role: "assistant", content: "Modal ok" }, finish_reason: "stop" },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        ),
+      );
+      const modalKey = await createTestVirtualKey();
+      const modalRes = await callWorker(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${modalKey.rawKey}`,
+            "Content-Type": "application/json",
+            "X-GW-No-Fallback": "true",
+          },
+          body: JSON.stringify({
+            model: "modal-vllm:default",
+            messages: [{ role: "user", content: "Modal TTFT check" }],
+          }),
+        }),
+        {
+          TTFT_TIMEOUT_MS: undefined,
+          MODAL_VLLM_BASE_URL: "https://my-app--vllm.modal.run",
+        },
+      );
+      expect(modalRes.status).toBe(200);
+      expect(setTimeoutSpy.mock.calls.some((call) => call[1] === 15000)).toBe(true);
+      setTimeoutSpy.mockRestore();
+
+      // SSE multi-line data:, :keepalive comment frame, and clean EOF without [DONE]
+      const encoder = new TextEncoder();
+      const multiLinePayload = JSON.stringify({
+        id: "ml-1",
+        object: "chat.completion.chunk",
+        choices: [{ index: 0, delta: { content: "Multi-line ok" }, finish_reason: "stop" }],
+      });
+      const half1 = multiLinePayload.slice(0, 30);
+      const half2 = multiLinePayload.slice(30);
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode(": keepalive\n\n"));
+              controller.enqueue(encoder.encode(`data: ${half1}\ndata: ${half2}\n\n`));
+              controller.close(); // EOF without [DONE]
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }),
+      );
+
+      const sseRes = await executeWithFailover(
+        [{ provider: "groq", model: "openai/gpt-oss-20b", score: 0.2 }],
+        {
+          model: "auto:fastest",
+          messages: [{ role: "user", content: "multi-line sse" }],
+          stream: true,
+        },
+        { ...env, ...TEST_ENV_OVERRIDES },
+        {
+          ttftTimeoutMs: 200,
+          idleChunkTimeoutMs: 200,
+          onComplete: () => {},
+        },
+      );
+      const sseText = await sseRes.text();
+      expect(sseText).toContain(": keepalive\n\n");
+      expect(sseText).toContain("Multi-line ok");
+      expect(sseText.endsWith("data: [DONE]\n\n")).toBe(true);
     });
   });
 });

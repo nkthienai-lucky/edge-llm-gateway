@@ -224,13 +224,14 @@ export async function handleAdminPrompts(
   if (rawBody.version !== undefined) {
     if (
       typeof rawBody.version !== "number" ||
-      !Number.isInteger(rawBody.version) ||
-      rawBody.version < 1
+      !Number.isSafeInteger(rawBody.version) ||
+      rawBody.version < 1 ||
+      rawBody.version > 1_000_000
     ) {
       throw new GatewayError(
         400,
         "invalid_request",
-        "Field 'version' must be a positive integer.",
+        "Field 'version' must be a safe positive integer.",
       );
     }
     version = rawBody.version;
@@ -412,7 +413,7 @@ export async function handlePatchAdminPrompt(
 function validateTrafficPct(value: unknown): number {
   if (
     typeof value !== "number" ||
-    !Number.isInteger(value) ||
+    !Number.isSafeInteger(value) ||
     value < 0 ||
     value > 100
   ) {
@@ -672,11 +673,32 @@ export async function handleAdminExperiments(
         : Number(existing.traffic_pct);
     const updatedAt = Math.floor(Date.now() / 1000);
 
-    await env.DB.prepare(
-      "UPDATE experiments SET status = ?1, traffic_pct = ?2, updated_at = ?3 WHERE id = ?4",
+    const updateRes = await env.DB.prepare(
+      `UPDATE experiments
+       SET status = ?1, traffic_pct = ?2, updated_at = ?3
+       WHERE id = ?4
+         AND status = ?5
+         AND traffic_pct = ?6
+         AND updated_at = ?7`,
     )
-      .bind(nextStatus, nextTrafficPct, updatedAt, expId)
+      .bind(
+        nextStatus,
+        nextTrafficPct,
+        updatedAt,
+        expId,
+        existing.status,
+        Number(existing.traffic_pct),
+        Number(existing.updated_at),
+      )
       .run();
+
+    if (Number(updateRes.meta?.changes ?? 0) === 0) {
+      throw new GatewayError(
+        409,
+        "conflict",
+        "Experiment was modified concurrently; retry.",
+      );
+    }
 
     return jsonResponse(
       formatExperimentRow({

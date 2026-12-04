@@ -28,10 +28,11 @@ def _build_minimal_safetensors(
     pad_total_size: int | None = None,
 ) -> bytes:
     """Build a valid minimal safetensors binary buffer with an 8-byte header length."""
+    dtype_bytes = {"BOOL": 1, "U8": 1, "I8": 1, "F16": 2, "BF16": 2, "F32": 4, "F64": 8}.get(dtype, 2)
     num_elems = 1
     for dim in shape:
         num_elems *= dim
-    byte_len = num_elems * 2  # F16 = 2 bytes
+    byte_len = num_elems * dtype_bytes
     header = {
         tensor_name: {
             "dtype": dtype,
@@ -110,6 +111,7 @@ class ServingSpecTests(unittest.TestCase):
         )
         self.assertTrue(spec["enable_lora"])
         self.assertEqual(spec["max_loras"], 4)
+        self.assertEqual(spec["structured_outputs_backend"], "xgrammar")
         self.assertEqual(spec["guided_decoding_backend"], "xgrammar")
         self.assertTrue(spec["enable_sleep_mode"])
 
@@ -118,7 +120,8 @@ class ServingSpecTests(unittest.TestCase):
         self.assertIn("--enable-lora", vllm_cmd)
         self.assertIn("--max-loras", vllm_cmd)
         self.assertIn("4", vllm_cmd)
-        self.assertIn("--guided-decoding-backend", vllm_cmd)
+        self.assertIn("--structured-outputs-config.backend", vllm_cmd)
+        self.assertNotIn("--guided-decoding-backend", vllm_cmd)
         self.assertIn("xgrammar", vllm_cmd)
         self.assertIn("--quantization", vllm_cmd)
         self.assertIn("--host", vllm_cmd)
@@ -145,7 +148,8 @@ class ServingSpecTests(unittest.TestCase):
         self.assertEqual(cli_spec["experimental_options"], {"enable_gpu_snapshot": True})
         self.assertIn("--enable-sleep-mode", cli_spec["vllm_cmd"])
         self.assertIn("--enable-lora", cli_spec["vllm_cmd"])
-        self.assertIn("--guided-decoding-backend", cli_spec["vllm_cmd"])
+        self.assertIn("--structured-outputs-config.backend", cli_spec["vllm_cmd"])
+        self.assertNotIn("--guided-decoding-backend", cli_spec["vllm_cmd"])
         self.assertIn("xgrammar", cli_spec["vllm_cmd"])
 
     def test_modal_vllm_config_validation_and_lora_discovery_limit(self) -> None:
@@ -182,6 +186,7 @@ class ServingSpecTests(unittest.TestCase):
 
         captured_cls_kwargs: dict[str, Any] = {}
         captured_methods: dict[str, Any] = {}
+        captured_image: dict[str, Any] = {}
 
         fake_modal = types.ModuleType("modal")
 
@@ -201,9 +206,11 @@ class ServingSpecTests(unittest.TestCase):
                 return FakeImage()
 
             def pip_install(self, *pkgs: str) -> FakeImage:
+                captured_image["pkgs"] = pkgs
                 return self
 
             def env(self, env_vars: dict[str, str]) -> FakeImage:
+                captured_image["env"] = env_vars
                 return self
 
         class FakeApp:
@@ -217,6 +224,14 @@ class ServingSpecTests(unittest.TestCase):
                     return klass
 
                 return decorator
+
+        def fake_concurrent(*, max_inputs: int):
+            captured_methods["concurrent"] = max_inputs
+
+            def decorator(klass: type) -> type:
+                return klass
+
+            return decorator
 
         def fake_enter(*, snap: bool = False):
             def decorator(fn: Any) -> Any:
@@ -243,6 +258,7 @@ class ServingSpecTests(unittest.TestCase):
         fake_modal.Volume = FakeVolume  # type: ignore[attr-defined]
         fake_modal.Secret = FakeSecret  # type: ignore[attr-defined]
         fake_modal.Image = FakeImage  # type: ignore[attr-defined]
+        fake_modal.concurrent = fake_concurrent  # type: ignore[attr-defined]
         fake_modal.enter = fake_enter  # type: ignore[attr-defined]
         fake_modal.exit = fake_exit  # type: ignore[attr-defined]
         fake_modal.asgi_app = fake_asgi_app  # type: ignore[attr-defined]
@@ -261,9 +277,14 @@ class ServingSpecTests(unittest.TestCase):
                 self.assertEqual(reloaded.VllmStudentServer.__qualname__, "VllmStudentServer")
                 self.assertNotIn("<locals>", reloaded.VllmStudentServer.__qualname__)
 
+                self.assertIn("vllm>=0.12.0", captured_image["pkgs"])
+                self.assertEqual(captured_image["env"]["TORCHINDUCTOR_COMPILE_THREADS"], "1")
                 self.assertEqual(captured_cls_kwargs["gpu"], "L4")
                 self.assertEqual(captured_cls_kwargs["max_containers"], 1)
                 self.assertEqual(captured_cls_kwargs["scaledown_window"], 120)
+                self.assertEqual(captured_cls_kwargs["timeout"], 600)
+                self.assertEqual(captured_cls_kwargs["startup_timeout"], 600)
+                self.assertEqual(captured_methods["concurrent"], 16)
                 self.assertTrue(captured_cls_kwargs["enable_memory_snapshot"])
                 self.assertEqual(
                     captured_cls_kwargs["experimental_options"],
@@ -609,15 +630,19 @@ class ServingSpecTests(unittest.TestCase):
         import cf_byo_lora_upload
 
         recorded_calls: list[dict[str, Any]] = []
+        fail_step: str | None = None
 
         class FakeResponse:
-            status_code = 200
+            def __init__(self, payload: dict[str, Any], status_code: int = 200) -> None:
+                self._payload = payload
+                self.status_code = status_code
 
             def raise_for_status(self) -> None:
-                return None
+                if self.status_code >= 400:
+                    raise RuntimeError(f"HTTP {self.status_code}")
 
             def json(self) -> dict[str, Any]:
-                return {"success": True, "result": {"id": "ft_cf_lora_001"}}
+                return self._payload
 
         class FakeClient:
             def __init__(self, timeout: float = 60.0, follow_redirects: bool = True) -> None:
@@ -638,7 +663,17 @@ class ServingSpecTests(unittest.TestCase):
                         "kwargs": kwargs,
                     }
                 )
-                return FakeResponse()
+                if url.endswith("/ai/finetunes"):
+                    if fail_step == "create_false":
+                        return FakeResponse({"success": False, "errors": ["bad"]})
+                    if fail_step == "create_no_id":
+                        return FakeResponse({"success": True, "result": {}})
+                    return FakeResponse({"success": True, "result": {"id": "ft_cf_lora_001"}})
+                if fail_step == "asset_false" and len(recorded_calls) == 2:
+                    return FakeResponse({"success": False, "errors": ["asset failed"]})
+                if fail_step == "asset_http" and len(recorded_calls) == 3:
+                    return FakeResponse({"success": False}, status_code=500)
+                return FakeResponse({"success": True, "result": {"uploaded": True}})
 
         fake_httpx = types.ModuleType("httpx")
         fake_httpx.Client = FakeClient  # type: ignore[attr-defined]
@@ -655,21 +690,328 @@ class ServingSpecTests(unittest.TestCase):
                     adapter_dir=adapter_dir,
                     base_model="@cf/mistral/mistral-7b-instruct-v0.2-lora",
                     name="gw-mistral-canary",
+                    description="canary adapter",
                     account_id="acct_xyz",
                     api_token="cf_tok_123",
                 )
 
-        self.assertEqual(res["finetune_id"], "ft_cf_lora_001")
-        self.assertEqual(len(recorded_calls), 1)
-        self.assertFalse(recorded_calls[0]["follow_redirects"])
-        self.assertEqual(
-            recorded_calls[0]["url"],
-            "https://api.cloudflare.com/client/v4/accounts/acct_xyz/ai/finetunes",
+                self.assertEqual(res["finetune_id"], "ft_cf_lora_001")
+                self.assertEqual(len(recorded_calls), 3)
+                self.assertFalse(recorded_calls[0]["follow_redirects"])
+                self.assertEqual(
+                    recorded_calls[0]["url"],
+                    "https://api.cloudflare.com/client/v4/accounts/acct_xyz/ai/finetunes",
+                )
+                self.assertEqual(
+                    recorded_calls[0]["kwargs"]["json"],
+                    {
+                        "model": "@cf/mistral/mistral-7b-instruct-v0.2-lora",
+                        "name": "gw-mistral-canary",
+                        "description": "canary adapter",
+                    },
+                )
+                self.assertEqual(
+                    recorded_calls[0]["kwargs"]["headers"]["Authorization"],
+                    "Bearer cf_tok_123",
+                )
+                self.assertEqual(
+                    recorded_calls[1]["url"],
+                    "https://api.cloudflare.com/client/v4/accounts/acct_xyz/ai/finetunes/ft_cf_lora_001/finetune-assets",
+                )
+                self.assertEqual(recorded_calls[1]["kwargs"]["data"], {"file_name": "adapter_config.json"})
+                self.assertIn("file", recorded_calls[1]["kwargs"]["files"])
+                self.assertEqual(recorded_calls[2]["kwargs"]["data"], {"file_name": "adapter_model.safetensors"})
+                self.assertIn("file", recorded_calls[2]["kwargs"]["files"])
+
+                # Failure modes on Step 1 and Step 2
+                for mode in ("create_false", "create_no_id", "asset_false", "asset_http"):
+                    recorded_calls.clear()
+                    fail_step = mode
+                    with self.assertRaises(RuntimeError):
+                        cf_byo_lora_upload.upload_cf_byo_lora(
+                            adapter_dir=adapter_dir,
+                            base_model="@cf/mistral/mistral-7b-instruct-v0.2-lora",
+                            name="gw-mistral-canary",
+                            account_id="acct_xyz",
+                            api_token="cf_tok_123",
+                        )
+
+    def test_safetensors_bounds_api_base_ip_blocking_empty_name_and_output_mkdir(self) -> None:
+        import cf_byo_lora_upload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            def write_st(name: str, header_obj: dict[str, Any], payload: bytes) -> Path:
+                raw_h = json.dumps(header_obj, separators=(",", ":")).encode("utf-8")
+                blob = struct.pack("<Q", len(raw_h)) + raw_h + payload
+                return _write_adapter_dir(
+                    tmp_path / name,
+                    {"model_type": "mistral", "r": 16, "lora_alpha": 32, "quantization": "none"},
+                    blob,
+                )
+
+            bad_headers = [
+                ("bad_dtype", {"w": {"dtype": "UNKNOWN", "shape": [2], "data_offsets": [0, 4]}}, b"\x00" * 4),
+                ("bad_shape_neg", {"w": {"dtype": "F16", "shape": [-1, 2], "data_offsets": [0, 4]}}, b"\x00" * 4),
+                ("bad_shape_bool", {"w": {"dtype": "F16", "shape": [True], "data_offsets": [0, 2]}}, b"\x00" * 2),
+                ("oob_offsets", {"w": {"dtype": "F16", "shape": [2], "data_offsets": [0, 4]}}, b"\x00" * 2),
+                ("len_mismatch", {"w": {"dtype": "F16", "shape": [4], "data_offsets": [0, 4]}}, b"\x00" * 4),
+                (
+                    "overlap",
+                    {
+                        "a": {"dtype": "F16", "shape": [2], "data_offsets": [0, 4]},
+                        "b": {"dtype": "F16", "shape": [2], "data_offsets": [2, 6]},
+                    },
+                    b"\x00" * 6,
+                ),
+            ]
+            for name, hdr, payload in bad_headers:
+                bad_dir = write_st(name, hdr, payload)
+                with self.assertRaises(ValueError, msg=name):
+                    cf_byo_lora_upload.validate_cf_byo_lora_adapter(bad_dir)
+
+            ok_dir = _write_adapter_dir(
+                tmp_path / "ok",
+                {"model_type": "mistral", "r": 16, "lora_alpha": 32, "quantization": "none"},
+                _build_minimal_safetensors(),
+            )
+            for bad_name in ("", "   "):
+                with self.assertRaises(ValueError):
+                    cf_byo_lora_upload.build_upload_manifest(ok_dir, name=bad_name)
+
+            for bad_base in (
+                "https://127.0.0.1/client/v4",
+                "https://[::1]/client/v4",
+                "https://localhost/client/v4",
+                "https://10.0.0.5/client/v4",
+                "https://169.254.169.254/client/v4",
+                "https://192.168.1.10/client/v4",
+            ):
+                with self.assertRaises(ValueError):
+                    cf_byo_lora_upload.validate_api_base(bad_base)
+
+            nested_out = tmp_path / "nested" / "dir" / "manifest.json"
+            rc = cf_byo_lora_upload.main(
+                [
+                    "--adapter-dir",
+                    str(ok_dir),
+                    "--name",
+                    "gw-nested",
+                    "--output",
+                    str(nested_out),
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(nested_out.is_file())
+
+    def test_modal_vllm_asgi_proxy_error_mapping_and_lifecycle_reliability(self) -> None:
+        import modal_vllm
+
+        # 1. is_alive(), snap_enter cleanup, and wake_up_enter checks
+        fake_proc = types.SimpleNamespace(
+            returncode=None,
+            terminated=False,
+            poll=lambda: fake_proc.returncode,
+            terminate=lambda: setattr(fake_proc, "terminated", True) or setattr(fake_proc, "returncode", 0),
+            wait=lambda timeout=None: 0,
+            kill=lambda: None,
         )
-        self.assertEqual(
-            recorded_calls[0]["kwargs"]["headers"]["Authorization"],
-            "Bearer cf_tok_123",
-        )
+
+        # Build a standalone fake VllmStudentServer class by reloading with fake_modal
+        fake_modal = types.ModuleType("modal")
+        fake_modal.App = lambda name: types.SimpleNamespace(cls=lambda **kw: (lambda c: c))  # type: ignore[attr-defined]
+        fake_modal.Volume = types.SimpleNamespace(from_name=lambda n, create_if_missing=False: None)  # type: ignore[attr-defined]
+        fake_modal.Image = types.SimpleNamespace(debian_slim=lambda **kw: types.SimpleNamespace(pip_install=lambda *a: types.SimpleNamespace(env=lambda e: None)))  # type: ignore[attr-defined]
+        fake_modal.concurrent = lambda **kw: (lambda c: c)  # type: ignore[attr-defined]
+        fake_modal.enter = lambda **kw: (lambda f: f)  # type: ignore[attr-defined]
+        fake_modal.exit = lambda: (lambda f: f)  # type: ignore[attr-defined]
+        fake_modal.asgi_app = lambda: (lambda f: f)  # type: ignore[attr-defined]
+
+        prev_modal = sys.modules.get("modal")
+        sys.modules["modal"] = fake_modal
+        try:
+            reloaded = importlib.reload(modal_vllm)
+            srv = reloaded.VllmStudentServer()
+
+            # Failed snap_enter cleans up _vllm_proc
+            with (
+                patch.object(reloaded.subprocess, "Popen", return_value=fake_proc),
+                patch.object(reloaded, "_wait_for_vllm_ready", side_effect=RuntimeError("boot fail")),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "boot fail"):
+                    srv.snap_enter()
+            self.assertTrue(fake_proc.terminated)
+            self.assertIsNone(srv._vllm_proc)
+
+            # wake_up_enter rejects dead/missing proc and polls /health on live proc
+            with self.assertRaisesRegex(RuntimeError, "not running"):
+                srv.wake_up_enter()
+
+            fake_proc.returncode = None
+            srv._vllm_proc = fake_proc
+            calls: list[str] = []
+            with (
+                patch.object(reloaded, "_local_http_request", side_effect=lambda m, p, **kw: calls.append(p) or (200, b"{}")),
+                patch.object(reloaded, "_wait_for_vllm_ready", side_effect=lambda proc, **kw: calls.append("wait_ready")),
+            ):
+                srv.wake_up_enter()
+            self.assertEqual(calls, ["/wake_up", "wait_ready"])
+
+            # is_alive() checks proc is not None and poll() is None
+            routes: dict[str, Any] = {}
+            fake_fastapi_mod = types.ModuleType("fastapi")
+            fake_fastapi_resp = types.ModuleType("fastapi.responses")
+
+            class FakeFastAPI:
+                def __init__(self, **kw: Any) -> None:
+                    pass
+
+                def get(self, path: str):
+                    return lambda fn: routes.setdefault(f"GET {path}", fn)
+
+                def post(self, path: str):
+                    return lambda fn: routes.setdefault(f"POST {path}", fn)
+
+            class FakeRespBase:
+                def __init__(self, *, content: Any = None, status_code: int = 200, media_type: str = "application/json") -> None:
+                    self.content = content
+                    self.status_code = status_code
+                    self.media_type = media_type
+
+            fake_fastapi_mod.FastAPI = FakeFastAPI  # type: ignore[attr-defined]
+            fake_fastapi_mod.Request = object  # type: ignore[attr-defined]
+            fake_fastapi_resp.JSONResponse = FakeRespBase  # type: ignore[attr-defined]
+            fake_fastapi_resp.Response = FakeRespBase  # type: ignore[attr-defined]
+            fake_fastapi_resp.StreamingResponse = lambda it, **kw: FakeRespBase(content=it, **kw)  # type: ignore[attr-defined]
+
+            class FakeHTTPError(Exception):
+                pass
+
+            class FakeTimeoutException(FakeHTTPError):
+                pass
+
+            upstream_mode = {"kind": "ok"}
+
+            class FakeUpstreamResp:
+                def __init__(self, status_code: int = 200, content: bytes = b'{"ok":true}') -> None:
+                    self.status_code = status_code
+                    self.content = content
+                    self.headers = {"content-type": "application/json"}
+
+                async def aiter_raw(self):
+                    yield b"data: {}\n\n"
+
+            class FakeStreamCtx:
+                async def __aenter__(self):
+                    if upstream_mode["kind"] == "timeout":
+                        raise FakeTimeoutException("read timeout")
+                    if upstream_mode["kind"] == "http_err":
+                        raise FakeHTTPError("conn reset")
+                    return FakeUpstreamResp()
+
+                async def __aexit__(self, *args: Any) -> None:
+                    return None
+
+            class FakeAsyncClient:
+                def __init__(self, **kw: Any) -> None:
+                    pass
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *args: Any) -> None:
+                    return None
+
+                async def aclose(self) -> None:
+                    return None
+
+                def stream(self, *args: Any, **kwargs: Any):
+                    return FakeStreamCtx()
+
+                async def post(self, *args: Any, **kwargs: Any):
+                    if upstream_mode["kind"] == "timeout":
+                        raise FakeTimeoutException("read timeout")
+                    if upstream_mode["kind"] == "http_err":
+                        raise FakeHTTPError("conn reset")
+                    return FakeUpstreamResp()
+
+            fake_httpx = types.ModuleType("httpx")
+            fake_httpx.AsyncClient = FakeAsyncClient  # type: ignore[attr-defined]
+            fake_httpx.Timeout = lambda *a, **kw: kw  # type: ignore[attr-defined]
+            fake_httpx.HTTPError = FakeHTTPError  # type: ignore[attr-defined]
+            fake_httpx.TimeoutException = FakeTimeoutException  # type: ignore[attr-defined]
+
+            with patch.dict(
+                sys.modules,
+                {
+                    "fastapi": fake_fastapi_mod,
+                    "fastapi.responses": fake_fastapi_resp,
+                    "httpx": fake_httpx,
+                },
+            ):
+                srv._vllm_proc = None
+                _ = srv.serve()
+                health_none = asyncio.run(routes["GET /health"]())
+                self.assertEqual(health_none.status_code, 503)
+
+                fake_proc.returncode = 1
+                srv._vllm_proc = fake_proc
+                health_dead = asyncio.run(routes["GET /health"]())
+                self.assertEqual(health_dead.status_code, 503)
+
+                def make_req(body: bytes, auth: str = "Bearer tok-ok", headers: dict[str, str] | None = None):
+                    hdrs = {"authorization": auth}
+                    if headers:
+                        hdrs.update(headers)
+
+                    async def _stream():
+                        if body:
+                            yield body
+
+                    return types.SimpleNamespace(headers=hdrs, stream=_stream)
+
+                chat_fn = routes["POST /v1/chat/completions"]
+                with patch.dict(os.environ, {"MODAL_VLLM_AUTH_TOKEN": "tok-ok"}):
+                    unauth = asyncio.run(chat_fn(make_req(b"{}", auth="Bearer wrong")))
+                    self.assertEqual(unauth.status_code, 401)
+
+                    too_big_hdr = asyncio.run(
+                        chat_fn(make_req(b"{}", headers={"content-length": str(reloaded.MAX_REQUEST_BYTES + 1)}))
+                    )
+                    self.assertEqual(too_big_hdr.status_code, 413)
+
+                    too_big_stream = asyncio.run(
+                        chat_fn(make_req(b"x" * (reloaded.MAX_REQUEST_BYTES + 1)))
+                    )
+                    self.assertEqual(too_big_stream.status_code, 413)
+
+                    bad_json = asyncio.run(chat_fn(make_req(b"{bad")))
+                    self.assertEqual(bad_json.status_code, 400)
+
+                    upstream_mode["kind"] = "timeout"
+                    r504 = asyncio.run(chat_fn(make_req(b'{"messages":[]}')))
+                    self.assertEqual(r504.status_code, 504)
+                    r504_sse = asyncio.run(chat_fn(make_req(b'{"messages":[],"stream":true}')))
+                    self.assertEqual(r504_sse.status_code, 504)
+
+                    upstream_mode["kind"] = "http_err"
+                    r502 = asyncio.run(chat_fn(make_req(b'{"messages":[]}')))
+                    self.assertEqual(r502.status_code, 502)
+                    r502_sse = asyncio.run(chat_fn(make_req(b'{"messages":[],"stream":true}')))
+                    self.assertEqual(r502_sse.status_code, 502)
+
+                    upstream_mode["kind"] = "ok"
+                    r200 = asyncio.run(chat_fn(make_req(b'{"messages":[]}')))
+                    self.assertEqual(r200.status_code, 200)
+        finally:
+            if prev_modal is None:
+                sys.modules.pop("modal", None)
+            else:
+                sys.modules["modal"] = prev_modal
+            importlib.reload(modal_vllm)
+
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 import { GatewayError, parseJsonBody } from "./errors";
 import { exportLangfuseScoreWaitUntil, isLangfuseConfigured } from "./llmops";
-import { redactPiiText } from "./redact";
+import { redactPiiJsonValue, redactPiiText } from "./redact";
 import type { Env } from "./types";
 
 const DEFAULT_MAX_REQUEST_BYTES = 65536;
@@ -59,6 +59,19 @@ const VALID_MODEL_STATUSES = new Set<ModelVersionStatus>([
   "active",
   "archived",
 ]);
+
+const MAX_OFFSET = 10_000_000;
+const MAX_P95_TTFT_MS = 600_000;
+
+const ALLOWED_MODEL_TRANSITIONS: Record<
+  ModelVersionStatus,
+  ReadonlySet<ModelVersionStatus>
+> = {
+  candidate: new Set<ModelVersionStatus>(["candidate", "canary", "archived"]),
+  canary: new Set<ModelVersionStatus>(["canary", "active", "archived"]),
+  active: new Set<ModelVersionStatus>(["active", "archived"]),
+  archived: new Set<ModelVersionStatus>(["archived"]),
+};
 
 const MODEL_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 
@@ -195,7 +208,7 @@ function parseIntQuery(
   }
   const parsed = Number(raw.trim());
   if (
-    !Number.isInteger(parsed) ||
+    !Number.isSafeInteger(parsed) ||
     parsed < min ||
     (max !== null && parsed > max)
   ) {
@@ -295,21 +308,60 @@ function parseRequiredUnitScore(value: unknown, fieldName: string): number {
   return value;
 }
 
+function parseNonNegativeSafeInt(
+  value: unknown,
+  fieldName: string,
+  max: number,
+): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < 0 ||
+    value > max
+  ) {
+    throw new GatewayError(
+      400,
+      "invalid_request",
+      `Field '${fieldName}' must be a safe integer between 0 and ${max}.`,
+    );
+  }
+  return value;
+}
+
 function parseScrubbedJsonPayload(
   value: unknown,
   fieldName: string,
 ): string {
   if (typeof value === "string") {
-    return redactPiiText(value);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(value);
+    } catch {
+      throw new GatewayError(
+        400,
+        "invalid_request",
+        `Field '${fieldName}' must be valid JSON.`,
+      );
+    }
+    return JSON.stringify(redactPiiJsonValue(parsed));
   }
   if (typeof value === "object" && value !== null) {
-    return redactPiiText(JSON.stringify(value));
+    return JSON.stringify(redactPiiJsonValue(value));
   }
   throw new GatewayError(
     400,
     "invalid_request",
-    `Field '${fieldName}' must be a string or JSON object/array.`,
+    `Field '${fieldName}' must be a valid JSON string or object/array.`,
   );
+}
+
+function scrubStoredJsonField(raw: string): string {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return JSON.stringify(redactPiiJsonValue(parsed));
+  } catch {
+    return redactPiiText(raw);
+  }
 }
 
 function extractPromptSlugFromRef(promptRef: string | null): string | null {
@@ -408,6 +460,20 @@ function assertPromotionGatePasses(
   }
 }
 
+function assertValidModelTransition(
+  currentStatus: ModelVersionStatus,
+  targetStatus: ModelVersionStatus,
+): void {
+  const allowed = ALLOWED_MODEL_TRANSITIONS[currentStatus];
+  if (!allowed || !allowed.has(targetStatus)) {
+    throw new GatewayError(
+      409,
+      "conflict",
+      `Cannot transition model version from '${currentStatus}' to '${targetStatus}'.`,
+    );
+  }
+}
+
 async function listFlywheelSamples(env: Env, url: URL): Promise<Response> {
   const taskType = url.searchParams.get("task_type")?.trim() ?? "";
   const schemaValidRaw = url.searchParams.get("schema_valid")?.trim() ?? "";
@@ -431,7 +497,7 @@ async function listFlywheelSamples(env: Env, url: URL): Promise<Response> {
     url.searchParams.get("offset"),
     "offset",
     0,
-    null,
+    MAX_OFFSET,
     0,
   );
 
@@ -587,10 +653,14 @@ async function patchFlywheelSample(
   const finalOutputJson =
     nextOutputJson !== undefined ? nextOutputJson : existing.output_json;
 
-  await env.DB.prepare(
+  const updateRes = await env.DB.prepare(
     `UPDATE flywheel_samples
      SET judge_score = ?1, split = ?2, schema_valid = ?3, output_json = ?4
-     WHERE id = ?5`,
+     WHERE id = ?5
+       AND split = ?6
+       AND (judge_score IS ?7)
+       AND (schema_valid IS ?8)
+       AND output_json = ?9`,
   )
     .bind(
       finalJudgeScore,
@@ -598,8 +668,20 @@ async function patchFlywheelSample(
       finalSchemaValid,
       finalOutputJson,
       sampleId,
+      existing.split,
+      existing.judge_score === null ? null : Number(existing.judge_score),
+      existing.schema_valid === null ? null : Number(existing.schema_valid),
+      existing.output_json,
     )
     .run();
+
+  if (Number(updateRes.meta?.changes ?? 0) === 0) {
+    throw new GatewayError(
+      409,
+      "conflict",
+      "Flywheel sample was modified concurrently; retry.",
+    );
+  }
 
   return jsonResponse(
     formatFlywheelSample({
@@ -677,8 +759,8 @@ async function exportFlywheelSamples(env: Env, url: URL): Promise<Response> {
   const ndjsonLines = rows.map((row) =>
     JSON.stringify({
       ...formatFlywheelSample(row),
-      input_redacted_json: redactPiiText(row.input_redacted_json),
-      output_json: redactPiiText(row.output_json),
+      input_redacted_json: scrubStoredJsonField(row.input_redacted_json),
+      output_json: scrubStoredJsonField(row.output_json),
     }),
   );
 
@@ -966,18 +1048,11 @@ async function createModelVersion(req: Request, env: Env): Promise<Response> {
     "abstention_accuracy",
   );
 
-  if (
-    typeof rawBody.p95_ttft_ms !== "number" ||
-    !Number.isInteger(rawBody.p95_ttft_ms) ||
-    rawBody.p95_ttft_ms < 0
-  ) {
-    throw new GatewayError(
-      400,
-      "invalid_request",
-      "Field 'p95_ttft_ms' must be a non-negative integer.",
-    );
-  }
-  const p95TtftMs = rawBody.p95_ttft_ms;
+  const p95TtftMs = parseNonNegativeSafeInt(
+    rawBody.p95_ttft_ms,
+    "p95_ttft_ms",
+    MAX_P95_TTFT_MS,
+  );
 
   let teacherFieldF1: number | null = null;
   if (
@@ -1148,18 +1223,11 @@ async function patchModelVersion(
 
   let nextP95TtftMsInput: number | undefined;
   if ("p95_ttft_ms" in rawBody) {
-    if (
-      typeof rawBody.p95_ttft_ms !== "number" ||
-      !Number.isInteger(rawBody.p95_ttft_ms) ||
-      rawBody.p95_ttft_ms < 0
-    ) {
-      throw new GatewayError(
-        400,
-        "invalid_request",
-        "Field 'p95_ttft_ms' must be a non-negative integer.",
-      );
-    }
-    nextP95TtftMsInput = rawBody.p95_ttft_ms;
+    nextP95TtftMsInput = parseNonNegativeSafeInt(
+      rawBody.p95_ttft_ms,
+      "p95_ttft_ms",
+      MAX_P95_TTFT_MS,
+    );
   }
 
   const existing = await env.DB.prepare(
@@ -1199,8 +1267,17 @@ async function patchModelVersion(
     teacher_field_f1: finalTeacherFieldF1,
     p95_ttft_ms: finalP95TtftMs,
   });
+  assertValidModelTransition(
+    existing.status as ModelVersionStatus,
+    finalStatus,
+  );
 
-  await env.DB.prepare(
+  const existingTeacherFieldF1 =
+    existing.teacher_field_f1 === null
+      ? null
+      : Number(existing.teacher_field_f1);
+
+  const updateRes = await env.DB.prepare(
     `UPDATE model_versions
      SET status = ?1,
          schema_pass_rate = ?2,
@@ -1208,7 +1285,13 @@ async function patchModelVersion(
          abstention_accuracy = ?4,
          teacher_field_f1 = ?5,
          p95_ttft_ms = ?6
-     WHERE id = ?7`,
+     WHERE id = ?7
+       AND status = ?8
+       AND schema_pass_rate = ?9
+       AND field_f1 = ?10
+       AND abstention_accuracy = ?11
+       AND (teacher_field_f1 IS ?12)
+       AND p95_ttft_ms = ?13`,
   )
     .bind(
       finalStatus,
@@ -1218,8 +1301,22 @@ async function patchModelVersion(
       finalTeacherFieldF1,
       finalP95TtftMs,
       modelId,
+      existing.status,
+      Number(existing.schema_pass_rate),
+      Number(existing.field_f1),
+      Number(existing.abstention_accuracy),
+      existingTeacherFieldF1,
+      Number(existing.p95_ttft_ms),
     )
     .run();
+
+  if (Number(updateRes.meta?.changes ?? 0) === 0) {
+    throw new GatewayError(
+      409,
+      "conflict",
+      "Model version was modified concurrently; retry.",
+    );
+  }
 
   return jsonResponse(
     formatModelVersion({

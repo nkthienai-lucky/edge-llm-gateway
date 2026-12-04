@@ -11,36 +11,43 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
+import re
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 from gw_train.common import (
+    CF_BYO_LORA_MAX_BYTES,
+    CF_BYO_LORA_MAX_RANK,
+    CF_BYO_LORA_MODEL_TYPES,
     DEFAULT_SIMILARITY_THRESHOLD,
+    build_sft_config,
+    extract_sft_messages,
     filter_training_leakage,
     load_jsonl,
     sha256_file,
+    validate_cf_byo_lora_adapter,
 )
 
 TRACK_B_MODELS = ("Qwen/Qwen3.5-4B", "Qwen/Qwen3.5-9B")
 DEFAULT_TRACK_B_MODEL = "Qwen/Qwen3.5-4B"
 DEFAULT_TRACK_C_MODEL = "mistralai/Mistral-7B-Instruct-v0.2"
+QWEN35_9B_MAX_SEQ_LENGTH = 1536
 
 DEFAULT_DPO_BETA = 0.1
 DEFAULT_DPO_LR = 5e-5
 DEFAULT_LORA_R = 16
 DEFAULT_LORA_ALPHA = 32
+DEFAULT_LORA_DROPOUT = 0.05
 
 MODAL_GPU = "L4"
 MODAL_MAX_CONTAINERS = 1
 HF_CACHE_VOLUME_NAME = "gw-hf-cache"
 ARTIFACTS_VOLUME_NAME = "gw-train-artifacts"
-
-CF_BYO_LORA_MODEL_TYPES = frozenset({"mistral", "gemma", "gemma2", "llama"})
-CF_BYO_LORA_MAX_RANK = 32
-CF_BYO_LORA_MAX_BYTES = 300 * 1024 * 1024
+_OUTPUT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 @dataclass(frozen=True)
@@ -55,6 +62,7 @@ class ModalTrainingConfig:
     output_name: str = "qwen35-4b-bf16-dpo"
     lora_r: int = DEFAULT_LORA_R
     lora_alpha: int = DEFAULT_LORA_ALPHA
+    lora_dropout: float = DEFAULT_LORA_DROPOUT
     dpo_beta: float = DEFAULT_DPO_BETA
     learning_rate: float = DEFAULT_DPO_LR
     max_seq_length: int = 2048
@@ -71,17 +79,50 @@ def _require_int(value: Any, name: str) -> int:
     return value
 
 
+def _require_finite_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return num
+
+
 def validate_modal_config(cfg: ModalTrainingConfig) -> None:
     """Validate Track B or Track C training parameters."""
     if cfg.track not in {"track_b", "track_c"}:
         raise ValueError(f"Unsupported track {cfg.track!r}; expected 'track_b' or 'track_c'")
+    if cfg.track == "track_c" and cfg.dpo_dataset_path is not None:
+        raise ValueError("Track C (CF BYO-LoRA) does not support --dpo-dataset; use track_b")
     if cfg.track == "track_b" and cfg.base_model not in TRACK_B_MODELS:
         raise ValueError(
             f"Track B base_model {cfg.base_model!r} must be one of {TRACK_B_MODELS}"
         )
+    if (
+        not isinstance(cfg.output_name, str)
+        or not _OUTPUT_NAME_RE.fullmatch(cfg.output_name)
+        or cfg.output_name in {".", ".."}
+    ):
+        raise ValueError(
+            f"output_name must be a single-segment name matching {_OUTPUT_NAME_RE.pattern}, got {cfg.output_name!r}"
+        )
+
     lora_r = _require_int(cfg.lora_r, "lora_r")
-    _require_int(cfg.lora_alpha, "lora_alpha")
-    _require_int(cfg.max_seq_length, "max_seq_length")
+    lora_alpha = _require_int(cfg.lora_alpha, "lora_alpha")
+    if lora_alpha < 1:
+        raise ValueError(f"lora_alpha must be >= 1, got {lora_alpha}")
+    lora_dropout = _require_finite_float(cfg.lora_dropout, "lora_dropout")
+    if not (0.0 <= lora_dropout < 1.0):
+        raise ValueError(f"lora_dropout ({lora_dropout}) must be in [0, 1)")
+
+    max_seq = _require_int(cfg.max_seq_length, "max_seq_length")
+    if max_seq < 1:
+        raise ValueError(f"max_seq_length must be >= 1, got {max_seq}")
+    if cfg.base_model == "Qwen/Qwen3.5-9B" and max_seq > QWEN35_9B_MAX_SEQ_LENGTH:
+        raise ValueError(
+            f"max_seq_length ({max_seq}) exceeds L4 24 GB safe limit ({QWEN35_9B_MAX_SEQ_LENGTH}) for Qwen/Qwen3.5-9B"
+        )
+
     if cfg.track == "track_c":
         if cfg.base_model != DEFAULT_TRACK_C_MODEL:
             raise ValueError(
@@ -93,6 +134,14 @@ def validate_modal_config(cfg: ModalTrainingConfig) -> None:
             )
     elif lora_r < 1:
         raise ValueError("lora_r must be >= 1")
+
+    sft_epochs = _require_int(cfg.num_sft_epochs, "num_sft_epochs")
+    if sft_epochs < 1:
+        raise ValueError(f"num_sft_epochs must be >= 1, got {sft_epochs}")
+    dpo_epochs = _require_int(cfg.num_dpo_epochs, "num_dpo_epochs")
+    if dpo_epochs < 1:
+        raise ValueError(f"num_dpo_epochs must be >= 1, got {dpo_epochs}")
+
     if cfg.gpu != MODAL_GPU:
         raise ValueError(f"Modal GPU must be {MODAL_GPU!r}, got {cfg.gpu!r}")
     max_containers = _require_int(cfg.max_containers, "max_containers")
@@ -100,88 +149,15 @@ def validate_modal_config(cfg: ModalTrainingConfig) -> None:
         raise ValueError(
             f"max_containers must be {MODAL_MAX_CONTAINERS} for free-credit safety"
         )
-    if isinstance(cfg.dpo_beta, bool) or cfg.dpo_beta <= 0:
+    dpo_beta = _require_finite_float(cfg.dpo_beta, "dpo_beta")
+    if dpo_beta <= 0.0:
         raise ValueError("dpo_beta must be positive")
-    if isinstance(cfg.learning_rate, bool) or cfg.learning_rate <= 0:
+    lr = _require_finite_float(cfg.learning_rate, "learning_rate")
+    if lr <= 0.0:
         raise ValueError("learning_rate must be positive")
-
-
-def validate_cf_byo_lora_adapter(adapter_dir: Path | str) -> dict[str, Any]:
-    """Validate an exported adapter directory for Cloudflare Workers AI BYO-LoRA.
-
-    Checks:
-      1. ``adapter_config.json`` exists and is valid JSON.
-      2. Unquantized: ``quantization`` (if set) is ``"none"``/``None``, no
-         ``quantization_config``, and ``load_in_4bit``/``load_in_8bit`` are falsy.
-      3. Rank ``1 <= r <= 32``.
-      4. ``model_type`` in ``{"mistral", "gemma", "gemma2", "llama"}``.
-      5. ``adapter_model.safetensors`` exists and is non-empty.
-      6. Total adapter directory size is strictly ``< 300 * 1024 * 1024`` bytes.
-    """
-    root = Path(adapter_dir)
-    if not root.is_dir():
-        raise ValueError(f"Adapter directory does not exist: {root}")
-
-    config_path = root / "adapter_config.json"
-    if not config_path.is_file():
-        raise ValueError(f"Missing required adapter_config.json in {root}")
-
-    try:
-        config = json.loads(config_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Invalid JSON in {config_path}: {exc}") from exc
-    if not isinstance(config, Mapping):
-        raise ValueError(f"{config_path} must contain a JSON object")
-
-    quant_val = config.get("quantization")
-    if quant_val is not None and str(quant_val).strip().lower() != "none":
-        raise ValueError(
-            f"CF BYO-LoRA requires unquantized adapter (quantization='none'), got {quant_val!r}"
-        )
-    if config.get("quantization_config") is not None:
-        raise ValueError("CF BYO-LoRA rejects adapters with quantization_config")
-    if config.get("load_in_4bit") or config.get("load_in_8bit"):
-        raise ValueError("CF BYO-LoRA rejects 4-bit/8-bit quantized adapters")
-
-    rank = config.get("r")
-    if isinstance(rank, bool) or not isinstance(rank, int) or not (1 <= rank <= CF_BYO_LORA_MAX_RANK):
-        raise ValueError(
-            f"CF BYO-LoRA requires integer LoRA rank 1 <= r <= {CF_BYO_LORA_MAX_RANK}, got {rank!r}"
-        )
-
-    raw_model_type = config.get("model_type")
-    if not isinstance(raw_model_type, str) or not raw_model_type.strip():
-        raise ValueError("adapter_config.json must specify 'model_type' for CF BYO-LoRA")
-    model_type = raw_model_type.strip().lower()
-    if model_type not in CF_BYO_LORA_MODEL_TYPES:
-        raise ValueError(
-            f"Unsupported CF BYO-LoRA model_type {model_type!r}; allowed: "
-            f"{sorted(CF_BYO_LORA_MODEL_TYPES)}"
-        )
-
-    weights_path = root / "adapter_model.safetensors"
-    if not weights_path.is_file():
-        raise ValueError(f"Missing required adapter_model.safetensors in {root}")
-    weights_size = weights_path.stat().st_size
-    if weights_size <= 0:
-        raise ValueError(f"adapter_model.safetensors in {root} must not be empty")
-
-    total_bytes = sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
-    if total_bytes >= CF_BYO_LORA_MAX_BYTES:
-        raise ValueError(
-            f"CF BYO-LoRA adapter total size ({total_bytes} bytes) exceeds limit "
-            f"(< {CF_BYO_LORA_MAX_BYTES} bytes)"
-        )
-
-    return {
-        "valid": True,
-        "adapter_dir": str(root),
-        "model_type": model_type,
-        "r": rank,
-        "quantization": "none",
-        "adapter_safetensors_bytes": weights_size,
-        "total_bytes": total_bytes,
-    }
+    sim_thresh = _require_finite_float(cfg.similarity_threshold, "similarity_threshold")
+    if not (0.0 < sim_thresh <= 1.0):
+        raise ValueError(f"similarity_threshold ({sim_thresh}) must be in (0, 1]")
 
 
 def get_modal_spec(cfg: ModalTrainingConfig) -> dict[str, Any]:
@@ -237,7 +213,7 @@ def _train_bf16_sft_and_dpo_remote(
     lora_cfg = LoraConfig(
         r=int(cfg_dict["lora_r"]),
         lora_alpha=int(cfg_dict["lora_alpha"]),
-        lora_dropout=0.05,
+        lora_dropout=float(cfg_dict.get("lora_dropout", DEFAULT_LORA_DROPOUT)),
         bias="none",
         task_type="CAUSAL_LM",
         target_modules=[
@@ -254,15 +230,18 @@ def _train_bf16_sft_and_dpo_remote(
     sft_texts = [
         {
             "text": tokenizer.apply_chat_template(
-                row["messages"], tokenize=False, add_generation_prompt=False
+                extract_sft_messages(row, require_assistant=True),
+                tokenize=False,
+                add_generation_prompt=False,
             )
         }
         for row in sft_rows
     ]
     sft_ds = Dataset.from_list(sft_texts)
-    sft_args = SFTConfig(
-        output_dir=str(sft_dir),
+    sft_args = build_sft_config(
+        SFTConfig,
         max_seq_length=int(cfg_dict["max_seq_length"]),
+        output_dir=str(sft_dir),
         per_device_train_batch_size=1,
         gradient_accumulation_steps=8,
         learning_rate=float(cfg_dict["learning_rate"]),
@@ -285,8 +264,13 @@ def _train_bf16_sft_and_dpo_remote(
     if dpo_rows and cfg_dict["track"] == "track_b":
         dpo_formatted = []
         for row in dpo_rows:
-            prompt_str = tokenizer.apply_chat_template(
-                row["prompt"], tokenize=False, add_generation_prompt=True
+            raw_prompt = row["prompt"]
+            prompt_str = (
+                tokenizer.apply_chat_template(
+                    raw_prompt, tokenize=False, add_generation_prompt=True
+                )
+                if isinstance(raw_prompt, list)
+                else str(raw_prompt)
             )
             chosen_str = row["chosen"][0]["content"] if isinstance(row["chosen"], list) else str(row["chosen"])
             rejected_str = (
@@ -300,6 +284,9 @@ def _train_bf16_sft_and_dpo_remote(
             output_dir=str(final_dir),
             beta=float(cfg_dict["dpo_beta"]),
             learning_rate=float(cfg_dict["learning_rate"]),
+            max_length=int(cfg_dict["max_seq_length"]),
+            model_adapter_name="default",
+            ref_adapter_name="sft_ref",
             per_device_train_batch_size=1,
             gradient_accumulation_steps=8,
             num_train_epochs=int(cfg_dict["num_dpo_epochs"]),
@@ -308,8 +295,8 @@ def _train_bf16_sft_and_dpo_remote(
             save_strategy="no",
             report_to="none",
         )
-        # Reload a fresh unadapted base model before wrapping with SFT LoRA for DPO,
-        # avoiding double-PEFT wrapping on SFTTrainer's in-place mutated model.
+        # Reload a fresh unadapted base model, load trainable policy SFT adapter + frozen
+        # SFT reference adapter so DPO optimizes against the SFT policy rather than pre-SFT base.
         del sft_trainer
         del model
         if torch.cuda.is_available():
@@ -322,7 +309,14 @@ def _train_bf16_sft_and_dpo_remote(
             trust_remote_code=False,
         )
         dpo_base_model.config.use_cache = False
-        policy_model = PeftModel.from_pretrained(dpo_base_model, str(sft_dir), is_trainable=True)
+        policy_model = PeftModel.from_pretrained(
+            dpo_base_model,
+            str(sft_dir),
+            adapter_name="default",
+            is_trainable=True,
+        )
+        policy_model.load_adapter(str(sft_dir), adapter_name="sft_ref", is_trainable=False)
+        policy_model.set_adapter("default")
         dpo_trainer = DPOTrainer(
             model=policy_model,
             ref_model=None,
@@ -331,6 +325,8 @@ def _train_bf16_sft_and_dpo_remote(
             processing_class=tokenizer,
         )
         dpo_trainer.train()
+        dpo_trainer.model.set_adapter("default")
+        dpo_trainer.model.delete_adapter("sft_ref")
         dpo_trainer.model.save_pretrained(str(final_dir))
     else:
         final_dir.mkdir(parents=True, exist_ok=True)
@@ -508,9 +504,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-name", default=None)
     parser.add_argument("--lora-r", type=int, default=DEFAULT_LORA_R)
     parser.add_argument("--lora-alpha", type=int, default=DEFAULT_LORA_ALPHA)
+    parser.add_argument("--lora-dropout", type=float, default=DEFAULT_LORA_DROPOUT)
     parser.add_argument("--dpo-beta", type=float, default=DEFAULT_DPO_BETA)
     parser.add_argument("--lr", type=float, default=DEFAULT_DPO_LR)
-    parser.add_argument("--max-seq-length", type=int, default=2048)
+    parser.add_argument("--max-seq-length", type=int, default=None)
+    parser.add_argument("--num-sft-epochs", type=int, default=2)
+    parser.add_argument("--num-dpo-epochs", type=int, default=1)
     parser.add_argument("--similarity-threshold", type=float, default=DEFAULT_SIMILARITY_THRESHOLD)
     parser.add_argument("--validate-cf-adapter", default=None)
     parser.add_argument("--out-config", default=None)
@@ -521,19 +520,24 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_arg_parser().parse_args(argv)
     default_model = DEFAULT_TRACK_B_MODEL if args.track == "track_b" else DEFAULT_TRACK_C_MODEL
+    resolved_model = args.base_model or default_model
     default_output = "qwen35-4b-bf16-dpo" if args.track == "track_b" else "mistral-7b-cf-byo-lora"
+    default_max_seq = QWEN35_9B_MAX_SEQ_LENGTH if resolved_model == "Qwen/Qwen3.5-9B" else 2048
     cfg = ModalTrainingConfig(
         track=args.track,
-        base_model=args.base_model or default_model,
+        base_model=resolved_model,
         sft_dataset_path=args.sft_dataset,
         dpo_dataset_path=args.dpo_dataset,
         held_out_path=args.held_out,
         output_name=args.output_name or default_output,
         lora_r=args.lora_r,
         lora_alpha=args.lora_alpha,
+        lora_dropout=args.lora_dropout,
         dpo_beta=args.dpo_beta,
         learning_rate=args.lr,
-        max_seq_length=args.max_seq_length,
+        max_seq_length=default_max_seq if args.max_seq_length is None else args.max_seq_length,
+        num_sft_epochs=args.num_sft_epochs,
+        num_dpo_epochs=args.num_dpo_epochs,
         similarity_threshold=args.similarity_threshold,
     )
     summary = run_modal_pipeline(

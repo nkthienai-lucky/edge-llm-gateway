@@ -221,7 +221,7 @@ export default {
               `Method ${req.method} is not allowed on /v1/models.`,
             );
           }
-          const res = await handleListModels(req, env, auth);
+          const res = await handleListModels(req, env, auth, ctx, requestId);
           return withRequestId(res, requestId);
         }
 
@@ -322,7 +322,8 @@ export default {
         `DELETE FROM flywheel_samples
          WHERE rowid IN (
            SELECT rowid FROM flywheel_samples
-           WHERE (schema_valid = 0 OR (judge_score IS NOT NULL AND judge_score < 0.85))
+           WHERE split = 'unassigned'
+             AND (schema_valid = 0 OR (judge_score IS NOT NULL AND judge_score < 0.85))
              AND created_at < ?1
            LIMIT 5000
          )`,

@@ -11,6 +11,7 @@ use futures_util::StreamExt;
 use gw_core::scrub_pii;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
+use unicode_normalization::UnicodeNormalization;
 use url::Url;
 
 use crate::AppState;
@@ -254,6 +255,78 @@ fn matches_single_type(val: &Value, expected: &str) -> bool {
     }
 }
 
+fn i64_eq_f64(i: i64, f: f64) -> bool {
+    f.is_finite()
+        && f.fract() == 0.0
+        && (i64::MIN as f64..9_223_372_036_854_775_808.0).contains(&f)
+        && (f as i64) == i
+}
+
+fn u64_eq_f64(u: u64, f: f64) -> bool {
+    f.is_finite()
+        && f.fract() == 0.0
+        && (0.0..18_446_744_073_709_551_616.0).contains(&f)
+        && (f as u64) == u
+}
+
+fn json_numbers_equal(a: &serde_json::Number, b: &serde_json::Number) -> bool {
+    if let (Some(ia), Some(ib)) = (a.as_i64(), b.as_i64()) {
+        return ia == ib;
+    }
+    if let (Some(ua), Some(ub)) = (a.as_u64(), b.as_u64()) {
+        return ua == ub;
+    }
+    if let (Some(ia), Some(ub)) = (a.as_i64(), b.as_u64()) {
+        return u64::try_from(ia).is_ok_and(|ua| ua == ub);
+    }
+    if let (Some(ua), Some(ib)) = (a.as_u64(), b.as_i64()) {
+        return u64::try_from(ib).is_ok_and(|ub| ua == ub);
+    }
+    match (a.as_f64(), b.as_f64()) {
+        (Some(fa), Some(fb)) if fa.is_finite() && fb.is_finite() => {
+            if let Some(ia) = a.as_i64() {
+                i64_eq_f64(ia, fb)
+            } else if let Some(ib) = b.as_i64() {
+                i64_eq_f64(ib, fa)
+            } else if let Some(ua) = a.as_u64() {
+                u64_eq_f64(ua, fb)
+            } else if let Some(ub) = b.as_u64() {
+                u64_eq_f64(ub, fa)
+            } else {
+                fa == fb
+            }
+        }
+        _ => a == b,
+    }
+}
+
+fn json_enum_values_equal(a: &Value, b: &Value, depth: usize) -> bool {
+    if depth > MAX_SCHEMA_DEPTH {
+        return false;
+    }
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Number(x), Value::Number(y)) => json_numbers_equal(x, y),
+        (Value::String(x), Value::String(y)) => x.nfc().eq(y.nfc()),
+        (Value::Array(xs), Value::Array(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys.iter())
+                    .all(|(lx, ly)| json_enum_values_equal(lx, ly, depth + 1))
+        }
+        (Value::Object(ox), Value::Object(oy)) => {
+            ox.len() == oy.len()
+                && ox.iter().all(|(k, vx)| {
+                    oy.get(k)
+                        .is_some_and(|vy| json_enum_values_equal(vx, vy, depth + 1))
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Subset JSON Schema validator matching `worker/src/schema-check.ts`.
 pub fn validate_json_against_schema(
     value: &Value,
@@ -290,7 +363,10 @@ pub fn validate_json_against_schema(
         let Some(allowed) = enum_val.as_array() else {
             return Err("Invalid 'enum' constraint in schema.".to_string());
         };
-        if !allowed.iter().any(|cand| cand == value) {
+        if !allowed
+            .iter()
+            .any(|cand| json_enum_values_equal(cand, value, depth))
+        {
             return Err("Value is not included in allowed enum values.".to_string());
         }
     }
@@ -2008,5 +2084,47 @@ mod tests {
         assert_eq!(big_res.prompt_tokens, 100);
         assert_eq!(big_res.completion_tokens, 900);
         assert_eq!(big_res.output_chars, 40_960);
+    }
+
+    #[test]
+    fn schema_enum_matches_numeric_equivalence_and_nfc_unicode() {
+        let schema_num: Map<String, Value> = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "score": { "enum": [1, 2.5, 0] },
+                "label": { "enum": ["Tiếng Việt"] }
+            },
+            "required": ["score", "label"]
+        }))
+        .unwrap();
+
+        // NFD "Tiếng Việt": "Tie\u{0302}\u{0301}ng Vie\u{0323}\u{0302}t"
+        let nfd_label = "Tie\u{0302}\u{0301}ng Vie\u{0323}\u{0302}t";
+        let candidate_ok = json!({
+            "score": 1.0,
+            "label": nfd_label
+        });
+        assert!(validate_json_against_schema(&candidate_ok, &schema_num, 0).is_ok());
+
+        let candidate_neg_zero = json!({
+            "score": -0.0,
+            "label": "Tiếng Việt"
+        });
+        assert!(validate_json_against_schema(&candidate_neg_zero, &schema_num, 0).is_ok());
+
+        let candidate_bad = json!({
+            "score": 1.5,
+            "label": "Tiếng Việt"
+        });
+        assert!(validate_json_against_schema(&candidate_bad, &schema_num, 0).is_err());
+
+        // > 2^53 precision is preserved (9007199254740993 != 9007199254740992.0)
+        let schema_big: Map<String, Value> = serde_json::from_value(json!({
+            "enum": [9_007_199_254_740_992.0]
+        }))
+        .unwrap();
+        assert!(
+            validate_json_against_schema(&json!(9_007_199_254_740_993i64), &schema_big, 0).is_err()
+        );
     }
 }

@@ -11,9 +11,16 @@ use serde_json::{Map, Value, json};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::burst::join_url;
-use crate::control::{CommandOutcome, build_http_client, format_response_outcome};
+use crate::control::{
+    CommandOutcome, build_http_client, format_response_outcome, sanitize_url_for_error,
+    scrub_json_strings,
+};
 
 const MAX_SCHEMA_DEPTH: usize = 16;
+const PROMOTION_MIN_ABSTENTION_ACCURACY: f64 = 0.90;
+const PROMOTION_MAX_P95_TTFT_MS: f64 = 1200.0;
+/// IEEE-754 comparison tolerance matching `worker/src/admin-flywheel.ts`.
+const GATE_FLOAT_EPSILON: f64 = 1e-12;
 
 /// Target lifecycle status for `gw-cli model promote`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -194,22 +201,7 @@ fn scrub_json_field(obj: &mut Map<String, Value>, key: &str) -> Result<()> {
     let Some(val) = obj.get_mut(key) else {
         return Ok(());
     };
-    match val {
-        Value::String(s) => {
-            *val = Value::String(scrub_pii(s));
-        }
-        Value::Null => {}
-        ref other => {
-            let serialized = serde_json::to_string(other)
-                .with_context(|| format!("failed to serialize '{key}' for PII scrubbing"))?;
-            let scrubbed = scrub_pii(&serialized);
-            if let Ok(parsed) = serde_json::from_str::<Value>(&scrubbed) {
-                *val = parsed;
-            } else {
-                *val = Value::String(scrubbed);
-            }
-        }
-    }
+    scrub_json_strings(val);
     Ok(())
 }
 
@@ -561,9 +553,11 @@ fn teacher_chat_url(base_or_full: &str) -> String {
 fn validate_path_segment<'a>(label: &str, raw: &'a str) -> Result<&'a str> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
-        || trimmed
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#'))
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | '%')
+        })
     {
         anyhow::bail!("invalid {label} path segment: '{trimmed}'");
     }
@@ -614,14 +608,17 @@ async fn call_teacher_judge(
         req = req.bearer_auth(key);
     }
 
+    let safe_target = sanitize_url_for_error(&target);
     let resp = req
         .send()
         .await
-        .with_context(|| format!("POST {target} teacher judge failed"))?;
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("POST {safe_target} teacher judge failed"))?;
     let status = resp.status();
     let body = resp
         .text()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("failed to read teacher judge response")?;
     if !status.is_success() {
         bail!(
@@ -691,18 +688,21 @@ pub async fn run_flywheel_export(cfg: &FlywheelExportConfig) -> Result<CommandOu
         query.push(("split", sp));
     }
 
+    let safe_target = sanitize_url_for_error(&target);
     let resp = client
         .get(&target)
         .bearer_auth(&cfg.admin_token)
         .query(&query)
         .send()
         .await
-        .with_context(|| format!("GET {target} failed"))?;
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("GET {safe_target} failed"))?;
 
     let status = resp.status();
     let body = resp
         .text()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("failed to read /admin/flywheel/export response body")?;
     if !status.is_success() {
         return Ok(format_response_outcome(
@@ -781,8 +781,8 @@ pub async fn run_flywheel_score(cfg: &FlywheelScoreConfig) -> Result<CommandOutc
     };
 
     let mut out_lines = Vec::new();
+    let mut push_items: Vec<(String, f64, i64)> = Vec::new();
     let mut score_sum = 0.0f64;
-    let mut pushed = 0usize;
 
     for (idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
@@ -833,7 +833,7 @@ pub async fn run_flywheel_score(cfg: &FlywheelScoreConfig) -> Result<CommandOutc
         obj.insert("schema_valid".to_string(), json!(schema_valid_int));
         score_sum += final_score;
 
-        if let Some((ref gw_url, ref admin_token)) = gateway_auth {
+        if gateway_auth.is_some() {
             let raw_sample_id = obj
                 .get("id")
                 .and_then(Value::as_str)
@@ -846,9 +846,23 @@ pub async fn run_flywheel_score(cfg: &FlywheelScoreConfig) -> Result<CommandOutc
                         cfg.input.display()
                     )
                 })?;
-            let sample_id = validate_path_segment("sample id", raw_sample_id)?;
+            let sample_id = validate_path_segment("sample id", raw_sample_id)?.to_string();
+            push_items.push((sample_id, final_score, schema_valid_int));
+        }
+
+        out_lines.push(serde_json::to_string(&row)?);
+    }
+
+    // Persist scored JSONL before remote PATCHes so partial push failures never lose scored output.
+    write_jsonl_lines(&cfg.out, &out_lines)?;
+
+    let mut pushed = 0usize;
+    if let Some((ref gw_url, ref admin_token)) = gateway_auth {
+        let c = client.as_ref().expect("http client built");
+        let total = push_items.len();
+        for (sample_id, final_score, schema_valid_int) in &push_items {
             let patch_url = join_url(gw_url, &format!("/admin/flywheel/samples/{sample_id}"));
-            let c = client.as_ref().expect("http client built");
+            let safe_patch_url = sanitize_url_for_error(&patch_url);
             let resp = c
                 .patch(&patch_url)
                 .bearer_auth(admin_token)
@@ -858,27 +872,38 @@ pub async fn run_flywheel_score(cfg: &FlywheelScoreConfig) -> Result<CommandOutc
                 }))
                 .send()
                 .await
-                .with_context(|| format!("PATCH {patch_url} failed"))?;
+                .map_err(reqwest::Error::without_url)
+                .with_context(|| {
+                    format!(
+                        "Failed pushing sample '{sample_id}' to {safe_patch_url} (already pushed {pushed} of {total} samples; output saved to {})",
+                        cfg.out.display()
+                    )
+                })?;
             let status = resp.status();
             let body = resp
                 .text()
                 .await
-                .context("failed to read PATCH /admin/flywheel/samples/:id body")?;
+                .map_err(reqwest::Error::without_url)
+                .with_context(|| {
+                    format!(
+                        "Failed reading PATCH response for sample '{sample_id}' from {safe_patch_url} (already pushed {pushed} of {total} samples; output saved to {})",
+                        cfg.out.display()
+                    )
+                })?;
             if !status.is_success() {
-                return Ok(format_response_outcome(
-                    "flywheel score push",
-                    status,
-                    &body,
-                    true,
-                ));
+                let mut outcome =
+                    format_response_outcome("flywheel score push", status, &body, true);
+                outcome.stderr = format!(
+                    "{} (sample '{sample_id}'; already pushed {pushed} of {total} samples; output saved to {})",
+                    outcome.stderr,
+                    cfg.out.display()
+                );
+                return Ok(outcome);
             }
             pushed += 1;
         }
-
-        out_lines.push(serde_json::to_string(&row)?);
     }
 
-    write_jsonl_lines(&cfg.out, &out_lines)?;
     let avg = if out_lines.is_empty() {
         0.0
     } else {
@@ -1047,6 +1072,19 @@ fn evaluate_tool_call_response(
 /// Executes `gw-cli eval`, measuring schema pass rate, Field F1, abstention accuracy,
 /// and P50/P95 latency against optional `baseline.json` regression gates.
 pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
+    if cfg.limit == Some(0) {
+        bail!("--limit must be >= 1");
+    }
+    if !cfg.min_schema_pass.is_finite() || !(0.0..=1.0).contains(&cfg.min_schema_pass) {
+        bail!("--min-schema-pass must be a finite number between 0.0 and 1.0");
+    }
+    if !cfg.max_p95_multiplier.is_finite() || cfg.max_p95_multiplier <= 0.0 {
+        bail!("--max-p95-multiplier must be a finite number > 0.0");
+    }
+    if !cfg.min_f1_ratio.is_finite() || !(0.0..=1.0).contains(&cfg.min_f1_ratio) {
+        bail!("--min-f1-ratio must be a finite number between 0.0 and 1.0");
+    }
+
     let raw = std::fs::read_to_string(&cfg.dataset)
         .with_context(|| format!("failed to read dataset {}", cfg.dataset.display()))?;
 
@@ -1187,32 +1225,43 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
     let p50_ttft_ms = (percentile(&latencies_ms, 0.50) * 100.0).round() / 100.0;
     let p95_ttft_ms = (percentile(&latencies_ms, 0.95) * 100.0).round() / 100.0;
 
+    // All float gate comparisons use `GATE_FLOAT_EPSILON` (1e-12) consistently to avoid
+    // IEEE-754 representation artifacts while matching `worker/src/admin-flywheel.ts`.
     let mut failures = Vec::new();
     if errors > 0 {
         failures.push(format!("errors ({errors}) > 0"));
     }
-    if schema_pass_rate + 1e-12 < cfg.min_schema_pass {
+    if schema_pass_rate + GATE_FLOAT_EPSILON < cfg.min_schema_pass {
         failures.push(format!(
-            "schema_pass_rate ({schema_pass_rate:.4}) < min_schema_pass ({:.4})",
+            "schema_pass_rate ({schema_pass_rate:.6}) < min_schema_pass ({:.6})",
             cfg.min_schema_pass
         ));
     }
-    if abstention_accuracy + 1e-12 < 0.90 {
+    if abstention_accuracy + GATE_FLOAT_EPSILON < PROMOTION_MIN_ABSTENTION_ACCURACY {
         failures.push(format!(
-            "abstention_accuracy ({abstention_accuracy:.4}) < 0.9000"
+            "abstention_accuracy ({abstention_accuracy:.6}) < {PROMOTION_MIN_ABSTENTION_ACCURACY:.6}"
+        ));
+    }
+    let max_p95 = if let Some(ref base) = baseline {
+        let scaled = base.p95_ttft_ms * cfg.max_p95_multiplier;
+        if cfg.max_p95_multiplier <= 1.0 {
+            scaled.min(PROMOTION_MAX_P95_TTFT_MS)
+        } else {
+            scaled
+        }
+    } else {
+        PROMOTION_MAX_P95_TTFT_MS * cfg.max_p95_multiplier
+    };
+    if p95_ttft_ms > max_p95 + GATE_FLOAT_EPSILON {
+        failures.push(format!(
+            "p95_ttft_ms ({p95_ttft_ms:.2}) > max ({max_p95:.2})"
         ));
     }
     if let Some(ref base) = baseline {
-        let max_p95 = base.p95_ttft_ms * cfg.max_p95_multiplier;
-        if p95_ttft_ms > max_p95 {
-            failures.push(format!(
-                "p95_ttft_ms ({p95_ttft_ms:.2}) > baseline max ({max_p95:.2})"
-            ));
-        }
         let min_f1 = base.teacher_field_f1 * cfg.min_f1_ratio;
-        if field_f1 + 1e-12 < min_f1 {
+        if field_f1 + GATE_FLOAT_EPSILON < min_f1 {
             failures.push(format!(
-                "field_f1 ({field_f1:.4}) < min_f1_ratio * teacher_field_f1 ({min_f1:.4})"
+                "field_f1 ({field_f1:.6}) < min_f1_ratio * teacher_field_f1 ({min_f1:.6})"
             ));
         }
     }
@@ -1279,18 +1328,21 @@ pub async fn run_model_register(cfg: &ModelRegisterConfig) -> Result<CommandOutc
             .insert("teacher_field_f1".to_string(), json!(tf1));
     }
 
+    let safe_target = sanitize_url_for_error(&target);
     let resp = client
         .post(&target)
         .bearer_auth(&cfg.admin_token)
         .json(&payload)
         .send()
         .await
-        .with_context(|| format!("POST {target} failed"))?;
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("POST {safe_target} failed"))?;
 
     let status = resp.status();
     let body = resp
         .text()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("failed to read /admin/models response body")?;
     Ok(format_response_outcome(
         "model register",
@@ -1322,18 +1374,21 @@ pub async fn run_model_promote(cfg: &ModelPromoteConfig) -> Result<CommandOutcom
             .insert("teacher_field_f1".to_string(), json!(tf1));
     }
 
+    let safe_target = sanitize_url_for_error(&target);
     let resp = client
         .patch(&target)
         .bearer_auth(&cfg.admin_token)
         .json(&payload)
         .send()
         .await
-        .with_context(|| format!("PATCH {target} failed"))?;
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("PATCH {safe_target} failed"))?;
 
     let status = resp.status();
     let body = resp
         .text()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("failed to read /admin/models/:id response body")?;
     Ok(format_response_outcome(
         "model promote",
@@ -1341,4 +1396,44 @@ pub async fn run_model_promote(cfg: &ModelPromoteConfig) -> Result<CommandOutcom
         &body,
         true,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_path_segment_rejects_traversal_percent_and_delimiters() {
+        for bad in [
+            "", "   ", ".", "..", "mv%2f1", "a/b", "a\\b", "a?b=1", "a#frag", "a b", "a\nb",
+        ] {
+            assert!(
+                validate_path_segment("model id", bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+        assert_eq!(
+            validate_path_segment("model id", " mv_qwen3.5_4b-v1 ").unwrap(),
+            "mv_qwen3.5_4b-v1"
+        );
+    }
+
+    #[test]
+    fn sanitize_url_for_error_strips_userinfo_query_and_fragment() {
+        assert_eq!(
+            sanitize_url_for_error(
+                "https://alice:secret123@gw.example.com:8443/admin/keys?token=abc#frag"
+            ),
+            "https://gw.example.com:8443/admin/keys"
+        );
+        assert_eq!(
+            sanitize_url_for_error("http://user@127.0.0.1:8787/health?x=1"),
+            "http://127.0.0.1:8787/health"
+        );
+        // Malformed URL fallback also strips userinfo, query, and fragment
+        assert_eq!(
+            sanitize_url_for_error("http://user:pass@[bad/path?tok=1#f"),
+            "http://[bad/path"
+        );
+    }
 }

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import inspect
 import json
 import os
 import subprocess
@@ -41,13 +42,15 @@ DEFAULT_GPU = "L4"
 DEFAULT_MAX_CONTAINERS = 1
 DEFAULT_SCALEDOWN_WINDOW = 120
 DEFAULT_MAX_LORAS = 4
-DEFAULT_GUIDED_DECODING_BACKEND = "xgrammar"
+DEFAULT_STRUCTURED_OUTPUTS_BACKEND = "xgrammar"
+DEFAULT_GUIDED_DECODING_BACKEND = DEFAULT_STRUCTURED_OUTPUTS_BACKEND
 VLLM_HOST = "127.0.0.1"
 VLLM_PORT = 8000
 HF_CACHE_VOLUME_NAME = "gw-hf-cache"
 ARTIFACTS_VOLUME_NAME = "gw-train-artifacts"
 VLLM_READY_TIMEOUT_SEC = 300.0
 LOCAL_HEALTH_PROBE_TIMEOUT_SEC = 1.5
+MAX_REQUEST_BYTES = 1024 * 1024
 
 
 def resolve_serving_config(
@@ -111,8 +114,8 @@ def build_vllm_command(
         "--enable-lora",
         "--max-loras",
         str(cfg["max_loras"]),
-        "--guided-decoding-backend",
-        DEFAULT_GUIDED_DECODING_BACKEND,
+        "--structured-outputs-config.backend",
+        DEFAULT_STRUCTURED_OUTPUTS_BACKEND,
         "--enable-sleep-mode",
         "--host",
         VLLM_HOST,
@@ -160,7 +163,8 @@ def get_serving_spec(
         "quantization": cfg["quantization"],
         "enable_lora": True,
         "max_loras": cfg["max_loras"],
-        "guided_decoding_backend": DEFAULT_GUIDED_DECODING_BACKEND,
+        "structured_outputs_backend": DEFAULT_STRUCTURED_OUTPUTS_BACKEND,
+        "guided_decoding_backend": DEFAULT_STRUCTURED_OUTPUTS_BACKEND,
         "enable_sleep_mode": True,
         "vllm_host": VLLM_HOST,
         "vllm_port": VLLM_PORT,
@@ -192,8 +196,13 @@ def _local_http_request(
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if payload is not None else {}
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-        return int(resp.status), resp.read()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            return int(resp.status), resp.read()
+    except urllib.error.HTTPError as exc:
+        with exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Local vLLM {method} {path} returned HTTP {exc.code}: {err_body}") from exc
 
 
 def _wait_for_vllm_ready(proc: subprocess.Popen[Any], timeout_sec: float = VLLM_READY_TIMEOUT_SEC) -> None:
@@ -305,9 +314,66 @@ def create_fastapi_app(
                 },
             )
 
+        content_length_raw = request.headers.get("content-length")
+        if content_length_raw is not None:
+            try:
+                content_length = int(content_length_raw)
+            except ValueError:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": {
+                            "message": "Invalid Content-Length header.",
+                            "type": "invalid_request_error",
+                            "code": "invalid_content_length",
+                        }
+                    },
+                )
+            if content_length > MAX_REQUEST_BYTES:
+                return JSONResponse(
+                    status_code=413,
+                    content={
+                        "error": {
+                            "message": f"Request body exceeds maximum size of {MAX_REQUEST_BYTES} bytes.",
+                            "type": "invalid_request_error",
+                            "code": "payload_too_large",
+                        }
+                    },
+                )
+
+        if hasattr(request, "stream"):
+            chunks = bytearray()
+            async for chunk in request.stream():
+                chunks.extend(chunk)
+                if len(chunks) > MAX_REQUEST_BYTES:
+                    return JSONResponse(
+                        status_code=413,
+                        content={
+                            "error": {
+                                "message": f"Request body exceeds maximum size of {MAX_REQUEST_BYTES} bytes.",
+                                "type": "invalid_request_error",
+                                "code": "payload_too_large",
+                            }
+                        },
+                    )
+            raw_body = bytes(chunks)
+        else:
+            raw_body = await request.body()
+            if len(raw_body) > MAX_REQUEST_BYTES:
+                return JSONResponse(
+                    status_code=413,
+                    content={
+                        "error": {
+                            "message": f"Request body exceeds maximum size of {MAX_REQUEST_BYTES} bytes.",
+                            "type": "invalid_request_error",
+                            "code": "payload_too_large",
+                        }
+                    },
+                )
+
         try:
-            payload = await request.json()
-        except (ValueError, json.JSONDecodeError):
+            payload = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
             return JSONResponse(
                 status_code=400,
                 content={
@@ -337,6 +403,30 @@ def create_fastapi_app(
         is_stream = bool(payload.get("stream"))
         upstream_url = f"{vllm_base_url}/v1/chat/completions"
 
+        def _timeout_response() -> Response:
+            return JSONResponse(
+                status_code=504,
+                content={
+                    "error": {
+                        "message": "Upstream vLLM request timed out.",
+                        "type": "timeout_error",
+                        "code": "gateway_timeout",
+                    }
+                },
+            )
+
+        def _bad_gateway_response() -> Response:
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "error": {
+                        "message": "Upstream vLLM request failed.",
+                        "type": "upstream_error",
+                        "code": "bad_gateway",
+                    }
+                },
+            )
+
         if is_stream:
             client = httpx.AsyncClient(
                 timeout=httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
@@ -344,6 +434,12 @@ def create_fastapi_app(
             stream_ctx = client.stream("POST", upstream_url, json=payload)
             try:
                 upstream_resp = await stream_ctx.__aenter__()
+            except httpx.TimeoutException:
+                await client.aclose()
+                return _timeout_response()
+            except httpx.HTTPError:
+                await client.aclose()
+                return _bad_gateway_response()
             except Exception:
                 await client.aclose()
                 raise
@@ -364,15 +460,20 @@ def create_fastapi_app(
                 media_type=upstream_resp.headers.get("content-type", "text/event-stream"),
             )
 
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
-        ) as client:
-            upstream_resp = await client.post(upstream_url, json=payload)
-            return Response(
-                content=upstream_resp.content,
-                status_code=upstream_resp.status_code,
-                media_type=upstream_resp.headers.get("content-type", "application/json"),
-            )
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
+            ) as client:
+                upstream_resp = await client.post(upstream_url, json=payload)
+                return Response(
+                    content=upstream_resp.content,
+                    status_code=upstream_resp.status_code,
+                    media_type=upstream_resp.headers.get("content-type", "application/json"),
+                )
+        except httpx.TimeoutException:
+            return _timeout_response()
+        except httpx.HTTPError:
+            return _bad_gateway_response()
 
     return fastapi_app
 
@@ -384,7 +485,7 @@ if modal is not None:
     artifacts_vol = modal.Volume.from_name(ARTIFACTS_VOLUME_NAME, create_if_missing=True)
 
     vllm_image = modal.Image.debian_slim(python_version="3.11").pip_install(
-        "vllm>=0.8.0",
+        "vllm>=0.12.0",
         "xgrammar>=0.1.11",
         "fastapi>=0.115.0",
         "httpx>=0.28.0",
@@ -396,6 +497,7 @@ if modal is not None:
                 "HF_HUB_ENABLE_HF_TRANSFER": "1",
                 "VLLM_USE_V1": "1",
                 "VLLM_SERVER_DEV_MODE": "1",
+                "TORCHINDUCTOR_COMPILE_THREADS": "1",
             }
         )
 
@@ -404,6 +506,7 @@ if modal is not None:
         "gpu": _module_cfg["gpu"],
         "max_containers": DEFAULT_MAX_CONTAINERS,
         "scaledown_window": DEFAULT_SCALEDOWN_WINDOW,
+        "timeout": 600,
         "enable_memory_snapshot": True,
         "experimental_options": {"enable_gpu_snapshot": True},
         "volumes": {
@@ -411,10 +514,22 @@ if modal is not None:
             "/artifacts": artifacts_vol,
         },
     }
+    _cls_sig = inspect.signature(app.cls)
+    if "startup_timeout" in _cls_sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in _cls_sig.parameters.values()
+    ):
+        _cls_kwargs["startup_timeout"] = 600
     if _module_cfg["secret_name"] and hasattr(modal, "Secret"):
         _cls_kwargs["secrets"] = [modal.Secret.from_name(_module_cfg["secret_name"])]
 
+    _concurrent_dec = (
+        modal.concurrent(max_inputs=16)
+        if hasattr(modal, "concurrent")
+        else (lambda cls: cls)
+    )
+
     @app.cls(**_cls_kwargs)
+    @_concurrent_dec
     class VllmStudentServer:
         """Modal GPU Memory Snapshot vLLM V1 server for Qwen3.5-4B + LoRA + XGrammar."""
 
@@ -439,24 +554,35 @@ if modal is not None:
             env.setdefault("VLLM_USE_V1", "1")
             env.setdefault("VLLM_SERVER_DEV_MODE", "1")
             self._vllm_proc = subprocess.Popen(cmd, env=env)
-            _wait_for_vllm_ready(self._vllm_proc)
-            # Compile CUDA graph with one minimal warmup request before snapshotting.
-            _local_http_request(
-                "POST",
-                "/v1/chat/completions",
-                payload={
-                    "model": self._served_model,
-                    "messages": [{"role": "user", "content": "ok"}],
-                    "max_tokens": 1,
-                    "temperature": 0.0,
-                },
-                timeout_sec=60.0,
-            )
-            _local_http_request("POST", "/sleep?level=1", timeout_sec=30.0)
+            try:
+                _wait_for_vllm_ready(self._vllm_proc)
+                # Compile CUDA graph with one minimal warmup request before snapshotting.
+                _local_http_request(
+                    "POST",
+                    "/v1/chat/completions",
+                    payload={
+                        "model": self._served_model,
+                        "messages": [{"role": "user", "content": "ok"}],
+                        "max_tokens": 1,
+                        "temperature": 0.0,
+                    },
+                    timeout_sec=60.0,
+                )
+                _local_http_request("POST", "/sleep?level=1", timeout_sec=30.0)
+            except Exception:
+                self.shutdown_vllm()
+                raise
 
         @modal.enter()
         def wake_up_enter(self) -> None:
+            proc = getattr(self, "_vllm_proc", None)
+            if proc is None or proc.poll() is not None:
+                rc = None if proc is None else proc.returncode
+                raise RuntimeError(
+                    f"vllm serve subprocess is not running on snapshot wake-up (returncode={rc})"
+                )
             _local_http_request("POST", "/wake_up", timeout_sec=30.0)
+            _wait_for_vllm_ready(proc, timeout_sec=60.0)
 
         @modal.exit()
         def shutdown_vllm(self) -> None:
@@ -476,7 +602,7 @@ if modal is not None:
         def serve(self) -> Any:
             def is_alive() -> bool:
                 proc = getattr(self, "_vllm_proc", None)
-                return proc is None or proc.poll() is None
+                return proc is not None and proc.poll() is None
 
             return create_fastapi_app(
                 getattr(self, "_served_model", DEFAULT_MODEL),

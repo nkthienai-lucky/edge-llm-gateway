@@ -1773,4 +1773,156 @@ describe("Task 4: Prompt Registry, A/B & Canary Experiments & Runtime Resolution
     expect(depthSample?.input_redacted_json).toContain("[REDACTED_DEPTH]");
     expect(depthSample?.input_redacted_json).not.toContain("nvapi-secretkey1234");
   });
+
+  it("11. enforces shadow fetch AbortController timeout/body-cancel/4MiB cap, experiment OCC 409, and safe integer bounds", async () => {
+    const baseAuth: import("../src/types").AuthContext = {
+      tenantId: "ten_default",
+      tenantPlan: "free",
+      privacyMode: "standard",
+      dailyBudgetUsd: 0,
+      apiKeyId: "key_shadow_hardening",
+      scopes: ["chat"],
+      allowedRoutes: ["auto:fastest"],
+      rpmLimit: 100,
+      rpdLimit: 1000,
+      tpmLimit: 100000,
+      isInternal: false,
+    };
+
+    // 11a. !res.ok cancels shadow response body cleanly
+    let errorBodyCancelled = false;
+    const errorStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("upstream error"));
+      },
+      cancel() {
+        errorBodyCancelled = true;
+      },
+    });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(errorStream, { status: 503 }),
+    );
+    const ctxErr = createExecutionContext();
+    runShadowExperimentWaitUntil(
+      ctxErr,
+      { ...(env as unknown as Env), ...BASE_TEST_ENV },
+      baseAuth,
+      "req-shadow-err-cancel",
+      { messages: [{ role: "user", content: "hi" }] },
+      null,
+      {
+        provider: "mistral",
+        model: "mistral-small-latest",
+        experimentRef: "exp_shadow_err:treatment",
+      },
+    );
+    await waitOnExecutionContext(ctxErr);
+    expect(errorBodyCancelled).toBe(true);
+    expect(fetchSpy.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+
+    // 11b. > 4 MiB shadow response is capped & cancelled without inserting flywheel_samples
+    let largeBodyCancelled = false;
+    const fiveMib = new Uint8Array(5 * 1024 * 1024);
+    const largeStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(fiveMib);
+      },
+      cancel() {
+        largeBodyCancelled = true;
+      },
+    });
+    fetchSpy.mockReset();
+    fetchSpy.mockResolvedValueOnce(
+      new Response(largeStream, { status: 200 }),
+    );
+    const ctxLarge = createExecutionContext();
+    runShadowExperimentWaitUntil(
+      ctxLarge,
+      { ...(env as unknown as Env), ...BASE_TEST_ENV },
+      baseAuth,
+      "req-shadow-too-large",
+      { messages: [{ role: "user", content: "hi" }] },
+      null,
+      {
+        provider: "mistral",
+        model: "mistral-small-latest",
+        experimentRef: "exp_shadow_cap:treatment",
+      },
+    );
+    await waitOnExecutionContext(ctxLarge);
+    expect(largeBodyCancelled).toBe(true);
+    const missingSample = await env.DB.prepare(
+      "SELECT id FROM flywheel_samples WHERE request_id = 'req-shadow-too-large'",
+    ).first();
+    expect(missingSample).toBeNull();
+
+    // 11c. Safe integer bounds on prompt version and experiment traffic_pct
+    const badVersionRes = await callWorker(
+      new Request("http://gateway.local/admin/prompts", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          slug: "bounded-prompt",
+          system_template: "Hi",
+          version: 1_000_001,
+        }),
+      }),
+    );
+    expect(badVersionRes.status).toBe(400);
+
+    // 11d. Optimistic concurrency check (409 conflict) on PATCH /admin/experiments/:id
+    const expCreateRes = await callWorker(
+      new Request("http://gateway.local/admin/experiments", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          name: "OCC Test Exp",
+          kind: "model_shadow",
+          control_ref: "groq:openai/gpt-oss-20b",
+          treatment_ref: "mistral:mistral-small-latest",
+          traffic_pct: 10,
+          status: "active",
+        }),
+      }),
+    );
+    expect(expCreateRes.status).toBe(201);
+    const createdExp = (await expCreateRes.json()) as { id: string };
+
+    const realPrepare = env.DB.prepare.bind(env.DB);
+    const occDb = {
+      prepare: (sql: string) => {
+        const stmt = realPrepare(sql);
+        if (sql.trimStart().startsWith("UPDATE experiments")) {
+          return {
+            bind: (...args: unknown[]) => ({
+              run: async () => {
+                void args;
+                return { success: true, meta: { changes: 0 } };
+              },
+            }),
+          } as unknown as D1PreparedStatement;
+        }
+        return stmt;
+      },
+    } as unknown as D1Database;
+
+    const expOccRes = await callWorker(
+      new Request(`http://gateway.local/admin/experiments/${createdExp.id}`, {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ status: "paused" }),
+      }),
+      { DB: occDb },
+    );
+    expect(expOccRes.status).toBe(409);
+  });
 });

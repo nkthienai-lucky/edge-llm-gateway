@@ -116,6 +116,9 @@ function normalizeStringList(
   );
 }
 
+const MAX_KEY_LIMIT = 100_000_000;
+const MAX_EXPIRES_AT_EPOCH = 32_503_680_000; // Year 3000 UTC
+
 function normalizePositiveInt(
   value: unknown,
   fieldName: string,
@@ -124,11 +127,16 @@ function normalizePositiveInt(
   if (value === undefined) {
     return fallback;
   }
-  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value <= 0 ||
+    value > MAX_KEY_LIMIT
+  ) {
     throw new GatewayError(
       400,
       "invalid_request",
-      `Field '${fieldName}' must be a positive integer.`,
+      `Field '${fieldName}' must be a safe positive integer <= ${MAX_KEY_LIMIT}.`,
     );
   }
   return value;
@@ -203,13 +211,14 @@ async function createApiKey(req: Request, env: Env): Promise<Response> {
   if (body.expires_at !== undefined && body.expires_at !== null) {
     if (
       typeof body.expires_at !== "number" ||
-      !Number.isInteger(body.expires_at) ||
-      body.expires_at < 0
+      !Number.isSafeInteger(body.expires_at) ||
+      body.expires_at < 0 ||
+      body.expires_at > MAX_EXPIRES_AT_EPOCH
     ) {
       throw new GatewayError(
         400,
         "invalid_request",
-        "Field 'expires_at' must be a non-negative Unix epoch integer or null.",
+        "Field 'expires_at' must be a non-negative Unix epoch safe integer or null.",
       );
     }
     expiresAt = body.expires_at;

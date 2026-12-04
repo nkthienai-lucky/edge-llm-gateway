@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -39,6 +40,24 @@ CF_BYO_LORA_MAX_RANK = 32
 CF_BYO_LORA_MAX_BYTES = 300 * 1024 * 1024
 MAX_SAFETENSORS_HEADER_BYTES = 10 * 1024 * 1024
 ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+FINETUNE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+SAFETENSORS_DTYPE_BYTES: dict[str, int] = {
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "F8_E5M2": 1,
+    "F8_E4M3": 1,
+    "I16": 2,
+    "U16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "I32": 4,
+    "U32": 4,
+    "F32": 4,
+    "I64": 8,
+    "U64": 8,
+    "F64": 8,
+}
 
 SUPPORTED_CF_BASE_MODELS: dict[str, frozenset[str]] = {
     "@cf/mistral/mistral-7b-instruct-v0.2-lora": frozenset({"mistral"}),
@@ -73,7 +92,7 @@ def validate_account_id(account_id: str) -> str:
 
 
 def validate_api_base(api_base: str) -> str:
-    """Validate Cloudflare API base URL (strict HTTPS, host present, no userinfo)."""
+    """Validate Cloudflare API base URL (strict HTTPS, no userinfo, no loopback/private IPs)."""
     raw = api_base.strip()
     parts = urlsplit(raw)
     if parts.scheme.lower() != "https":
@@ -84,6 +103,28 @@ def validate_api_base(api_base: str) -> str:
         raise ValueError("api_base must not contain embedded userinfo credentials")
     if parts.query or parts.fragment:
         raise ValueError("api_base must not contain query parameters or fragments")
+
+    host = parts.hostname.lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        raise ValueError(f"api_base must not target localhost: {api_base!r}")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        mapped = getattr(ip, "ipv4_mapped", None)
+        for addr in (ip, mapped) if mapped is not None else (ip,):
+            if (
+                addr.is_loopback
+                or addr.is_private
+                or addr.is_link_local
+                or addr.is_unspecified
+                or addr.is_reserved
+                or addr.is_multicast
+            ):
+                raise ValueError(
+                    f"api_base must not target loopback or private IP literal {parts.hostname!r}"
+                )
     return raw.rstrip("/")
 
 
@@ -97,7 +138,7 @@ def _assert_contained_non_symlink(path: Path, resolved_root: Path) -> Path:
 
 
 def validate_safetensors_header(weights_path: Path, file_size: int) -> dict[str, Any]:
-    """Validate safetensors binary header length, JSON structure, and tensor entries."""
+    """Validate safetensors binary header length, JSON structure, dtypes, shapes, and byte offsets."""
     if file_size < 8:
         raise ValueError("adapter_model.safetensors is too small to contain a valid header")
 
@@ -130,18 +171,56 @@ def validate_safetensors_header(weights_path: Path, file_size: int) -> dict[str,
     if not tensor_entries:
         raise ValueError("Safetensors header must contain at least one tensor entry")
 
+    data_section_len = file_size - 8 - header_len
+    intervals: list[tuple[int, int, str]] = []
+
     for name, meta in tensor_entries:
         if not isinstance(meta, dict):
             raise ValueError(f"Safetensors tensor entry {name!r} must be an object")
-        if (
-            not isinstance(meta.get("dtype"), str)
-            or not meta["dtype"]
-            or not isinstance(meta.get("shape"), list)
-            or not isinstance(meta.get("data_offsets"), list)
-            or len(meta["data_offsets"]) != 2
+
+        dtype = meta.get("dtype")
+        if not isinstance(dtype, str) or dtype not in SAFETENSORS_DTYPE_BYTES:
+            raise ValueError(f"Safetensors tensor {name!r} has unsupported dtype {dtype!r}")
+
+        shape = meta.get("shape")
+        if not isinstance(shape, list) or any(
+            isinstance(dim, bool) or not isinstance(dim, int) or dim < 0 for dim in shape
         ):
+            raise ValueError(f"Safetensors tensor {name!r} has invalid shape {shape!r}")
+
+        offsets = meta.get("data_offsets")
+        if not isinstance(offsets, list) or len(offsets) != 2:
+            raise ValueError(f"Safetensors tensor {name!r} must have 2-element data_offsets")
+        begin, end = offsets
+        if (
+            isinstance(begin, bool)
+            or not isinstance(begin, int)
+            or isinstance(end, bool)
+            or not isinstance(end, int)
+        ):
+            raise ValueError(f"Safetensors tensor {name!r} data_offsets must be integers")
+        if begin < 0 or end < begin or end > data_section_len:
             raise ValueError(
-                f"Safetensors tensor entry {name!r} must include valid dtype, shape, and data_offsets"
+                f"Safetensors tensor {name!r} data_offsets [{begin}, {end}] out of bounds "
+                f"(0..{data_section_len})"
+            )
+
+        expected_bytes = math.prod(shape) * SAFETENSORS_DTYPE_BYTES[dtype]
+        if expected_bytes != (end - begin):
+            raise ValueError(
+                f"Safetensors tensor {name!r} byte length {end - begin} does not match "
+                f"shape {shape} * {dtype} ({expected_bytes})"
+            )
+        intervals.append((begin, end, name))
+
+    intervals.sort(key=lambda item: (item[0], item[1]))
+    for idx in range(1, len(intervals)):
+        prev_begin, prev_end, prev_name = intervals[idx - 1]
+        cur_begin, cur_end, cur_name = intervals[idx]
+        if cur_begin < prev_end:
+            raise ValueError(
+                f"Overlapping safetensors data_offsets between {prev_name!r} [{prev_begin}, {prev_end}] "
+                f"and {cur_name!r} [{cur_begin}, {cur_end}]"
             )
 
     return {"tensor_count": len(tensor_entries), "header_bytes": header_len}
@@ -276,9 +355,12 @@ def build_upload_manifest(
 ) -> dict[str, Any]:
     """Validate adapter directory and build an upload manifest with SHA-256."""
     validation = validate_cf_byo_lora_adapter(adapter_dir, base_model=base_model)
-    resolved_name = (name or Path(adapter_dir).name or "gw-student-lora").strip()
-    if not resolved_name:
-        raise ValueError("Finetune upload name must not be empty")
+    if name is not None:
+        resolved_name = name.strip()
+        if not resolved_name:
+            raise ValueError("Finetune upload name must not be empty")
+    else:
+        resolved_name = Path(adapter_dir).name.strip() or "gw-student-lora"
 
     return {
         **validation,
@@ -297,7 +379,7 @@ def upload_cf_byo_lora(
     api_token: str | None = None,
     api_base: str = CLOUDFLARE_API_BASE,
 ) -> dict[str, Any]:
-    """Validate and upload an unquantized LoRA adapter to Cloudflare Workers AI."""
+    """Validate and upload an unquantized LoRA adapter via Cloudflare's 2-step Finetunes API."""
     manifest = build_upload_manifest(
         adapter_dir=adapter_dir,
         base_model=base_model,
@@ -334,42 +416,67 @@ def upload_cf_byo_lora(
 
     import httpx
 
-    endpoint = f"{validated_base}/accounts/{resolved_account}/ai/finetunes"
+    create_endpoint = f"{validated_base}/accounts/{resolved_account}/ai/finetunes"
     headers = {"Authorization": f"Bearer {resolved_token}"}
-    form_data = {
+    create_payload = {
         "model": manifest["base_model"],
         "name": manifest["name"],
         "description": manifest["description"],
     }
 
     try:
-        with (
-            config_path.open("rb") as cfg_fp,
-            weights_path.open("rb") as weights_fp,
-            httpx.Client(timeout=120.0, follow_redirects=False) as client,
-        ):
-            files = [
-                ("files", ("adapter_config.json", cfg_fp, "application/json")),
-                ("files", ("adapter_model.safetensors", weights_fp, "application/octet-stream")),
-            ]
-            response = client.post(endpoint, headers=headers, data=form_data, files=files)
-            response.raise_for_status()
-            body = response.json()
+        with httpx.Client(timeout=120.0, follow_redirects=False) as client:
+            create_resp = client.post(create_endpoint, headers=headers, json=create_payload)
+            create_resp.raise_for_status()
+            create_body = create_resp.json()
+
+            if not isinstance(create_body, Mapping) or create_body.get("success") is not True:
+                raise RuntimeError(f"Cloudflare BYO-LoRA finetune creation failed: {create_body!r}")
+            result = create_body.get("result")
+            raw_finetune_id = result.get("id") if isinstance(result, Mapping) else None
+            if not isinstance(raw_finetune_id, str) or not raw_finetune_id.strip():
+                raise RuntimeError(
+                    f"Cloudflare BYO-LoRA finetune creation returned missing result.id: {create_body!r}"
+                )
+            finetune_id = raw_finetune_id.strip()
+            if not FINETUNE_ID_RE.fullmatch(finetune_id) or ".." in finetune_id:
+                raise RuntimeError(
+                    f"Cloudflare BYO-LoRA returned unsafe finetune id: {finetune_id!r}"
+                )
+
+            assets_endpoint = f"{create_endpoint}/{finetune_id}/finetune-assets"
+            asset_responses: list[Any] = []
+            for filename, file_path, content_type in (
+                ("adapter_config.json", config_path, "application/json"),
+                ("adapter_model.safetensors", weights_path, "application/octet-stream"),
+            ):
+                with file_path.open("rb") as fp:
+                    asset_resp = client.post(
+                        assets_endpoint,
+                        headers=headers,
+                        data={"file_name": filename},
+                        files={"file": (filename, fp, content_type)},
+                    )
+                asset_resp.raise_for_status()
+                asset_body = asset_resp.json()
+                if not isinstance(asset_body, Mapping) or asset_body.get("success") is not True:
+                    raise RuntimeError(
+                        f"Cloudflare BYO-LoRA asset upload failed for {filename}: {asset_body!r}"
+                    )
+                asset_responses.append(asset_body)
     except Exception as exc:
         if isinstance(exc, (ValueError, RuntimeError)):
             raise
         raise RuntimeError(f"Cloudflare BYO-LoRA upload request failed: {exc}") from exc
 
-    if not isinstance(body, Mapping) or not body.get("success"):
-        raise RuntimeError(f"Cloudflare BYO-LoRA upload failed: {body!r}")
-    result = body.get("result")
-    finetune_id = result.get("id") if isinstance(result, Mapping) else None
     return {
         "dry_run": False,
         "finetune_id": finetune_id,
-        "endpoint": endpoint,
+        "endpoint": create_endpoint,
+        "assets_endpoint": assets_endpoint,
         "manifest": manifest,
-        "response": body,
+        "response": create_body,
+        "asset_responses": asset_responses,
     }
 
 
@@ -421,7 +528,9 @@ def main(argv: list[str] | None = None) -> int:
 
         rendered = json.dumps(payload, indent=2)
         if args.output:
-            Path(args.output).write_text(rendered + "\n", encoding="utf-8")
+            out_path = Path(args.output)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(rendered + "\n", encoding="utf-8")
         print(rendered)
     except (ValueError, RuntimeError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

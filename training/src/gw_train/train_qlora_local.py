@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import sys
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
@@ -19,6 +20,8 @@ from typing import Any
 
 from gw_train.common import (
     DEFAULT_SIMILARITY_THRESHOLD,
+    build_sft_config,
+    extract_sft_messages,
     filter_training_leakage,
     load_jsonl,
     sha256_file,
@@ -59,6 +62,15 @@ def _require_int(value: Any, name: str) -> int:
     return value
 
 
+def _require_finite_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return num
+
+
 def validate_rtx5060_config(cfg: QLoRALocalConfig) -> None:
     """Reject VRAM-unsafe hyperparameters for RTX 5060 8 GB QLoRA training."""
     if not cfg.model_name.strip():
@@ -90,15 +102,22 @@ def validate_rtx5060_config(cfg: QLoRALocalConfig) -> None:
         raise ValueError(
             f"lora_alpha ({cfg.lora_alpha}) must equal {DEFAULT_LORA_ALPHA} for Track A QLoRA"
         )
+    lora_dropout = _require_finite_float(cfg.lora_dropout, "lora_dropout")
+    if not (0.0 <= lora_dropout < 1.0):
+        raise ValueError(f"lora_dropout ({lora_dropout}) must be in [0, 1)")
     if cfg.optim != REQUIRED_OPTIM:
         raise ValueError(
             f"optim ({cfg.optim!r}) must be {REQUIRED_OPTIM!r} to keep optimizer states off 8 GB VRAM"
         )
-    if isinstance(cfg.learning_rate, bool) or cfg.learning_rate <= 0:
+    lr = _require_finite_float(cfg.learning_rate, "learning_rate")
+    if lr <= 0.0:
         raise ValueError("learning_rate must be positive")
     epochs = _require_int(cfg.num_train_epochs, "num_train_epochs")
     if epochs < 1:
         raise ValueError("num_train_epochs must be >= 1")
+    sim_thresh = _require_finite_float(cfg.similarity_threshold, "similarity_threshold")
+    if not (0.0 < sim_thresh <= 1.0):
+        raise ValueError(f"similarity_threshold ({sim_thresh}) must be in (0, 1]")
 
 
 def prepare_qlora_dataset(
@@ -174,7 +193,7 @@ def _run_gpu_qlora_training(
 
     formatted_rows = []
     for row in clean_rows:
-        messages = row.get("messages") or []
+        messages = extract_sft_messages(row, require_assistant=True)
         formatted_rows.append(
             {
                 "text": tokenizer.apply_chat_template(
@@ -184,9 +203,10 @@ def _run_gpu_qlora_training(
         )
     dataset = Dataset.from_list(formatted_rows)
 
-    training_args = SFTConfig(
-        output_dir=cfg.output_dir,
+    training_args = build_sft_config(
+        SFTConfig,
         max_seq_length=cfg.max_seq_length,
+        output_dir=cfg.output_dir,
         per_device_train_batch_size=cfg.per_device_train_batch_size,
         gradient_accumulation_steps=cfg.gradient_accumulation_steps,
         learning_rate=cfg.learning_rate,

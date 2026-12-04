@@ -597,7 +597,7 @@ describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)
       ]),
     );
 
-    // Verify OTLP Metrics on failover
+    // Verify OTLP Metrics on failover: gw_provider_failovers_total is attributed to FAILING provider ('groq'), NOT winning fallback ('mistral')
     const extractMetricNames = (c: CapturedCall): string[] => {
       const j = c.bodyJson as {
         resourceMetrics: Array<{
@@ -613,12 +613,52 @@ describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)
         "gw_provider_failovers_total",
       ]),
     );
+    const metricsList = (
+      metricCall.bodyJson as {
+        resourceMetrics: Array<{
+          scopeMetrics: Array<{
+            metrics: Array<{
+              name: string;
+              sum?: {
+                dataPoints: Array<{
+                  attributes: Array<{ key: string; value: { stringValue?: string } }>;
+                  asInt: string;
+                }>;
+              };
+            }>;
+          }>;
+        }>;
+      }
+    ).resourceMetrics[0].scopeMetrics[0].metrics;
+    const failoverMetric = metricsList.find(
+      (m) => m.name === "gw_provider_failovers_total",
+    );
+    expect(failoverMetric?.sum?.dataPoints).toHaveLength(1);
+    const failoverProviderAttr = failoverMetric?.sum?.dataPoints[0].attributes.find(
+      (a) => a.key === "gw.provider",
+    );
+    expect(failoverProviderAttr?.value.stringValue).toBe("groq");
+    expect(failoverMetric?.sum?.dataPoints[0].asInt).toBe("1");
 
-    // Verify OTLP Logs scrubbing
+    // Verify OTLP Logs scrubbing & failed_providers array
     expect(logCall.bodyText).not.toContain("user@example.com");
     expect(logCall.bodyText).not.toContain("alice@example.com");
     expect(logCall.bodyText).toContain("[REDACTED_EMAIL]");
     expect(logCall.bodyText).toContain("[REDACTED_KEY]");
+    const parsedLogBody = JSON.parse(
+      (
+        logCall.bodyJson as {
+          resourceLogs: Array<{
+            scopeLogs: Array<{
+              logRecords: Array<{ body: { stringValue: string } }>;
+            }>;
+          }>;
+        }
+      ).resourceLogs[0].scopeLogs[0].logRecords[0].body.stringValue,
+    ) as { provider: string; failover_count: number; failed_providers: string[] };
+    expect(parsedLogBody.provider).toBe("mistral");
+    expect(parsedLogBody.failover_count).toBe(1);
+    expect(parsedLogBody.failed_providers).toEqual(["groq"]);
 
     // 4b. Cache hit emits gw_cache_hits_total
     grafanaCalls.length = 0;
@@ -1019,5 +1059,167 @@ describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)
     expect(nanMetrics).toBeDefined();
     expect(nanMetrics.bodyText).not.toContain("untrusted:route_pii");
     expect(nanMetrics.bodyText).toContain('"stringValue":"redacted"');
+  });
+
+  it("9. parity-tests redactSecrets/redactPiiText/redactPiiJsonValue, masks PII in sessionId/modelUsed, and emits 429 OTLP for /v1/embeddings and /v1/models", async () => {
+    const { redactSecrets, redactPiiText, redactPiiJsonValue } = await import("../src/redact");
+
+    // Bearer ~ and trailing } / >, plus Langfuse pk-lf- / sk-lf-
+    const secretSample =
+      '{"auth":"Bearer tok~abc123}","hdr":"<Bearer tok~xyz789>","lf":"pk-lf-pub123456 sk-lf-sec123456"}';
+    const scrubbedSecrets = redactSecrets(secretSample);
+    expect(scrubbedSecrets).not.toContain("tok~abc123");
+    expect(scrubbedSecrets).not.toContain("tok~xyz789");
+    expect(scrubbedSecrets).not.toContain("pk-lf-pub123456");
+    expect(scrubbedSecrets).not.toContain("sk-lf-sec123456");
+    expect(scrubbedSecrets).toContain("Bearer [REDACTED]}");
+    expect(scrubbedSecrets).toContain("Bearer [REDACTED]>");
+
+    // Formatted VN mobile, VN landlines, and formatted 16-digit cards
+    const piiSample =
+      "Mobile +84 90 123 4567 or (+84) 912.345.678 or 091-234-5678; Landline 024-3825-1234, 028 3825 1234, +842438251234; Card 1234-5678-9012-3456 and 1234 5678 9012 3456";
+    const scrubbedPii = redactPiiText(piiSample);
+    expect(scrubbedPii).not.toContain("90 123 4567");
+    expect(scrubbedPii).not.toContain("912.345.678");
+    expect(scrubbedPii).not.toContain("091-234-5678");
+    expect(scrubbedPii).not.toContain("024-3825-1234");
+    expect(scrubbedPii).not.toContain("028 3825 1234");
+    expect(scrubbedPii).not.toContain("+842438251234");
+    expect(scrubbedPii).not.toContain("1234-5678-9012-3456");
+    expect(scrubbedPii).not.toContain("1234 5678 9012 3456");
+    expect(scrubbedPii).toContain("[REDACTED_PHONE]");
+    expect(scrubbedPii).toContain("[REDACTED_CARD]");
+
+    // redactPiiJsonValue preserves numeric JSON primitives cleanly
+    const jsonWithNumber = {
+      total_vnd: 150000000,
+      customer_phone: "0912.345.678",
+      nested: [1234567890, { email: "lan@example.com" }],
+    };
+    expect(redactPiiJsonValue(jsonWithNumber)).toEqual({
+      total_vnd: 150000000,
+      customer_phone: "[REDACTED_PHONE]",
+      nested: [1234567890, { email: "[REDACTED_EMAIL]" }],
+    });
+
+    // Sanitizes PII in sessionId & modelUsed across Langfuse, Tempo, and Loki
+    const captured: CapturedCall[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      const bodyText = typeof init?.body === "string" ? init.body : "";
+      captured.push({
+        url,
+        method: init?.method ?? "GET",
+        headers: {},
+        redirect: init?.redirect,
+        bodyText,
+        bodyJson: bodyText ? JSON.parse(bodyText) : null,
+      });
+      return new Response("{}", { status: 200 });
+    });
+
+    const mergedEnv: Env = {
+      ...(env as unknown as Env),
+      ...LANGFUSE_ENV,
+      ...GRAFANA_ENV,
+    };
+    const auth: AuthContext = {
+      tenantId: "ten_default",
+      tenantPlan: "free",
+      privacyMode: "standard",
+      dailyBudgetUsd: 0,
+      apiKeyId: "key_1",
+      scopes: ["chat", "embed"],
+      allowedRoutes: ["auto:fastest"],
+      rpmLimit: 1,
+      rpdLimit: 1000,
+      tpmLimit: 100000,
+      isInternal: false,
+    };
+
+    await exportLlmopsTelemetryWaitUntil(mergedEnv, auth, {
+      requestId: "req_pii_ids",
+      routeMode: "auto:fastest",
+      provider: "groq",
+      modelUsed: "custom:sk-secretkey1234",
+      promptRef: null,
+      experimentRef: null,
+      sessionId: "sess_alice@example.com",
+      cacheStatus: "MISS",
+      statusCode: 200,
+      errorCode: null,
+      ttftMs: 50,
+      totalMs: 100,
+      promptTokens: 5,
+      completionTokens: 5,
+      estimatedCostUsd: 0,
+      ok: true,
+      createdAtSec: 1733270400,
+      failedAttempts: [],
+    });
+
+    for (const c of captured) {
+      expect(c.bodyText).not.toContain("sk-secretkey1234");
+      expect(c.bodyText).not.toContain("alice@example.com");
+      expect(c.bodyText).not.toContain("sess_");
+    }
+    const lfCall = captured.find((c) => c.url.includes("langfuse.com"))!;
+    expect(lfCall.bodyText).toContain('"sessionId":"redacted"');
+    expect(lfCall.bodyText).toContain('"model":"redacted"');
+    const traceCall = captured.find((c) => c.url.endsWith("/v1/traces"))!;
+    expect(traceCall.bodyText).toContain('"stringValue":"redacted"');
+
+    // Emits gw_rate_limit_429_total on 429 in /v1/embeddings and /v1/models
+    const { rawKey } = await createVirtualKey({ rpmLimit: 1 });
+    captured.length = 0;
+
+    // 1st call via /v1/models consumes the 1 RPM quota
+    const modelsOk = await callWorker(
+      new Request("http://gateway.local/v1/models", {
+        method: "GET",
+        headers: { Authorization: `Bearer ${rawKey}` },
+      }),
+      GRAFANA_ENV,
+    );
+    expect(modelsOk.res.status).toBe(200);
+
+    // 2nd call via /v1/models -> 429 + OTLP gw_rate_limit_429_total
+    const models429 = await callWorker(
+      new Request("http://gateway.local/v1/models", {
+        method: "GET",
+        headers: { Authorization: `Bearer ${rawKey}` },
+      }),
+      GRAFANA_ENV,
+    );
+    expect(models429.res.status).toBe(429);
+    expect(
+      captured.some(
+        (c) =>
+          c.url.endsWith("/v1/metrics") &&
+          c.bodyText.includes("gw_rate_limit_429_total"),
+      ),
+    ).toBe(true);
+
+    // 3rd call via /v1/embeddings -> 429 + OTLP gw_rate_limit_429_total
+    captured.length = 0;
+    const embed429 = await callWorker(
+      new Request("http://gateway.local/v1/embeddings", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ input: "rate limited embedding" }),
+      }),
+      { ...GRAFANA_ENV, AI: { run: vi.fn() } as unknown as Ai },
+    );
+    expect(embed429.res.status).toBe(429);
+    expect(
+      captured.some(
+        (c) =>
+          c.url.endsWith("/v1/metrics") &&
+          c.bodyText.includes("gw_rate_limit_429_total"),
+      ),
+    ).toBe(true);
   });
 });

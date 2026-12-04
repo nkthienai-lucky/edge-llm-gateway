@@ -13,6 +13,13 @@ interface FeedbackState {
   error?: string;
 }
 
+const VALID_HTTP_STATUS_RE = /^[1-5]\d{2}$/;
+
+function isValidStatusInput(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed.length === 0 || VALID_HTTP_STATUS_RE.test(trimmed);
+}
+
 export default function LogsFeedback({
   hasAdminToken,
   tokenRevision,
@@ -24,40 +31,70 @@ export default function LogsFeedback({
   // Server query filters + client-side route/cache filters
   const [providerFilter, setProviderFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
+  const [debouncedProvider, setDebouncedProvider] = useState("");
+  const [debouncedStatus, setDebouncedStatus] = useState("");
   const [routeFilter, setRouteFilter] = useState("");
   const [cacheFilter, setCacheFilter] = useState("");
   const [limit, setLimit] = useState("50");
 
   const [feedbackMap, setFeedbackMap] = useState<Record<string, FeedbackState>>({});
 
-  const loadLogs = useCallback(async () => {
-    if (!hasAdminToken) {
-      setLogs([]);
-      setError(null);
+  useEffect(() => {
+    const trimmedStatus = statusFilter.trim();
+    const validStatus = isValidStatusInput(trimmedStatus);
+    if (
+      providerFilter === debouncedProvider &&
+      (!validStatus || trimmedStatus === debouncedStatus)
+    ) {
       return;
     }
-    setLoading(true);
-    setError(null);
-    try {
-      const params = new URLSearchParams();
-      if (providerFilter.trim()) params.set("provider", providerFilter.trim());
-      if (statusFilter.trim()) params.set("status_code", statusFilter.trim());
-      if (limit.trim()) params.set("limit", limit.trim());
-      const qs = params.toString();
-      const data = await adminFetch<{ logs: RequestLogRow[]; limit: number }>(
-        `/admin/logs${qs ? `?${qs}` : ""}`,
-      );
-      setLogs(data.logs);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load logs");
-    } finally {
-      setLoading(false);
-    }
-  }, [hasAdminToken, providerFilter, statusFilter, limit]);
+    const timer = setTimeout(() => {
+      setDebouncedProvider(providerFilter);
+      if (validStatus) {
+        setDebouncedStatus(trimmedStatus);
+      }
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [providerFilter, statusFilter, debouncedProvider, debouncedStatus]);
+
+  const loadLogs = useCallback(
+    async (overrideProvider?: string, overrideStatus?: string) => {
+      if (!hasAdminToken) {
+        setLogs([]);
+        setError(null);
+        return;
+      }
+      setLoading(true);
+      setError(null);
+      try {
+        const effectiveProvider = (overrideProvider ?? debouncedProvider).trim();
+        const effectiveStatus = (overrideStatus ?? debouncedStatus).trim();
+        const params = new URLSearchParams();
+        if (effectiveProvider) params.set("provider", effectiveProvider);
+        if (VALID_HTTP_STATUS_RE.test(effectiveStatus)) {
+          params.set("status_code", effectiveStatus);
+        }
+        if (limit.trim()) params.set("limit", limit.trim());
+        const qs = params.toString();
+        const data = await adminFetch<{ logs: RequestLogRow[]; limit: number }>(
+          `/admin/logs${qs ? `?${qs}` : ""}`,
+        );
+        setLogs(data.logs);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to load logs");
+      } finally {
+        setLoading(false);
+      }
+    },
+    [hasAdminToken, debouncedProvider, debouncedStatus, limit],
+  );
 
   useEffect(() => {
     void loadLogs();
   }, [loadLogs, tokenRevision]);
+
+  const statusInputInvalid =
+    statusFilter.trim().length > 0 && !isValidStatusInput(statusFilter);
 
   const filteredLogs = useMemo(() => {
     return logs.filter((row) => {
@@ -127,7 +164,12 @@ export default function LogsFeedback({
         <button
           type="button"
           className="btn sm"
-          onClick={() => void loadLogs()}
+          onClick={() =>
+            void loadLogs(
+              providerFilter,
+              isValidStatusInput(statusFilter) ? statusFilter.trim() : "",
+            )
+          }
           disabled={loading}
         >
           {loading ? "Loading..." : "Refresh Logs"}
@@ -167,10 +209,17 @@ export default function LogsFeedback({
           <input
             id="logs-status-filter"
             type="text"
+            inputMode="numeric"
+            maxLength={3}
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
             placeholder="e.g. 200, 429, 502"
           />
+          {statusInputInvalid && (
+            <span className="muted" style={{ fontSize: 11 }}>
+              Enter 3-digit HTTP status (100–599)
+            </span>
+          )}
         </div>
 
         <div className="field">

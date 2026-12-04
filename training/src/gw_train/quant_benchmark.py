@@ -12,20 +12,24 @@ and ``gw-cli model register``.
 from __future__ import annotations
 
 import argparse
-import http.client
 import json
 import math
 import re
 import sys
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from gw_train.common import evaluate_predictions, load_jsonl, sha256_file, sha256_text
+from gw_train.common import (
+    evaluate_predictions,
+    load_jsonl,
+    safe_http_post_json,
+    sha256_file,
+    sha256_text,
+    validate_http_post_url,
+)
 
 MAX_QUANTIZATION_F1_DROP = 0.02
 MIN_SCHEMA_PASS_RATE = 0.95
@@ -393,10 +397,13 @@ def eval_variant_http(
     if not rows:
         raise ValueError("rows must not be empty")
 
-    endpoint = _build_chat_completions_url(endpoint_url)
-    headers = {"Content-Type": "application/json"}
-    if api_key and api_key.strip():
-        headers["Authorization"] = f"Bearer {api_key.strip()}"
+    endpoint = validate_http_post_url(
+        _build_chat_completions_url(endpoint_url),
+        allow_loopback_http=True,
+    )
+    checked_timeout = _require_finite_float(timeout_s, "timeout_s", min_val=0.0)
+    if checked_timeout <= 0.0:
+        raise ValueError(f"timeout_s must be > 0, got {timeout_s!r}")
 
     predictions: list[Any] = []
     latencies_ms: list[float] = []
@@ -406,27 +413,16 @@ def eval_variant_http(
 
     for row in rows:
         payload = _build_eval_payload(row, model, extra_body=extra_body)
-        encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(endpoint, data=encoded, headers=headers, method="POST")
-
         started = time.perf_counter()
         resp_obj: dict[str, Any] | None = None
         try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                raw = resp.read().decode("utf-8")
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict):
-                resp_obj = parsed
-            else:
-                http_errors += 1
-        except (
-            urllib.error.HTTPError,
-            urllib.error.URLError,
-            TimeoutError,
-            json.JSONDecodeError,
-            http.client.HTTPException,
-            UnicodeDecodeError,
-        ):
+            resp_obj = safe_http_post_json(
+                endpoint,
+                payload,
+                api_key=api_key,
+                timeout_s=checked_timeout,
+            )
+        except (RuntimeError, OSError, ValueError, json.JSONDecodeError):
             http_errors += 1
 
         elapsed_ms = (time.perf_counter() - started) * 1000.0
@@ -441,7 +437,7 @@ def eval_variant_http(
                 not isinstance(raw_pred_ms, bool)
                 and isinstance(raw_pred_ms, (int, float))
                 and math.isfinite(float(raw_pred_ms))
-                and float(raw_pred_ms) >= 0.0
+                and float(raw_pred_ms) > 0.0
             ):
                 total_gen_ms += float(raw_pred_ms)
             else:
@@ -526,20 +522,30 @@ def _eval_variant_dry_run(
     )
 
 
+def _require_non_neg_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+    return value
+
+
 def evaluate_quantization_gate(
     *,
     variant: str,
     quantization: str,
     schema_pass_rate: float,
     delta_f1_vs_fp16: float | None,
+    errors: int = 0,
+    http_errors: int = 0,
 ) -> tuple[bool, list[str]]:
-    """Enforce docs/06 §3 hard regression gate for quantized variants (!= 'fp16')."""
+    """Enforce docs/06 §3 hard regression gate across all variants (and delta F1 for non-FP16)."""
     checked_schema = _require_finite_float(
         schema_pass_rate,
         "schema_pass_rate",
         min_val=0.0,
         max_val=1.0,
     )
+    checked_errors = _require_non_neg_int(errors, "errors")
+    checked_http_errors = _require_non_neg_int(http_errors, "http_errors")
     checked_delta: float | None = None
     if delta_f1_vs_fp16 is not None:
         checked_delta = _require_finite_float(
@@ -549,20 +555,24 @@ def evaluate_quantization_gate(
             max_val=1.0,
         )
 
-    if quantization == "fp16" or variant == "fp16":
-        return True, []
-
     reasons: list[str] = []
     if checked_schema + 1e-12 < MIN_SCHEMA_PASS_RATE:
         reasons.append(
             f"schema_pass_rate ({checked_schema:.4f}) < {MIN_SCHEMA_PASS_RATE:.2f}"
         )
-    if checked_delta is None:
-        reasons.append("missing FP16 reference field_f1 to compute delta_f1_vs_fp16")
-    elif checked_delta > MAX_QUANTIZATION_F1_DROP + 1e-12:
-        reasons.append(
-            f"delta_f1_vs_fp16 ({checked_delta:.4f}) > {MAX_QUANTIZATION_F1_DROP:.2f}"
-        )
+    if checked_errors > 0:
+        reasons.append(f"errors ({checked_errors}) must be 0")
+    if checked_http_errors > 0:
+        reasons.append(f"http_errors ({checked_http_errors}) must be 0")
+
+    is_fp16_baseline = variant == "fp16" and quantization == "fp16"
+    if not is_fp16_baseline:
+        if checked_delta is None:
+            reasons.append("missing FP16 reference field_f1 to compute delta_f1_vs_fp16")
+        elif checked_delta > MAX_QUANTIZATION_F1_DROP + 1e-12:
+            reasons.append(
+                f"delta_f1_vs_fp16 ({checked_delta:.4f}) > {MAX_QUANTIZATION_F1_DROP:.2f}"
+            )
     return len(reasons) == 0, reasons
 
 
@@ -586,10 +596,14 @@ def _resolve_artifact_sha256(
     artifact_uri: str,
     fallback_seed: str,
 ) -> str:
-    if artifact_path:
-        path = Path(artifact_path)
-        if path.is_file():
-            return sha256_file(path)
+    if artifact_path is not None:
+        cleaned = str(artifact_path).strip()
+        if not cleaned:
+            raise ValueError("artifact_path must not be empty when provided")
+        path = Path(cleaned)
+        if not path.is_file():
+            raise FileNotFoundError(f"Artifact file does not exist: {path}")
+        return sha256_file(path)
     return sha256_text(f"{artifact_uri}:{fallback_seed}")
 
 
@@ -749,8 +763,8 @@ def run_quantization_benchmark(
     held_out = Path(held_out_path)
     rows = load_jsonl(held_out)
     if limit is not None:
-        if limit < 1:
-            raise ValueError("limit must be >= 1")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError(f"limit must be a positive integer, got {limit!r}")
         rows = rows[:limit]
     if not rows:
         raise ValueError(f"{held_out} has 0 evaluation rows")
@@ -791,9 +805,19 @@ def run_quantization_benchmark(
     )
     for spec, target, metrics in raw_results:
         effective_quant = target.quantization or spec.quantization
-        if effective_quant == "fp16" or spec.variant == "fp16":
-            fp16_f1 = _require_finite_float(metrics["field_f1"], "fp16 field_f1", min_val=0.0, max_val=1.0)
-            break
+        if spec.variant == "fp16" and effective_quant == "fp16":
+            fp16_schema = float(metrics["schema_pass_rate"])
+            fp16_errs = int(metrics.get("errors", 0))
+            fp16_http_errs = int(metrics.get("http_errors", 0))
+            if (
+                fp16_schema + 1e-12 >= MIN_SCHEMA_PASS_RATE
+                and fp16_errs == 0
+                and fp16_http_errs == 0
+            ):
+                fp16_f1 = _require_finite_float(
+                    metrics["field_f1"], "fp16 field_f1", min_val=0.0, max_val=1.0
+                )
+                break
 
     variant_reports: list[dict[str, Any]] = []
     model_versions: list[dict[str, Any]] = []
@@ -807,7 +831,9 @@ def run_quantization_benchmark(
 
         field_f1 = float(metrics["field_f1"])
         schema_pass_rate = float(metrics["schema_pass_rate"])
-        if quantization == "fp16" or spec.variant == "fp16":
+        err_count = int(metrics.get("errors", 0))
+        http_err_count = int(metrics.get("http_errors", 0))
+        if spec.variant == "fp16" and quantization == "fp16":
             delta_f1: float | None = 0.0
         elif fp16_f1 is not None:
             delta_f1 = round(fp16_f1 - field_f1, 4)
@@ -819,6 +845,8 @@ def run_quantization_benchmark(
             quantization=quantization,
             schema_pass_rate=schema_pass_rate,
             delta_f1_vs_fp16=delta_f1,
+            errors=err_count,
+            http_errors=http_err_count,
         )
         if not gate_ok:
             failed_variants.append(spec.variant)

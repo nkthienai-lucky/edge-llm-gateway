@@ -14,8 +14,6 @@ import argparse
 import json
 import sys
 import unicodedata
-import urllib.error
-import urllib.request
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -25,6 +23,8 @@ from gw_train.common import (
     extract_prompt_text,
     filter_training_leakage,
     load_jsonl,
+    safe_http_post_json,
+    validate_http_post_url,
     validate_json_against_schema,
     validate_json_against_schema_reason,
     write_jsonl,
@@ -262,7 +262,7 @@ def call_teacher_chat_completions(
     api_key: str | None = None,
     timeout_s: float = 60.0,
 ) -> dict[str, Any]:
-    """Call an OpenAI-compatible Teacher /chat/completions endpoint using stdlib urllib."""
+    """Call an OpenAI-compatible Teacher /chat/completions endpoint via safe_http_post_json."""
     endpoint = build_chat_completions_url(teacher_url)
     payload: dict[str, Any] = {
         "model": model,
@@ -282,25 +282,12 @@ def call_teacher_chat_completions(
     if tools:
         payload["tools"] = [dict(t) for t in tools]
 
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    if api_key and api_key.strip():
-        headers["Authorization"] = f"Bearer {api_key.strip()}"
-
-    req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            raw = resp.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Teacher HTTP {exc.code} from {endpoint}: {err_body}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Teacher connection error to {endpoint}: {exc.reason}") from exc
-
-    parsed = json.loads(raw)
-    if not isinstance(parsed, dict):
-        raise RuntimeError(f"Teacher endpoint {endpoint} returned non-object JSON")
-    return parsed
+    return safe_http_post_json(
+        endpoint,
+        payload,
+        api_key=api_key,
+        timeout_s=timeout_s,
+    )
 
 
 def _build_chosen_assistant_text(seed: Mapping[str, Any]) -> str:
@@ -347,18 +334,36 @@ def _synthesize_rejected_candidate(seed: Mapping[str, Any], chosen_text: str) ->
 
 
 def _validate_seed_output(seed: Mapping[str, Any], raw_text: str) -> tuple[bool, str | None]:
+    task_type = str(seed.get("task_type") or "json_extract")
+    should_abstain = bool(seed.get("should_abstain", False))
+    trimmed = raw_text.strip()
+
+    if task_type == "tool_call" and should_abstain:
+        if not trimmed:
+            return False, "empty abstention response"
+        try:
+            parsed_abs = json.loads(trimmed)
+        except json.JSONDecodeError:
+            # Natural-language abstention without tool calls is valid for tool_call abstention.
+            return True, None
+        if isinstance(parsed_abs, Mapping):
+            if parsed_abs.get("tool_calls"):
+                return False, "expected abstention without tool_calls"
+            if parsed_abs.get("abstain") is False:
+                return False, "expected abstention when should_abstain is true"
+        elif isinstance(parsed_abs, list) and parsed_abs:
+            return False, "expected abstention without tool_calls"
+        return True, None
+
     try:
-        parsed = json.loads(raw_text.strip())
+        parsed = json.loads(trimmed)
     except json.JSONDecodeError as exc:
         return False, f"invalid JSON: {exc}"
 
-    task_type = str(seed.get("task_type") or "json_extract")
+    if not should_abstain and isinstance(parsed, Mapping) and len(parsed) == 0:
+        return False, "empty JSON object '{}' is invalid when should_abstain is false"
+
     if task_type == "tool_call":
-        if seed.get("should_abstain"):
-            tcs = parsed.get("tool_calls") if isinstance(parsed, Mapping) else None
-            if tcs:
-                return False, "expected abstention without tool_calls"
-            return True, None
         tcs = parsed.get("tool_calls") if isinstance(parsed, Mapping) else None
         if not isinstance(tcs, list) or not tcs:
             return False, "missing tool_calls list"
@@ -454,8 +459,14 @@ def synthesize_datasets(
     similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
 ) -> dict[str, Any]:
     """Synthesize SFT + DPO datasets, filter held_out leakage, and write JSONL artifacts."""
+    if limit is not None:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError(f"limit must be a positive integer, got {limit!r}")
+    if not dry_run:
+        validate_http_post_url(build_chat_completions_url(teacher_url), allow_loopback_http=True)
+
     seeds = load_jsonl(seeds_path) if seeds_path is not None else [dict(r) for r in OFFLINE_SYNTH_FIXTURES]
-    if limit is not None and limit > 0:
+    if limit is not None:
         seeds = seeds[:limit]
 
     seed_stats: dict[str, int] = {}
@@ -496,7 +507,7 @@ def synthesize_datasets(
                     api_key=api_key,
                 )
                 cand1 = _extract_teacher_text(resp1)
-            except Exception:
+            except (RuntimeError, ValueError, json.JSONDecodeError):
                 teacher_failures += 1
                 continue
 
@@ -526,7 +537,7 @@ def synthesize_datasets(
                         api_key=api_key,
                     )
                     cand2 = _extract_teacher_text(resp2)
-                except Exception:
+                except (RuntimeError, ValueError, json.JSONDecodeError):
                     teacher_failures += 1
                     continue
 

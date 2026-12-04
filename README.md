@@ -104,7 +104,7 @@ edge-llm-gateway/
 
 ### API Endpoints & `gw-cli` Commands (M1–M3)
 
-- **Admin Console SPA (`/` & client routes):** Served từ `ui/dist` qua Cloudflare Wrangler `[assets]` (`not_found_handling: "single-page-application"`, `run_worker_first` cho `/v1/*`, `/mcp`, `/sse`, `/admin/*`, `/health`).
+- **Admin Console SPA (`/` & client routes):** Served từ `ui/dist` qua Cloudflare Wrangler `[assets]` (`not_found_handling: "single-page-application"`, `run_worker_first` cho `/v1`, `/v1/*`, `/mcp`, `/mcp/`, `/sse`, `/sse/`, `/admin`, `/admin/*`, `/health`, `/health/`).
 - **Data Plane (`/v1/*` & `/mcp`, yêu cầu Virtual Key + atomic rate limit):**
   - `GET /health` — Kiểm tra trạng thái gateway (`200 { status: "ok", region: "asia-southeast1" }`, không cần key).
   - `GET /v1/models` — Danh sách model khả dụng và trạng thái health.
@@ -118,13 +118,13 @@ edge-llm-gateway/
   - `GET / POST /admin/experiments`, `PATCH /admin/experiments/:id` — Quản lý experiment `prompt_ab`, `model_canary`, `model_shadow`.
   - `POST /admin/cache/purge` — Xóa L1 `exact_cache` (D1/Upstash), tùy chọn `purge_vectorize` & `reset_circuit_breakers`.
   - `GET /admin/flywheel/samples`, `PATCH /admin/flywheel/samples/:id`, `GET /admin/flywheel/export` — Lọc, chấm điểm/phân split (`train`, `dpo_pref`, `excluded`) và xuất NDJSON flywheel samples đã lọc PII.
-  - `POST /admin/feedback` — Ghi feedback (`request_id`, `score` 0..1, optional `comment`) vào `flywheel_samples` và đẩy score bất đồng bộ sang Langfuse (`ctx.waitUntil`).
+  - `POST /admin/feedback` — Ghi feedback (`request_id`, `score` 0..1, optional `expected_json`, optional `comment`); cập nhật `flywheel_samples` nếu đã có shadow sample hoặc có `expected_json` (bỏ qua insert rỗng và trả `flywheel_sample_id: null` khi không có cả hai), đồng thời đẩy score bất đồng bộ sang Langfuse (`ctx.waitUntil`).
   - `GET / POST /admin/models`, `PATCH /admin/models/:id` — Đăng ký Student model (`candidate`) và chuyển trạng thái (`canary`, `active`, `archived`) kèm Promotion Gate kiểm tra `schema_pass_rate >= 0.95`, `field_f1 >= 0.90 * teacher_field_f1`, `abstention_accuracy >= 0.90`, `p95_ttft_ms <= 1200`.
 - **Rust CLI (`gw-cli`) & Local Server (`gw-local`):**
   - Biến môi trường `gw-cli`: `GATEWAY_URL`, `GATEWAY_ADMIN_TOKEN`, `GATEWAY_API_KEY`.
   - Lệnh M1–M2: `health`, `key create`, `prompt push`, `prompt list`, `cache purge`, `mcp-smoke`, `burst-test`.
   - Lệnh M3 (`gw-cli`):
-    - `eval --dataset <PATH> [--limit N] [--route auto:quota] [--baseline eval/baseline.json] [--min-schema-pass 0.95] [--max-p95-multiplier 1.2] [--min-f1-ratio 0.90] [--out-metrics PATH]`
+    - `eval --dataset <PATH> [--limit N] [--route auto:quota] [--baseline eval/baseline.json] [--min-schema-pass 0.95] [--max-p95-multiplier 1.0] [--min-f1-ratio 0.90] [--out-metrics PATH]`
     - `flywheel export --out <PATH> [--min-score 0.85] [--allow-unscored] [--task-type TYPE] [--split SPLIT] [--limit 500]`
     - `flywheel score --input <PATH> --out <PATH> [--teacher-url URL] [--teacher-api-key KEY] [--teacher-model MODEL] [--push-to-gateway]`
     - `model register --id ID --base-model MODEL --method METHOD --quantization QUANT --serving-target TARGET --artifact-uri URI --artifact-sha256 HEX --eval-dataset-sha256 HEX --schema-pass-rate F --field-f1 F --abstention-accuracy F --p95-ttft-ms MS [--teacher-field-f1 F]`

@@ -414,6 +414,154 @@ describe("Edge LLM Gateway Admin Console", () => {
       id: "byFrameRefID",
       options: "C",
     });
+
+    const panel201 = dashboard.panels.find((p) => p.id === 201);
+    expect(panel201?.targets?.every((t) => t.expr?.includes('MISS|BYPASS'))).toBe(true);
+
+    const panel402 = dashboard.panels.find((p) => p.id === 402);
+    expect(panel402?.fieldConfig?.defaults?.thresholds?.steps).toEqual([
+      { color: "green", value: null },
+      { color: "yellow", value: 5 },
+      { color: "red", value: 20 },
+    ]);
+
+    const panel501 = dashboard.panels.find((p) => p.id === 501);
+    expect(panel501?.targets?.[0]?.expr).toContain("or (0 * sum by (gw_provider)");
+
+    const panel502 = dashboard.panels.find((p) => p.id === 502);
+    expect(panel502?.targets?.[0]?.expr).toContain("failed_providers");
+    expect(panel502?.targets?.[0]?.expr).toContain("error_code");
+    expect(panel502?.targets?.[0]?.expr).toContain("cache_status");
+  });
+
+  it("verifies security headers (_headers + tightened index.html CSP), debounced status_code filtering, and strict model lifecycle buttons", async () => {
+    const headersFile = readFileSync(
+      resolve(__dirname, "../public/_headers"),
+      "utf8",
+    );
+    expect(headersFile).toContain("X-Frame-Options: DENY");
+    expect(headersFile).toContain("X-Content-Type-Options: nosniff");
+    expect(headersFile).toContain("Referrer-Policy: no-referrer");
+    expect(headersFile).toContain("Content-Security-Policy: frame-ancestors 'none'");
+
+    const indexHtml = readFileSync(resolve(__dirname, "../index.html"), "utf8");
+    expect(indexHtml).toContain("base-uri 'self'");
+    expect(indexHtml).toContain("form-action 'self'");
+    expect(indexHtml).toContain("object-src 'none'");
+
+    sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, "adm-test-tok");
+    const requestedUrls: string[] = [];
+    const models = [
+      {
+        id: "mv_canary_1",
+        base_model: "Qwen/Qwen3.5-4B",
+        method: "bf16_lora_sft",
+        quantization: "fp8",
+        serving_target: "modal-vllm",
+        artifact_uri: "hf://test/canary",
+        artifact_sha256: "a",
+        eval_dataset_sha256: "b",
+        schema_pass_rate: 0.97,
+        field_f1: 0.88,
+        abstention_accuracy: 0.94,
+        teacher_field_f1: 0.92,
+        p95_ttft_ms: 600,
+        status: "canary",
+        created_at: 1700000000,
+      },
+      {
+        id: "mv_active_1",
+        base_model: "Qwen/Qwen3.5-4B",
+        method: "bf16_lora_sft",
+        quantization: "fp8",
+        serving_target: "modal-vllm",
+        artifact_uri: "hf://test/active",
+        artifact_sha256: "c",
+        eval_dataset_sha256: "d",
+        schema_pass_rate: 0.98,
+        field_f1: 0.89,
+        abstention_accuracy: 0.95,
+        teacher_field_f1: 0.92,
+        p95_ttft_ms: 550,
+        status: "active",
+        created_at: 1700000010,
+      },
+      {
+        id: "mv_archived_1",
+        base_model: "Qwen/Qwen3.5-4B",
+        method: "bf16_lora_sft",
+        quantization: "fp8",
+        serving_target: "modal-vllm",
+        artifact_uri: "hf://test/archived",
+        artifact_sha256: "e",
+        eval_dataset_sha256: "f",
+        schema_pass_rate: 0.98,
+        field_f1: 0.89,
+        abstention_accuracy: 0.95,
+        teacher_field_f1: 0.92,
+        p95_ttft_ms: 550,
+        status: "archived",
+        created_at: 1700000020,
+      },
+    ];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        requestedUrls.push(url);
+        if (url === "/health") return jsonRes({ status: "ok", region: "asia-southeast1" });
+        if (url === "/admin/overview") {
+          return jsonRes({
+            window_hours: 24,
+            total_requests: 0,
+            error_count: 0,
+            cache: { hit_l1: 0, hit_l2: 0, miss: 0, bypass: 0, hit_rate: 0 },
+            latency_ms: { p50_ttft_ms: null, p95_ttft_ms: null },
+            providers: [],
+          });
+        }
+        if (url.startsWith("/admin/logs")) {
+          return jsonRes({ logs: [], limit: 50 });
+        }
+        if (url.startsWith("/admin/flywheel/samples")) {
+          return jsonRes({ samples: [] });
+        }
+        if (url === "/admin/models") {
+          return jsonRes({ models });
+        }
+        return jsonRes({ error: { code: "not_found", message: "Unexpected" } }, 404);
+      }),
+    );
+
+    render(<App />);
+
+    // Logs & Feedback: partial status_code ("2", "20") never fires /admin/logs?status_code=2 or 20
+    fireEvent.click(screen.getByRole("tab", { name: /Logs & Feedback/i }));
+    const statusInput = await screen.findByLabelText(/HTTP Status/i);
+    fireEvent.change(statusInput, { target: { value: "2" } });
+    fireEvent.change(statusInput, { target: { value: "20" } });
+    expect(screen.getByText(/Enter 3-digit HTTP status/i)).toBeInTheDocument();
+    fireEvent.change(statusInput, { target: { value: "200" } });
+
+    await waitFor(() => {
+      expect(requestedUrls).toContain("/admin/logs?status_code=200&limit=50");
+    });
+    expect(requestedUrls.some((u) => u.includes("status_code=2&") || u.includes("status_code=20&"))).toBe(false);
+
+    // Flywheel & Model Registry: canary has Promote to Active; active/archived have no Promote button
+    fireEvent.click(screen.getByRole("tab", { name: /Flywheel & Model Registry/i }));
+    const canaryCard = await screen.findByTestId("model-card-mv_canary_1");
+    expect(canaryCard).toHaveTextContent("Promote to Active");
+    expect(canaryCard).toHaveTextContent("Archive");
+
+    const activeCard = screen.getByTestId("model-card-mv_active_1");
+    expect(activeCard).not.toHaveTextContent(/Promote/i);
+    expect(activeCard).toHaveTextContent("Archive");
+
+    const archivedCard = screen.getByTestId("model-card-mv_archived_1");
+    expect(archivedCard).not.toHaveTextContent(/Promote/i);
+    expect(archivedCard).not.toHaveTextContent("Archive");
   });
 
   it("rejects path traversal and non-/admin/ targets in adminFetch", async () => {

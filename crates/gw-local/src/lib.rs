@@ -128,7 +128,7 @@ impl AppState {
     }
 }
 
-/// Opens SQLite, applies migrations `0001..0004` idempotently, and builds the
+/// Opens SQLite, applies migrations `0001..0005` idempotently, and builds the
 /// Axum router with fail-closed auth and `X-GW-Request-Id` middleware.
 pub fn build_app(config: LocalConfig) -> Result<(Router, Arc<AppState>)> {
     let db = LocalDb::open(&config.sqlite_path)?;

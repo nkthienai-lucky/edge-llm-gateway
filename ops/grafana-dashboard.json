@@ -131,17 +131,17 @@
       "id": 201,
       "targets": [
         {
-          "expr": "max by (gw_provider) (quantile_over_time(0.50, gw_ttft_ms{gw_cache_status=\"MISS\"}[5m]))",
+          "expr": "max by (gw_provider) (quantile_over_time(0.50, gw_ttft_ms{gw_cache_status=~\"MISS|BYPASS\"}[5m]))",
           "legendFormat": "P50 {{gw_provider}}",
           "refId": "A"
         },
         {
-          "expr": "max by (gw_provider) (quantile_over_time(0.95, gw_ttft_ms{gw_cache_status=\"MISS\"}[10m]))",
+          "expr": "max by (gw_provider) (quantile_over_time(0.95, gw_ttft_ms{gw_cache_status=~\"MISS|BYPASS\"}[10m]))",
           "legendFormat": "P95 {{gw_provider}} (SLO < 1200ms, Alert > 2500ms)",
           "refId": "B"
         },
         {
-          "expr": "max by (gw_provider) (quantile_over_time(0.99, gw_ttft_ms{gw_cache_status=\"MISS\"}[10m]))",
+          "expr": "max by (gw_provider) (quantile_over_time(0.99, gw_ttft_ms{gw_cache_status=~\"MISS|BYPASS\"}[10m]))",
           "legendFormat": "P99 {{gw_provider}}",
           "refId": "C"
         }
@@ -271,15 +271,16 @@
     },
     {
       "datasource": { "type": "loki", "uid": "${DS_LOKI}" },
-      "description": "Circuit breaker transitions (0=CLOSED, 1=HALF_OPEN, 2=OPEN) and daily quota headroom (SLO < 80%, Alert > 85% auto-shift).",
+      "description": "Count of requests with failover_count > 0 over 5m from sanitized Loki OTLP structured logs, grouped by winning provider (inspect failed_providers in panel 502).",
       "fieldConfig": {
         "defaults": {
+          "unit": "short",
           "thresholds": {
             "mode": "absolute",
             "steps": [
               { "color": "green", "value": null },
-              { "color": "yellow", "value": 1 },
-              { "color": "red", "value": 2 }
+              { "color": "yellow", "value": 5 },
+              { "color": "red", "value": 20 }
             ]
           }
         },
@@ -294,7 +295,7 @@
           "refId": "A"
         }
       ],
-      "title": "Circuit Breaker & Quota Pressure Events (Loki OTLP)",
+      "title": "Provider Failover Events (Loki OTLP)",
       "type": "timeseries"
     },
     {
@@ -327,7 +328,7 @@
       "id": 501,
       "targets": [
         {
-          "expr": "sum by (gw_provider) (rate(gw_requests_total{gw_route=~\"auto:distilled|explicit\",http_status_code=\"200\"}[15m])) / clamp_min(sum by (gw_provider) (rate(gw_requests_total{gw_route=~\"auto:distilled|explicit\"}[15m])), 1e-9)",
+          "expr": "sum by (gw_provider) (rate(gw_requests_total{gw_route=~\"auto:distilled|explicit\",http_status_code=\"200\"}[15m])) / clamp_min(sum by (gw_provider) (rate(gw_requests_total{gw_route=~\"auto:distilled|explicit\"}[15m])), 1e-9) or (0 * sum by (gw_provider) (rate(gw_requests_total{gw_route=~\"auto:distilled|explicit\"}[15m])))",
           "legendFormat": "HTTP 200 Availability ({{gw_provider}})",
           "refId": "A"
         }
@@ -337,16 +338,16 @@
     },
     {
       "datasource": { "type": "loki", "uid": "${DS_LOKI}" },
-      "description": "Teacher vs Student SLM quality signals (schema_pass_rate, judge_score) and error_code breakdown from sanitized OTLP logs.",
+      "description": "Sanitized OTLP structured log stream showing route, provider/model, cache_status, status_code, ttft_ms, error_code, and failed_providers.",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 37 },
       "id": 502,
       "targets": [
         {
-          "expr": "{service_name=\"edge-llm-gateway\"} | json | line_format \"{{.route}} {{.provider}}:{{.model}} status={{.status_code}} ttft={{.ttft_ms}}ms\"",
+          "expr": "{service_name=\"edge-llm-gateway\"} | json | line_format \"{{.route}} {{.provider}}:{{.model}} cache={{.cache_status}} status={{.status_code}} ttft={{.ttft_ms}}ms err={{.error_code}} failed={{.failed_providers}}\"",
           "refId": "A"
         }
       ],
-      "title": "Teacher vs Student Quality & Structured Log Stream",
+      "title": "Gateway Request & Failover Log Stream (Loki OTLP)",
       "type": "logs"
     }
   ],

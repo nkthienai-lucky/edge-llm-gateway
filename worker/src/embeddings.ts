@@ -1,5 +1,11 @@
 import { GatewayError, parseJsonBody } from "./errors";
 import {
+  MAX_PREVIEW_CHARS,
+  STRICT_PRIVACY_PLACEHOLDER,
+  emitRateLimit429TelemetryWaitUntil,
+  truncateChars,
+} from "./llmops";
+import {
   checkAndIncrementRateLimit,
   estimateInputTokens,
   estimateRequestCostUsd,
@@ -186,8 +192,29 @@ export async function handleEmbeddings(
   const { texts, requestedModel } = validateEmbeddingsBody(rawBody);
 
   const estTokens = estimateInputTokens(texts);
-  const nowSec = Math.floor(Date.now() / 1000);
-  await checkAndIncrementRateLimit(env.DB, auth, estTokens, nowSec);
+  const startMs = Date.now();
+  const nowSec = Math.floor(startMs / 1000);
+  const privacyStrict =
+    req.headers.get("x-data-privacy")?.trim().toLowerCase() === "strict" ||
+    auth.privacyMode === "strict";
+  try {
+    await checkAndIncrementRateLimit(env.DB, auth, estTokens, nowSec);
+  } catch (err) {
+    if (err instanceof GatewayError && err.status === 429) {
+      emitRateLimit429TelemetryWaitUntil(ctx, env, auth, {
+        requestId,
+        routeMode: "explicit",
+        errorCode: err.code,
+        totalMs: Date.now() - startMs,
+        createdAtSec: nowSec,
+        privacyStrict,
+        inputPreview: privacyStrict
+          ? STRICT_PRIVACY_PLACEHOLDER
+          : truncateChars(texts.join("\n"), MAX_PREVIEW_CHARS),
+      });
+    }
+    throw err;
+  }
 
   if (!env.AI) {
     throw new GatewayError(
@@ -205,7 +232,6 @@ export async function handleEmbeddings(
   const canFallback =
     !isExplicitModel && primaryModel !== FALLBACK_EMBEDDING_MODEL;
 
-  const startMs = Date.now();
   let modelUsed = primaryModel;
   let vectors: number[][] | null = null;
 

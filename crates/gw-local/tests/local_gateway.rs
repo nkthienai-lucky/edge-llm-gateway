@@ -2582,3 +2582,84 @@ async fn scenario_14_non_canonical_modifiers_and_max_completion_tokens_cache_par
         "MISS"
     );
 }
+
+#[tokio::test]
+async fn scenario_15_schema_enum_numeric_equivalence_and_nfc_unicode() {
+    let nfd_label = "Tie\u{0302}\u{0301}ng Vie\u{0323}\u{0302}t";
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(move || async move {
+            let content = json!({
+                "score": 1.0,
+                "label": nfd_label
+            })
+            .to_string();
+            (
+                StatusCode::OK,
+                axum::Json(json!({
+                    "id": "chatcmpl-enum",
+                    "object": "chat.completion",
+                    "created": 1700000000,
+                    "model": "Qwen/Qwen3.5-9B",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": content },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9 }
+                })),
+            )
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, upstream).await.unwrap();
+    });
+
+    let (base_url, state) = spawn_gateway(LocalConfig {
+        sqlite_path: ":memory:".to_string(),
+        llm_base_url: format!("http://{upstream_addr}/v1"),
+        mock_upstream: false,
+        admin_token: Some(ADMIN_TOKEN.to_string()),
+        key_pepper: Some(KEY_PEPPER.to_string()),
+        ..LocalConfig::default()
+    })
+    .await;
+
+    let client = Client::new();
+    let created = create_virtual_key(&client, &base_url, "enum-key", 100, None).await;
+    let raw_key = created["raw_key"].as_str().unwrap().to_string();
+
+    let resp = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "model": "auto:fastest",
+            "messages": [{ "role": "user", "content": "enum parity check" }],
+            "temperature": 0,
+            "stream": false,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "enum_parity",
+                    "strict": true,
+                    "schema": {
+                        "type": "object",
+                        "required": ["score", "label"],
+                        "properties": {
+                            "score": { "enum": [1, 2] },
+                            "label": { "enum": ["Tiếng Việt"] }
+                        },
+                        "additionalProperties": false
+                    }
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    // Schema validation passed (1 == 1.0 and NFD == NFC), so completion is cached in L1
+    wait_for_exact_cache_count(&state, 1).await;
+}

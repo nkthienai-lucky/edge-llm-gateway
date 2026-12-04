@@ -586,7 +586,7 @@ async fn eval_passes_on_compliant_mock_server_and_writes_metrics() {
         api_key: "gw_live_eval_key_12345".to_string(),
         baseline: Some(root.join("eval/baseline.json")),
         min_schema_pass: 0.95,
-        max_p95_multiplier: 1.2,
+        max_p95_multiplier: 1.0,
         min_f1_ratio: 0.90,
         out_metrics: Some(out_metrics.clone()),
     })
@@ -703,7 +703,7 @@ async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_n
         api_key: "gw_live_eval_key_12345".to_string(),
         baseline: Some(root.join("eval/baseline.json")),
         min_schema_pass: 0.95,
-        max_p95_multiplier: 1.2,
+        max_p95_multiplier: 1.0,
         min_f1_ratio: 0.90,
         out_metrics: None,
     })
@@ -902,4 +902,160 @@ async fn model_register_and_promote_including_400_gate_rejection_without_secret_
     .unwrap();
     assert!(!redir_out.success);
     assert_eq!(redirect_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn eval_rejects_limit_zero_and_enforces_1200ms_p95_cap_without_baseline() {
+    let root = repo_root();
+    let limit_zero = run_eval(&EvalConfig {
+        dataset: root.join("eval/dev.jsonl"),
+        limit: Some(0),
+        route: "auto:quota".to_string(),
+        url: "http://127.0.0.1:1".to_string(),
+        api_key: "gw_live_eval_key_12345".to_string(),
+        baseline: None,
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.0,
+        min_f1_ratio: 0.90,
+        out_metrics: None,
+    })
+    .await;
+    assert!(limit_zero.is_err());
+    assert!(limit_zero.unwrap_err().to_string().contains("--limit"));
+
+    // Baseline omitted still enforces p95_ttft_ms <= 1200.0
+    let slow_url = spawn_eval_mock_server(MockEvalBehavior::SlowDelayMs(1250)).await;
+    let p95_no_baseline_fail = run_eval(&EvalConfig {
+        dataset: root.join("eval/dev.jsonl"),
+        limit: Some(1),
+        route: "auto:quota".to_string(),
+        url: slow_url,
+        api_key: "gw_live_eval_key_12345".to_string(),
+        baseline: None,
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.0,
+        min_f1_ratio: 0.90,
+        out_metrics: None,
+    })
+    .await
+    .unwrap();
+    assert!(!p95_no_baseline_fail.success);
+    assert!(p95_no_baseline_fail.stderr.contains("p95_ttft_ms"));
+    assert!(p95_no_baseline_fail.stderr.contains("1200.00"));
+
+    // Baseline > 1200 ms is capped at 1200.0 ms when max_p95_multiplier == 1.0
+    let relaxed_baseline = temp_path("high_p95_baseline", "json");
+    std::fs::write(
+        &relaxed_baseline,
+        json!({
+            "teacher_field_f1": 0.90,
+            "p95_ttft_ms": 2000.0
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let slow_url_2 = spawn_eval_mock_server(MockEvalBehavior::SlowDelayMs(1250)).await;
+    let capped_fail = run_eval(&EvalConfig {
+        dataset: root.join("eval/dev.jsonl"),
+        limit: Some(1),
+        route: "auto:quota".to_string(),
+        url: slow_url_2,
+        api_key: "gw_live_eval_key_12345".to_string(),
+        baseline: Some(relaxed_baseline.clone()),
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.0,
+        min_f1_ratio: 0.90,
+        out_metrics: None,
+    })
+    .await
+    .unwrap();
+    assert!(!capped_fail.success);
+    assert!(capped_fail.stderr.contains("1200.00"));
+    let _ = std::fs::remove_file(&relaxed_baseline);
+}
+
+#[tokio::test]
+async fn flywheel_score_writes_out_before_push_and_reports_partial_push_count_on_error() {
+    let in_path = temp_path("partial_push_in", "ndjson");
+    let out_path = temp_path("partial_push_out", "jsonl");
+
+    let row1 = json!({
+        "id": "flw_1",
+        "task_type": "json_extract",
+        "input_redacted_json": "[]",
+        "output_json": "{\"ok\":true}",
+        "schema_valid": 1
+    });
+    let row2 = json!({
+        "id": "flw_2",
+        "task_type": "json_extract",
+        "input_redacted_json": "[]",
+        "output_json": "{\"ok\":false}",
+        "schema_valid": 1
+    });
+    std::fs::write(&in_path, format!("{row1}\n{row2}\n")).unwrap();
+
+    let app = Router::new().route(
+        "/admin/flywheel/samples/{id}",
+        patch(|Path(id): Path<String>| async move {
+            if id == "flw_1" {
+                (StatusCode::OK, axum::Json(json!({ "id": id, "ok": true }))).into_response()
+            } else {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "db write failed for gw_live_secret_123456",
+                )
+                    .into_response()
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let outcome = run_flywheel_score(&FlywheelScoreConfig {
+        input: in_path.clone(),
+        out: out_path.clone(),
+        teacher_url: None,
+        teacher_api_key: None,
+        teacher_model: None,
+        push_to_gateway: true,
+        url: Some(format!("http://{addr}")),
+        admin_token: Some("adm_tok".to_string()),
+    })
+    .await
+    .expect("run_flywheel_score returns CommandOutcome on HTTP 500");
+
+    assert!(!outcome.success);
+    assert!(outcome.stderr.contains("already pushed 1 of 2 samples"));
+    assert!(outcome.stderr.contains(&out_path.display().to_string()));
+    assert!(!outcome.stderr.contains("gw_live_secret_123456"));
+
+    // Output file must already exist with both scored rows even though 2nd PATCH failed
+    let saved_lines: Vec<Value> = std::fs::read_to_string(&out_path)
+        .expect("out_path written before remote push")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(saved_lines.len(), 2);
+    assert_eq!(saved_lines[0]["id"], "flw_1");
+    assert_eq!(saved_lines[1]["id"], "flw_2");
+
+    let _ = std::fs::remove_file(&in_path);
+    let _ = std::fs::remove_file(&out_path);
+}
+
+#[tokio::test]
+async fn url_userinfo_and_query_are_stripped_from_cli_error_context() {
+    let err =
+        gw_cli::control::run_health("http://alice:supersecret@127.0.0.1:1/?api_key=leak#frag")
+            .await
+            .expect_err("unreachable port must error");
+    let msg = format!("{err:#}");
+    assert!(!msg.contains("alice"));
+    assert!(!msg.contains("supersecret"));
+    assert!(!msg.contains("api_key=leak"));
+    assert!(!msg.contains("#frag"));
+    assert!(msg.contains("127.0.0.1:1"));
 }

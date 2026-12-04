@@ -1427,7 +1427,7 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
         }),
       );
 
-      let telemetryMeta: { ok: boolean; errorCode: string | null } | null = null;
+      let telemetryMeta: { ok: boolean; errorCode: string | null; statusCode: number } | null = null;
       const res = await executeWithFailover(
         candidates,
         {
@@ -1440,7 +1440,11 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
           ttftTimeoutMs: 500,
           idleChunkTimeoutMs: 500,
           onComplete: (meta) => {
-            telemetryMeta = { ok: meta.ok, errorCode: meta.errorCode };
+            telemetryMeta = {
+              ok: meta.ok,
+              errorCode: meta.errorCode,
+              statusCode: meta.statusCode,
+            };
           },
         },
       );
@@ -1450,7 +1454,11 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
       expect(upstreamCancelled).toBe(true);
       expect(text).toContain('"code":"upstream_stream_error"');
       expect(text).toContain("data: [DONE]");
-      expect(telemetryMeta).toEqual({ ok: false, errorCode: "upstream_stream_error" });
+      expect(telemetryMeta).toEqual({
+        ok: false,
+        errorCode: "upstream_stream_error",
+        statusCode: 502,
+      });
     });
 
     it("I-4: prevents streaming TPM bypass (including >32KB stream & early cancel) and injects stream_options.include_usage", async () => {
@@ -1764,6 +1772,30 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
       );
       expect(modalRes.status).toBe(200);
       expect(setTimeoutSpy.mock.calls.some((call) => call[1] === 15000)).toBe(true);
+      setTimeoutSpy.mockClear();
+
+      // Verify modal-vllm still uses at least 15000ms even when TTFT_TIMEOUT_MS is "8000" (wrangler.jsonc)
+      const modal8sRes = await callWorker(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${modalKey.rawKey}`,
+            "Content-Type": "application/json",
+            "X-GW-No-Fallback": "true",
+          },
+          body: JSON.stringify({
+            model: "modal-vllm:default",
+            messages: [{ role: "user", content: "Modal 8s floor check" }],
+          }),
+        }),
+        {
+          TTFT_TIMEOUT_MS: "8000",
+          MODAL_VLLM_BASE_URL: "https://my-app--vllm.modal.run",
+        },
+      );
+      expect(modal8sRes.status).toBe(200);
+      expect(setTimeoutSpy.mock.calls.some((call) => call[1] === 15000)).toBe(true);
+      expect(setTimeoutSpy.mock.calls.some((call) => call[1] === 8000)).toBe(false);
       setTimeoutSpy.mockRestore();
 
       // SSE multi-line data:, :keepalive comment frame, and clean EOF without [DONE]

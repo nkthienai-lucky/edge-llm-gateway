@@ -12,6 +12,7 @@ const EXPORT_TIMEOUT_MS = 5000;
 const MAX_LANGFUSE_BATCH_BYTES = 3_500_000;
 const MAX_MULTI_STATUS_READ_BYTES = 64 * 1024;
 const TEXT_ENCODER = new TextEncoder();
+const JWT_LIKE_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9._-]{8,}/;
 
 function nonEmptyEnv(val: string | undefined): string | null {
   if (typeof val !== "string") {
@@ -148,6 +149,27 @@ function sanitizeRouteAttr(rawRoute: string, isStrict: boolean): string {
     return trimmed;
   }
   return isStrict ? "redacted" : "custom";
+}
+
+function sanitizeTelemetryIdentifier(
+  raw: string | null | undefined,
+  isStrict: boolean,
+): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  if (isStrict) {
+    return STRICT_PRIVACY_PLACEHOLDER;
+  }
+  const scrubbed = redactPiiText(trimmed);
+  if (scrubbed !== trimmed || JWT_LIKE_RE.test(trimmed)) {
+    return "redacted";
+  }
+  return truncateChars(scrubbed, 256);
 }
 
 function resolveValidatedUrl(rawUrl: string): string | null {
@@ -335,6 +357,9 @@ async function exportLangfuseTelemetry(
   const isStrict =
     Boolean(record.privacyStrict) || auth.privacyMode === "strict";
   const safeRoute = sanitizeRouteAttr(record.routeMode, isStrict);
+  const safeModel =
+    sanitizeTelemetryIdentifier(record.modelUsed, isStrict) ?? "none";
+  const safeSessionId = sanitizeTelemetryIdentifier(record.sessionId, isStrict);
   const sanitizedInput = sanitizePreview(record.inputPreview, isStrict);
   const sanitizedOutput = sanitizePreview(record.outputPreview, isStrict);
 
@@ -360,15 +385,15 @@ async function exportLangfuseTelemetry(
       provider: record.provider,
     },
   };
-  if (record.sessionId) {
-    traceBody.sessionId = record.sessionId;
+  if (safeSessionId) {
+    traceBody.sessionId = safeSessionId;
   }
 
   const generationBody: Record<string, unknown> = {
     id: crypto.randomUUID(),
     traceId: record.requestId,
-    name: `${record.provider}:${record.modelUsed}`,
-    model: record.modelUsed,
+    name: `${record.provider}:${safeModel}`,
+    model: safeModel,
     input: sanitizedInput,
     output: sanitizedOutput,
     usage: {
@@ -539,6 +564,9 @@ async function exportGrafanaOtlpTelemetry(
   const isStrict =
     Boolean(record.privacyStrict) || auth.privacyMode === "strict";
   const safeRoute = sanitizeRouteAttr(record.routeMode, isStrict);
+  const safeModel =
+    sanitizeTelemetryIdentifier(record.modelUsed, isStrict) ?? "none";
+  const safeSessionId = sanitizeTelemetryIdentifier(record.sessionId, isStrict);
   const sanitizedInput = sanitizePreview(record.inputPreview, isStrict);
   const sanitizedOutput = sanitizePreview(record.outputPreview, isStrict);
 
@@ -584,7 +612,7 @@ async function exportGrafanaOtlpTelemetry(
                 endTimeUnixNano: endNano,
                 attributes: [
                   { key: "gw.request_id", value: { stringValue: record.requestId } },
-                  { key: "gw.model", value: { stringValue: record.modelUsed } },
+                  { key: "gw.model", value: { stringValue: safeModel } },
                   ...commonAttributes,
                   { key: "gw.ttft_ms", value: { intValue: String(ttftValue) } },
                 ],
@@ -654,20 +682,36 @@ async function exportGrafanaOtlpTelemetry(
   }
 
   if (record.failedAttempts.length > 0) {
+    const failoverCountsByProvider = new Map<string, number>();
+    for (const attempt of record.failedAttempts) {
+      failoverCountsByProvider.set(
+        attempt.provider,
+        (failoverCountsByProvider.get(attempt.provider) ?? 0) + 1,
+      );
+    }
+    const dataPoints = Array.from(failoverCountsByProvider.entries()).map(
+      ([failedProvider, count]) => ({
+        attributes: [
+          { key: "gw.route", value: { stringValue: safeRoute } },
+          { key: "gw.provider", value: { stringValue: failedProvider } },
+          { key: "gw.cache_status", value: { stringValue: record.cacheStatus } },
+          {
+            key: "http.status_code",
+            value: { intValue: String(record.statusCode) },
+          },
+        ],
+        startTimeUnixNano: startNano,
+        timeUnixNano: endNano,
+        asInt: String(count),
+      }),
+    );
     metrics.push({
       name: "gw_provider_failovers_total",
       unit: "1",
       sum: {
         aggregationTemporality: 1,
         isMonotonic: true,
-        dataPoints: [
-          {
-            attributes: commonAttributes,
-            startTimeUnixNano: startNano,
-            timeUnixNano: endNano,
-            asInt: String(record.failedAttempts.length),
-          },
-        ],
+        dataPoints,
       },
     });
   }
@@ -705,12 +749,13 @@ async function exportGrafanaOtlpTelemetry(
     ],
   });
 
+  const failedProviders = record.failedAttempts.map((attempt) => attempt.provider);
   const structuredLog = {
     request_id: redactSecrets(record.requestId),
     tenant_id: redactSecrets(auth.tenantId),
     route: safeRoute,
     provider: record.provider,
-    model: redactSecrets(record.modelUsed),
+    model: safeModel,
     cache_status: record.cacheStatus,
     status_code: record.statusCode,
     error_code: record.errorCode ? redactPiiText(record.errorCode) : null,
@@ -719,7 +764,8 @@ async function exportGrafanaOtlpTelemetry(
     prompt_tokens: record.promptTokens,
     completion_tokens: record.completionTokens,
     failover_count: record.failedAttempts.length,
-    session_id: record.sessionId ? redactSecrets(record.sessionId) : null,
+    failed_providers: failedProviders,
+    session_id: safeSessionId,
     input_preview: sanitizedInput,
     output_preview: sanitizedOutput,
   };
@@ -769,4 +815,53 @@ export async function exportLlmopsTelemetryWaitUntil(
     exportLangfuseTelemetry(env, auth, record),
     exportGrafanaOtlpTelemetry(env, auth, record),
   ]);
+}
+
+/**
+ * Schedules LLMOps telemetry (`gw_rate_limit_429_total` + structured error log)
+ * inside `ctx.waitUntil` when a request is rejected with HTTP 429.
+ */
+export function emitRateLimit429TelemetryWaitUntil(
+  ctx: ExecutionContext | undefined,
+  env: Env,
+  auth: AuthContext,
+  opts: {
+    requestId: string;
+    routeMode: string;
+    errorCode: string;
+    totalMs: number;
+    createdAtSec: number;
+    sessionId?: string | null;
+    privacyStrict: boolean;
+    inputPreview: string | null;
+  },
+): void {
+  if (!ctx) {
+    return;
+  }
+  ctx.waitUntil(
+    exportLlmopsTelemetryWaitUntil(env, auth, {
+      requestId: opts.requestId,
+      routeMode: opts.routeMode,
+      provider: "none",
+      modelUsed: "none",
+      promptRef: null,
+      experimentRef: null,
+      sessionId: opts.sessionId ?? null,
+      cacheStatus: "BYPASS",
+      statusCode: 429,
+      errorCode: opts.errorCode,
+      ttftMs: null,
+      totalMs: Math.max(0, opts.totalMs),
+      promptTokens: 0,
+      completionTokens: 0,
+      estimatedCostUsd: 0,
+      ok: false,
+      createdAtSec: opts.createdAtSec,
+      failedAttempts: [],
+      privacyStrict: opts.privacyStrict,
+      inputPreview: opts.inputPreview,
+      outputPreview: null,
+    }).catch(() => {}),
+  );
 }

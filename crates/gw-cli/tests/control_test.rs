@@ -1009,7 +1009,7 @@ fn parses_m3_subcommands_and_env_fallbacks() {
                 Some("eval/baseline.json".to_string())
             );
             assert!((min_schema_pass - 0.95).abs() < 1e-9);
-            assert!((max_p95_multiplier - 1.2).abs() < 1e-9);
+            assert!((max_p95_multiplier - 1.0).abs() < 1e-9);
             assert!((min_f1_ratio - 0.90).abs() < 1e-9);
             assert_eq!(
                 out_metrics

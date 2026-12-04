@@ -3,18 +3,57 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
+import inspect
 import json
 import math
 import re
+import struct
 import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 MAX_SCHEMA_DEPTH = 16
 DEFAULT_SIMILARITY_THRESHOLD = 0.85
+DEFAULT_MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024
 
+CF_BYO_LORA_MODEL_TYPES = frozenset({"mistral", "gemma", "gemma2", "llama"})
+CF_BYO_LORA_MAX_RANK = 32
+CF_BYO_LORA_MAX_BYTES = 300 * 1024 * 1024
+MAX_SAFETENSORS_HEADER_BYTES = 10 * 1024 * 1024
+SUPPORTED_CF_BASE_MODELS: dict[str, frozenset[str]] = {
+    "@cf/mistral/mistral-7b-instruct-v0.2-lora": frozenset({"mistral"}),
+    "@cf/google/gemma-2b-it-lora": frozenset({"gemma", "gemma2"}),
+    "@cf/google/gemma-7b-it-lora": frozenset({"gemma", "gemma2"}),
+    "@cf/meta/llama-2-7b-chat-hf-lora": frozenset({"llama"}),
+}
+DEFAULT_CF_BASE_MODEL = "@cf/mistral/mistral-7b-instruct-v0.2-lora"
+
+SAFETENSORS_DTYPE_BYTES: dict[str, int] = {
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "F8_E5M2": 1,
+    "F8_E4M3": 1,
+    "I16": 2,
+    "U16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "I32": 4,
+    "U32": 4,
+    "F32": 4,
+    "I64": 8,
+    "U64": 8,
+    "F64": 8,
+}
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _WHITESPACE_RE = re.compile(r"\s+")
+_PUNCT_FOLD_RE = re.compile(r"[^\w\s]|_")
 
 
 def load_jsonl(path: Path | str) -> list[dict[str, Any]]:
@@ -64,6 +103,15 @@ def normalize_prompt_text(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", lowered).strip()
 
 
+def normalize_leakage_text(text: str) -> str:
+    """Normalize prompt text for anti-leakage checks (đ->d, NFD mark strip, punctuation folding)."""
+    nfc = unicodedata.normalize("NFC", text).lower().replace("đ", "d")
+    nfd = unicodedata.normalize("NFD", nfc)
+    stripped = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    folded = _PUNCT_FOLD_RE.sub(" ", stripped)
+    return _WHITESPACE_RE.sub(" ", folded).strip()
+
+
 def _message_content_to_text(content: Any) -> str:
     if isinstance(content, str):
         return content
@@ -80,35 +128,73 @@ def _message_content_to_text(content: Any) -> str:
 
 def _extract_from_messages(messages: Sequence[Any]) -> str:
     user_parts: list[str] = []
-    all_parts: list[str] = []
+    untyped_parts: list[str] = []
     for msg in messages:
         if not isinstance(msg, Mapping):
             continue
+        role = msg.get("role")
         text = _message_content_to_text(msg.get("content"))
         if not text:
             continue
-        all_parts.append(text)
-        if msg.get("role") == "user":
+        if role == "user":
             user_parts.append(text)
-    selected = user_parts if user_parts else all_parts
+        elif role is None:
+            untyped_parts.append(text)
+    selected = user_parts if user_parts else untyped_parts
     return "\n".join(selected)
+
+
+def _extract_from_mapping(obj: Mapping[str, Any]) -> str:
+    if isinstance(obj.get("messages"), list):
+        extracted = _extract_from_messages(obj["messages"])
+        if extracted:
+            return extracted
+
+    if "prompt" in obj:
+        prompt = obj.get("prompt")
+        if isinstance(prompt, str):
+            return prompt
+        if isinstance(prompt, list):
+            extracted = _extract_from_messages(prompt)
+            if extracted:
+                return extracted
+        if isinstance(prompt, Mapping):
+            extracted = _extract_from_mapping(prompt)
+            if extracted:
+                return extracted
+
+    if "input_redacted_json" in obj:
+        return extract_prompt_text({"input_redacted_json": obj["input_redacted_json"]})
+
+    if "role" in obj:
+        if obj.get("role") in (None, "user"):
+            return _message_content_to_text(obj.get("content"))
+        return ""
+
+    for key in ("content", "text", "input", "query", "user"):
+        val = obj.get(key)
+        text = _message_content_to_text(val)
+        if text:
+            return text
+
+    if obj:
+        return json.dumps(dict(obj), ensure_ascii=False, sort_keys=True)
+    return ""
 
 
 def extract_prompt_text(sample: Mapping[str, Any]) -> str:
     """Extract the user prompt string from an SFT, DPO, eval, or flywheel sample."""
     messages = sample.get("messages")
     if isinstance(messages, list):
-        extracted = _extract_from_messages(messages)
-        if extracted:
-            return extracted
+        return _extract_from_messages(messages)
 
     prompt = sample.get("prompt")
     if isinstance(prompt, str):
         return prompt
     if isinstance(prompt, list):
-        extracted = _extract_from_messages(prompt)
-        if extracted:
-            return extracted
+        return _extract_from_messages(prompt)
+    if isinstance(prompt, Mapping):
+        return _extract_from_mapping(prompt)
 
     redacted = sample.get("input_redacted_json")
     if isinstance(redacted, str):
@@ -119,7 +205,7 @@ def extract_prompt_text(sample: Mapping[str, Any]) -> str:
     if isinstance(redacted, list):
         return _extract_from_messages(redacted)
     if isinstance(redacted, Mapping):
-        return extract_prompt_text(redacted)
+        return _extract_from_mapping(redacted)
 
     return ""
 
@@ -146,8 +232,14 @@ def _jaccard_similarity(left: set[str], right: set[str]) -> float:
     return len(left & right) / len(left | right)
 
 
+def _token_containment(left: set[str], right: set[str]) -> float:
+    if not left or not right:
+        return 0.0
+    return len(left & right) / min(len(left), len(right))
+
+
 def _build_fingerprint(raw_text: str) -> tuple[str, str, set[str], set[str]]:
-    norm = normalize_prompt_text(raw_text)
+    norm = normalize_leakage_text(raw_text)
     return norm, sha256_text(norm), _char_ngrams(norm, 3), _token_set(norm)
 
 
@@ -167,7 +259,8 @@ def _is_similar_to_any(
             return True
         char_sim = _jaccard_similarity(grams, ref_grams)
         tok_sim = _jaccard_similarity(tokens, ref_tokens)
-        if max(char_sim, tok_sim) >= threshold:
+        tok_contain = _token_containment(tokens, ref_tokens)
+        if max(char_sim, tok_sim, tok_contain) >= threshold:
             return True
     return False
 
@@ -181,9 +274,19 @@ def filter_training_leakage(
 ) -> list[dict[str, Any]]:
     """Remove any candidate sample leaking held_out prompts or duplicating earlier prompts.
 
-    Checks exact normalized SHA-256 hash AND character 3-gram / token Jaccard similarity
-    (>= similarity_threshold) against `held_out_path`, plus deduplicates internal repeats.
+    Checks exact normalized SHA-256 hash, symmetric character 3-gram / token Jaccard
+    similarity, and token containment overlap (>= similarity_threshold) against
+    `held_out_path`, plus deduplicates internal repeats.
     """
+    if (
+        isinstance(similarity_threshold, bool)
+        or not isinstance(similarity_threshold, (int, float))
+        or not math.isfinite(float(similarity_threshold))
+        or not (0.0 < float(similarity_threshold) <= 1.0)
+    ):
+        raise ValueError(
+            f"similarity_threshold must be a finite number in (0, 1], got {similarity_threshold!r}"
+        )
     held_out_rows = load_jsonl(held_out_path)
     held_out_hashes: set[str] = set()
     held_out_fps: list[tuple[str, set[str], set[str]]] = []
@@ -412,31 +515,37 @@ def _extract_message_from_prediction(pred: Any, task_type: str) -> dict[str, Any
             return {"content": pred}
         return None
 
-    choices = pred.get("choices")
-    if isinstance(choices, list) and choices:
-        first = choices[0]
-        if isinstance(first, Mapping) and isinstance(first.get("message"), Mapping):
-            return dict(first["message"])
+    if "error" in pred:
+        return None
+
+    if "choices" in pred:
+        choices = pred.get("choices")
+        if isinstance(choices, list) and choices:
+            first = choices[0]
+            if isinstance(first, Mapping) and isinstance(first.get("message"), Mapping):
+                msg = dict(first["message"])
+                if "error" in msg:
+                    return None
+                return msg
+        return None
 
     if any(k in pred for k in ("content", "tool_calls", "refusal")):
         return dict(pred)
 
-    if task_type == "tool_call":
-        if isinstance(pred.get("name"), str):
-            return {
-                "tool_calls": [
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": pred["name"],
-                            "arguments": pred.get("arguments", {}),
-                        },
-                    }
-                ]
-            }
-        return {"tool_calls": []}
+    if task_type == "tool_call" and isinstance(pred.get("name"), str) and "arguments" in pred:
+        return {
+            "tool_calls": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": pred["name"],
+                        "arguments": pred.get("arguments", {}),
+                    },
+                }
+            ]
+        }
 
-    return {"content": json.dumps(dict(pred), ensure_ascii=False)}
+    return None
 
 
 def _find_tool_parameters(tools: Sequence[Mapping[str, Any]], name: str) -> Mapping[str, Any] | None:
@@ -563,16 +672,26 @@ def evaluate_predictions(
     if not rows:
         raise ValueError("rows must not be empty")
 
+    row_ids = {str(row["id"]) for row in rows if row.get("id") is not None}
     pred_by_id: dict[str, Any] = {}
     pred_list: Sequence[Any] | None = None
     if isinstance(predictions, Mapping):
         pred_by_id = dict(predictions)
     else:
         pred_list = predictions
-        if len(pred_list) != len(rows) and all(
+        has_matching_row_id = bool(row_ids) and any(
+            isinstance(p, Mapping) and isinstance(p.get("id"), str) and p["id"] in row_ids
+            for p in pred_list
+        )
+        all_have_str_id = bool(pred_list) and all(
             isinstance(p, Mapping) and isinstance(p.get("id"), str) for p in pred_list
-        ):
-            pred_by_id = {p["id"]: p for p in pred_list}
+        )
+        if has_matching_row_id or (len(pred_list) != len(rows) and all_have_str_id):
+            pred_by_id = {
+                p["id"]: p
+                for p in pred_list
+                if isinstance(p, Mapping) and isinstance(p.get("id"), str)
+            }
             pred_list = None
 
     schema_passes = 0
@@ -629,4 +748,415 @@ def evaluate_predictions(
         "abstention_accuracy": abstention_accuracy,
         "tool_accuracy": tool_accuracy,
         "errors": errors,
+    }
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject all HTTP 30x redirects so Authorization headers never leak."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Mapping[str, Any],
+        newurl: str,
+    ) -> Any:
+        if fp is not None:
+            fp.close()
+        raise RuntimeError(f"HTTP redirects are disallowed (HTTP {code} -> {newurl})")
+
+    def http_error_302(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Mapping[str, Any],
+    ) -> Any:
+        if fp is not None:
+            fp.close()
+        location = headers.get("Location") or headers.get("location") or "<missing>"
+        raise RuntimeError(f"HTTP redirects are disallowed (HTTP {code} -> {location})")
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def validate_http_post_url(url: str, *, allow_loopback_http: bool = True) -> str:
+    """Validate an HTTP(S) POST endpoint URL, rejecting userinfo, query/fragment, and remote http://."""
+    raw = url.strip()
+    parts = urllib.parse.urlsplit(raw)
+    scheme = parts.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(f"Unsupported URL scheme {parts.scheme!r}; expected http or https")
+    if not parts.hostname or not parts.netloc:
+        raise ValueError(f"URL must include a valid hostname: {url!r}")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("URL must not contain embedded userinfo credentials")
+    if parts.query or parts.fragment:
+        raise ValueError("URL must not contain query parameters or fragments")
+
+    host = parts.hostname.lower()
+    if scheme == "http" and (not allow_loopback_http or host not in _LOOPBACK_HOSTS):
+        raise ValueError(
+            f"Plaintext http:// is disallowed for non-loopback host {parts.hostname!r}"
+        )
+    return raw
+
+
+def safe_http_post_json(
+    url: str,
+    payload: Mapping[str, Any],
+    *,
+    api_key: str | None = None,
+    timeout_s: float = 30.0,
+    max_response_bytes: int = DEFAULT_MAX_HTTP_RESPONSE_BYTES,
+    allow_loopback_http: bool = True,
+) -> dict[str, Any]:
+    """POST JSON safely with redirect blocking, size cap, loopback-only http, and clean HTTPError closing."""
+    target_url = validate_http_post_url(url, allow_loopback_http=allow_loopback_http)
+
+    if (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(float(timeout_s))
+        or float(timeout_s) <= 0.0
+    ):
+        raise ValueError(f"timeout_s must be a finite number > 0, got {timeout_s!r}")
+
+    if isinstance(max_response_bytes, bool) or not isinstance(max_response_bytes, int) or max_response_bytes < 1:
+        raise ValueError(
+            f"max_response_bytes must be a positive integer, got {max_response_bytes!r}"
+        )
+
+    body = json.dumps(dict(payload), ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if api_key and api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+
+    req = urllib.request.Request(target_url, data=body, headers=headers, method="POST")
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+
+    try:
+        with opener.open(req, timeout=float(timeout_s)) as resp:
+            raw_bytes = resp.read(max_response_bytes + 1)
+        if len(raw_bytes) > max_response_bytes:
+            raise RuntimeError(
+                f"HTTP response from {target_url} exceeded max_response_bytes ({max_response_bytes})"
+            )
+        raw_text = raw_bytes.decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        with exc:
+            err_bytes = exc.read(max_response_bytes + 1)
+            err_body = err_bytes[:max_response_bytes].decode("utf-8", errors="replace")
+        raise RuntimeError(f"HTTP {exc.code} from {target_url}: {err_body}") from exc
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        http.client.HTTPException,
+        UnicodeDecodeError,
+        OSError,
+    ) as exc:
+        raise RuntimeError(f"HTTP request to {target_url} failed: {exc}") from exc
+
+    parsed = json.loads(raw_text)
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"Endpoint {target_url} returned non-object JSON")
+    return parsed
+
+
+def extract_sft_messages(
+    row: Mapping[str, Any],
+    *,
+    require_assistant: bool = True,
+) -> list[dict[str, Any]]:
+    """Extract chat messages from standard `messages` or flywheel `input_redacted_json`+`output_json`."""
+    messages: list[dict[str, Any]] = []
+    raw_messages = row.get("messages")
+    if isinstance(raw_messages, list) and raw_messages:
+        for msg in raw_messages:
+            if isinstance(msg, Mapping):
+                messages.append(dict(msg))
+    elif "input_redacted_json" in row:
+        redacted = row.get("input_redacted_json")
+        if isinstance(redacted, str):
+            try:
+                redacted = json.loads(redacted)
+            except json.JSONDecodeError:
+                redacted = [{"role": "user", "content": redacted}]
+        if isinstance(redacted, list):
+            for msg in redacted:
+                if isinstance(msg, Mapping):
+                    messages.append(dict(msg))
+        elif isinstance(redacted, Mapping):
+            if isinstance(redacted.get("messages"), list):
+                messages.extend(dict(m) for m in redacted["messages"] if isinstance(m, Mapping))
+            elif "role" in redacted and "content" in redacted:
+                messages.append(dict(redacted))
+            else:
+                prompt_text = extract_prompt_text({"input_redacted_json": redacted})
+                if prompt_text:
+                    messages.append({"role": "user", "content": prompt_text})
+
+        if "output_json" in row and row.get("output_json") is not None:
+            out_val = row.get("output_json")
+            if isinstance(out_val, str):
+                out_text = out_val
+            elif isinstance(out_val, (Mapping, list)):
+                out_text = json.dumps(out_val, ensure_ascii=False)
+            else:
+                out_text = str(out_val)
+            if out_text.strip():
+                messages.append({"role": "assistant", "content": out_text})
+
+    if not messages:
+        raise ValueError(
+            "SFT record must contain non-empty 'messages' or flywheel 'input_redacted_json'"
+        )
+
+    if require_assistant:
+        has_assistant = any(
+            m.get("role") == "assistant"
+            and (
+                (isinstance(m.get("content"), str) and bool(m["content"].strip()))
+                or bool(m.get("tool_calls"))
+            )
+            for m in messages
+        )
+        if not has_assistant:
+            raise ValueError("SFT record is missing a non-empty assistant turn")
+
+    return messages
+
+
+def build_sft_config(sft_config_cls: Any, *, max_seq_length: int, **kwargs: Any) -> Any:
+    """Instantiate TRL SFTConfig dynamically handling `max_length` vs `max_seq_length`."""
+    params = inspect.signature(sft_config_cls).parameters
+    cfg_kwargs = dict(kwargs)
+    if "max_length" in params:
+        cfg_kwargs["max_length"] = max_seq_length
+    elif "max_seq_length" in params:
+        cfg_kwargs["max_seq_length"] = max_seq_length
+    else:
+        cfg_kwargs["max_length"] = max_seq_length
+    return sft_config_cls(**cfg_kwargs)
+
+
+def _assert_contained_non_symlink(path: Path, resolved_root: Path) -> Path:
+    if path.is_symlink():
+        raise ValueError(f"Symlinks are not allowed inside adapter directory: {path}")
+    resolved = path.resolve(strict=True)
+    if not resolved.is_relative_to(resolved_root):
+        raise ValueError(f"Path escapes adapter directory {resolved_root}: {path}")
+    return resolved
+
+
+def validate_safetensors_header(weights_path: Path, file_size: int) -> dict[str, Any]:
+    """Validate safetensors binary header length, JSON structure, dtypes, shapes, and byte offsets."""
+    if file_size < 8:
+        raise ValueError("adapter_model.safetensors is too small to contain a valid header")
+
+    with weights_path.open("rb") as handle:
+        prefix = handle.read(8)
+        if len(prefix) != 8:
+            raise ValueError("Failed to read 8-byte safetensors header length")
+        header_len = struct.unpack("<Q", prefix)[0]
+        if header_len == 0 or header_len > MAX_SAFETENSORS_HEADER_BYTES:
+            raise ValueError(
+                f"Invalid safetensors header length {header_len}; expected 1..{MAX_SAFETENSORS_HEADER_BYTES}"
+            )
+        if 8 + header_len > file_size:
+            raise ValueError(
+                f"Safetensors header length ({header_len}) exceeds file size ({file_size})"
+            )
+        raw_header = handle.read(header_len)
+        if len(raw_header) != header_len:
+            raise ValueError("Truncated safetensors header")
+
+    try:
+        header_obj = json.loads(raw_header.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Malformed safetensors JSON header: {exc}") from exc
+
+    if not isinstance(header_obj, dict):
+        raise ValueError("Safetensors header must decode to a JSON object")
+
+    tensor_entries = [(k, v) for k, v in header_obj.items() if k != "__metadata__"]
+    if not tensor_entries:
+        raise ValueError("Safetensors header must contain at least one tensor entry")
+
+    data_section_len = file_size - 8 - header_len
+    intervals: list[tuple[int, int, str]] = []
+
+    for name, meta in tensor_entries:
+        if not isinstance(meta, dict):
+            raise ValueError(f"Safetensors tensor entry {name!r} must be an object")
+
+        dtype = meta.get("dtype")
+        if not isinstance(dtype, str) or dtype not in SAFETENSORS_DTYPE_BYTES:
+            raise ValueError(f"Safetensors tensor {name!r} has unsupported dtype {dtype!r}")
+
+        shape = meta.get("shape")
+        if not isinstance(shape, list) or any(
+            isinstance(dim, bool) or not isinstance(dim, int) or dim < 0 for dim in shape
+        ):
+            raise ValueError(f"Safetensors tensor {name!r} has invalid shape {shape!r}")
+
+        offsets = meta.get("data_offsets")
+        if not isinstance(offsets, list) or len(offsets) != 2:
+            raise ValueError(f"Safetensors tensor {name!r} must have 2-element data_offsets")
+        begin, end = offsets
+        if (
+            isinstance(begin, bool)
+            or not isinstance(begin, int)
+            or isinstance(end, bool)
+            or not isinstance(end, int)
+        ):
+            raise ValueError(f"Safetensors tensor {name!r} data_offsets must be integers")
+        if begin < 0 or end < begin or end > data_section_len:
+            raise ValueError(
+                f"Safetensors tensor {name!r} data_offsets [{begin}, {end}] out of bounds "
+                f"(0..{data_section_len})"
+            )
+
+        expected_bytes = math.prod(shape) * SAFETENSORS_DTYPE_BYTES[dtype]
+        if expected_bytes != (end - begin):
+            raise ValueError(
+                f"Safetensors tensor {name!r} byte length {end - begin} does not match "
+                f"shape {shape} * {dtype} ({expected_bytes})"
+            )
+        intervals.append((begin, end, name))
+
+    intervals.sort(key=lambda item: (item[0], item[1]))
+    for idx in range(1, len(intervals)):
+        prev_begin, prev_end, prev_name = intervals[idx - 1]
+        cur_begin, cur_end, cur_name = intervals[idx]
+        if cur_begin < prev_end:
+            raise ValueError(
+                f"Overlapping safetensors data_offsets between {prev_name!r} [{prev_begin}, {prev_end}] "
+                f"and {cur_name!r} [{cur_begin}, {cur_end}]"
+            )
+
+    return {"tensor_count": len(tensor_entries), "header_bytes": header_len}
+
+
+def validate_cf_byo_lora_adapter(
+    adapter_dir: Path | str,
+    base_model: str = DEFAULT_CF_BASE_MODEL,
+) -> dict[str, Any]:
+    """Validate an exported LoRA adapter directory and target Cloudflare base model."""
+    resolved_base = base_model.strip()
+    if resolved_base not in SUPPORTED_CF_BASE_MODELS:
+        raise ValueError(
+            f"Unsupported CF BYO-LoRA base model {resolved_base!r}; supported: "
+            f"{sorted(SUPPORTED_CF_BASE_MODELS)}"
+        )
+
+    root = Path(adapter_dir)
+    if root.is_symlink():
+        raise ValueError(f"Adapter directory must not be a symlink: {root}")
+    if not root.is_dir():
+        raise ValueError(f"Adapter directory does not exist: {root}")
+    resolved_root = root.resolve(strict=True)
+
+    config_path = root / "adapter_config.json"
+    if not config_path.is_file():
+        raise ValueError(f"Missing required adapter_config.json in {root}")
+    resolved_config = _assert_contained_non_symlink(config_path, resolved_root)
+
+    try:
+        config = json.loads(resolved_config.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in {config_path}: {exc}") from exc
+    if not isinstance(config, Mapping):
+        raise ValueError(f"{config_path} must contain a JSON object")
+
+    quant_val = config.get("quantization")
+    if quant_val is not None and str(quant_val).strip().lower() != "none":
+        raise ValueError(
+            f"CF BYO-LoRA requires unquantized adapter (quantization='none'), got {quant_val!r}"
+        )
+    if config.get("quantization_config") is not None:
+        raise ValueError("CF BYO-LoRA rejects adapters with quantization_config")
+    if config.get("load_in_4bit") or config.get("load_in_8bit"):
+        raise ValueError("CF BYO-LoRA rejects 4-bit/8-bit quantized adapters")
+
+    rank = config.get("r")
+    if isinstance(rank, bool) or not isinstance(rank, int) or not (1 <= rank <= CF_BYO_LORA_MAX_RANK):
+        raise ValueError(
+            f"CF BYO-LoRA requires integer LoRA rank 1 <= r <= {CF_BYO_LORA_MAX_RANK}, got {rank!r}"
+        )
+
+    lora_alpha = config.get("lora_alpha")
+    if (
+        isinstance(lora_alpha, bool)
+        or not isinstance(lora_alpha, (int, float))
+        or not math.isfinite(float(lora_alpha))
+        or lora_alpha <= 0
+    ):
+        raise ValueError(
+            f"CF BYO-LoRA requires positive finite lora_alpha, got {lora_alpha!r}"
+        )
+
+    raw_model_type = config.get("model_type")
+    if not isinstance(raw_model_type, str) or not raw_model_type.strip():
+        raise ValueError("adapter_config.json must specify 'model_type' for CF BYO-LoRA")
+    model_type = raw_model_type.strip().lower()
+    if model_type not in CF_BYO_LORA_MODEL_TYPES:
+        raise ValueError(
+            f"Unsupported CF BYO-LoRA model_type {model_type!r}; allowed: "
+            f"{sorted(CF_BYO_LORA_MODEL_TYPES)}"
+        )
+
+    allowed_types = SUPPORTED_CF_BASE_MODELS[resolved_base]
+    if model_type not in allowed_types:
+        raise ValueError(
+            f"Adapter model_type {model_type!r} is incompatible with CF base model "
+            f"{resolved_base!r} (expected {sorted(allowed_types)})"
+        )
+
+    weights_path = root / "adapter_model.safetensors"
+    if not weights_path.is_file():
+        raise ValueError(f"Missing required adapter_model.safetensors in {root}")
+    resolved_weights = _assert_contained_non_symlink(weights_path, resolved_root)
+    weights_size = resolved_weights.stat().st_size
+    if weights_size <= 0:
+        raise ValueError(f"adapter_model.safetensors in {root} must not be empty")
+    safetensors_info = validate_safetensors_header(resolved_weights, weights_size)
+
+    files_info: list[dict[str, Any]] = []
+    total_bytes = 0
+    for entry in sorted(root.rglob("*")):
+        resolved_entry = _assert_contained_non_symlink(entry, resolved_root)
+        if resolved_entry.is_file():
+            size = resolved_entry.stat().st_size
+            total_bytes += size
+            files_info.append(
+                {
+                    "path": resolved_entry.relative_to(resolved_root).as_posix(),
+                    "bytes": size,
+                }
+            )
+
+    if total_bytes >= CF_BYO_LORA_MAX_BYTES:
+        raise ValueError(
+            f"CF BYO-LoRA adapter total size ({total_bytes} bytes) exceeds limit "
+            f"(< {CF_BYO_LORA_MAX_BYTES} bytes)"
+        )
+
+    weights_sha256 = sha256_file(resolved_weights)
+    return {
+        "valid": True,
+        "adapter_dir": str(resolved_root),
+        "base_model": resolved_base,
+        "model_type": model_type,
+        "r": rank,
+        "lora_alpha": lora_alpha,
+        "quantization": "none",
+        "tensor_count": safetensors_info["tensor_count"],
+        "adapter_safetensors_bytes": weights_size,
+        "adapter_safetensors_sha256": weights_sha256,
+        "total_bytes": total_bytes,
+        "files": files_info,
     }

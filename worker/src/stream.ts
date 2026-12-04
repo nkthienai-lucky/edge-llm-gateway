@@ -22,7 +22,7 @@ import type {
 } from "./types";
 
 const MAX_ATTEMPTS = 3; // Initial attempt + up to 2 failovers
-const MAX_UPSTREAM_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB cap per upstream non-streaming payload
+export const MAX_UPSTREAM_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB cap per upstream non-streaming payload
 export const MAX_SSE_BUFFER_BYTES = 1024 * 1024; // 1 MiB cap on unframed SSE buffer
 const TEXT_ENCODER = new TextEncoder();
 
@@ -288,6 +288,94 @@ async function readAllRestWithIdleTimeout(
     offset += chunk.byteLength;
   }
   return combined;
+}
+
+/**
+ * Reads an entire `Response` body as UTF-8 JSON while enforcing a strict byte
+ * cap (`MAX_UPSTREAM_RESPONSE_BYTES` by default) and cancelling the stream if
+ * the cap is exceeded or aborted.
+ */
+export async function readResponseJsonWithCap(
+  res: Response,
+  maxBytes = MAX_UPSTREAM_RESPONSE_BYTES,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  const contentLengthHeader = res.headers.get("content-length");
+  if (contentLengthHeader !== null) {
+    const contentLength = Number(contentLengthHeader);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      await res.body?.cancel().catch(() => {});
+      throw new GatewayError(
+        502,
+        "upstream_response_too_large",
+        "Upstream response exceeded maximum allowed size.",
+      );
+    }
+  }
+
+  if (!res.body) {
+    throw new GatewayError(
+      502,
+      "empty_body",
+      "Upstream response body is empty.",
+    );
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = signal
+        ? await readWithSignal(reader, signal)
+        : await reader.read();
+      if (done) {
+        break;
+      }
+      if (value && value.byteLength > 0) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          throw new GatewayError(
+            502,
+            "upstream_response_too_large",
+            "Upstream response exceeded maximum allowed size.",
+          );
+        }
+        chunks.push(value);
+      }
+    }
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore if already released
+    }
+  }
+
+  if (totalBytes === 0) {
+    throw new GatewayError(
+      502,
+      "empty_body",
+      "Upstream response body is empty.",
+    );
+  }
+
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  const text = new TextDecoder("utf-8", {
+    fatal: true,
+    ignoreBOM: false,
+  }).decode(combined);
+  return JSON.parse(text) as unknown;
 }
 
 /**
@@ -1348,7 +1436,7 @@ function createSseResponseStream(
       experimentRef: ctx.experimentRef,
       sessionId: ctx.sessionId,
       cacheStatus: ctx.cacheStatus,
-      statusCode: ok ? 200 : 504,
+      statusCode: ok ? 200 : errorCode === "upstream_timeout" ? 504 : 502,
       errorCode,
       ttftMs: ctx.ttftMs,
       totalMs: Date.now() - ctx.requestStartMs,

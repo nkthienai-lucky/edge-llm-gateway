@@ -196,13 +196,26 @@ export default function FlywheelModels({
   };
 
   const handlePromoteModel = async (
-    modelId: string,
+    model: ModelVersionRecord,
     targetStatus: "canary" | "active" | "archived",
   ) => {
+    const validTarget =
+      (model.status === "candidate" &&
+        (targetStatus === "canary" || targetStatus === "archived")) ||
+      (model.status === "canary" &&
+        (targetStatus === "active" || targetStatus === "archived")) ||
+      (model.status === "active" && targetStatus === "archived");
+    if (!validTarget) {
+      setError(
+        `Invalid lifecycle transition: '${model.status}' -> '${targetStatus}'.`,
+      );
+      return;
+    }
+
     setError(null);
     try {
       await adminFetch<ModelVersionRecord>(
-        `/admin/models/${encodeURIComponent(modelId)}`,
+        `/admin/models/${encodeURIComponent(model.id)}`,
         {
           method: "PATCH",
           body: JSON.stringify({ status: targetStatus }),
@@ -398,6 +411,9 @@ export default function FlywheelModels({
           {models.length > 0 ? (
             models.map((m) => {
               const gate = evaluatePromotionGate(m);
+              const canOfferPromote =
+                (m.status === "candidate" && gate.nextStatus === "canary") ||
+                (m.status === "canary" && gate.nextStatus === "active");
               const promoteLabel =
                 gate.nextStatus === "canary"
                   ? "Promote to Canary"
@@ -436,7 +452,7 @@ export default function FlywheelModels({
                         {m.status}
                       </span>
 
-                      {gate.nextStatus && (
+                      {canOfferPromote && gate.nextStatus && (
                         <button
                           type="button"
                           className="btn primary sm"
@@ -447,7 +463,7 @@ export default function FlywheelModels({
                               : `Promotion blocked: ${gate.failures.join("; ")}`
                           }
                           onClick={() =>
-                            void handlePromoteModel(m.id, gate.nextStatus!)
+                            void handlePromoteModel(m, gate.nextStatus!)
                           }
                         >
                           {promoteLabel}
@@ -458,7 +474,7 @@ export default function FlywheelModels({
                         <button
                           type="button"
                           className="btn sm"
-                          onClick={() => void handlePromoteModel(m.id, "archived")}
+                          onClick={() => void handlePromoteModel(m, "archived")}
                         >
                           Archive
                         </button>

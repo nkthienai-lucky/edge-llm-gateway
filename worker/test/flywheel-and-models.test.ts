@@ -1051,4 +1051,236 @@ describe("M3 Task 1: Flywheel, Feedback, Model Registry, Prompt Toggle, X-GW-Ses
       nowSpy.mockRestore();
     }
   });
+
+  it("9. enforces model lifecycle transitions, optimistic concurrency (409), safe integer bounds, JSON-preserving scrubbing, and curated 14d retention", async () => {
+    // 9a. Safe integer & upper bound validation on offset and p95_ttft_ms
+    const hugeOffset = await callWorker(
+      new Request("http://gateway.local/admin/flywheel/samples?offset=10000001", {
+        method: "GET",
+        headers: { Authorization: `Bearer ${env.ADMIN_TOKEN}` },
+      }),
+    );
+    expect(hugeOffset.status).toBe(400);
+
+    const validModelPayload = {
+      id: "mv_lifecycle_1",
+      base_model: "Qwen/Qwen3.5-4B",
+      method: "bf16_lora_sft",
+      quantization: "fp8",
+      serving_target: "modal-vllm",
+      artifact_uri: "hf://test/qwen35-4b-json@v1",
+      artifact_sha256: "sha256_artifact_1",
+      eval_dataset_sha256: "sha256_eval_1",
+      schema_pass_rate: 0.97,
+      field_f1: 0.88,
+      abstention_accuracy: 0.94,
+      teacher_field_f1: 0.92,
+      p95_ttft_ms: 620,
+    };
+
+    const badTtftPost = await callWorker(
+      new Request("http://gateway.local/admin/models", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          ...validModelPayload,
+          id: "mv_bad_ttft",
+          p95_ttft_ms: 600001,
+        }),
+      }),
+    );
+    expect(badTtftPost.status).toBe(400);
+
+    // 9b. Strict lifecycle transitions on PATCH /admin/models/:id
+    const regRes = await callWorker(
+      new Request("http://gateway.local/admin/models", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(validModelPayload),
+      }),
+    );
+    expect(regRes.status).toBe(201);
+
+    // Forbidden: candidate -> active (skipping canary) -> 409 conflict
+    const skipCanary = await callWorker(
+      new Request("http://gateway.local/admin/models/mv_lifecycle_1", {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ status: "active" }),
+      }),
+    );
+    expect(skipCanary.status).toBe(409);
+
+    // Valid: candidate -> canary -> active -> archived
+    for (const nextStatus of ["canary", "active", "archived"] as const) {
+      if (nextStatus === "archived") {
+        // Forbidden while active: active -> canary / active -> candidate
+        for (const forbidden of ["candidate", "canary"]) {
+          const revRes = await callWorker(
+            new Request("http://gateway.local/admin/models/mv_lifecycle_1", {
+              method: "PATCH",
+              headers: {
+                Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({ status: forbidden }),
+            }),
+          );
+          expect(revRes.status).toBe(409);
+        }
+      }
+      const stepRes = await callWorker(
+        new Request("http://gateway.local/admin/models/mv_lifecycle_1", {
+          method: "PATCH",
+          headers: {
+            Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ status: nextStatus }),
+        }),
+      );
+      expect(stepRes.status).toBe(200);
+    }
+
+    // Forbidden: archived -> candidate / canary / active
+    for (const reviveStatus of ["candidate", "canary", "active"]) {
+      const reviveRes = await callWorker(
+        new Request("http://gateway.local/admin/models/mv_lifecycle_1", {
+          method: "PATCH",
+          headers: {
+            Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ status: reviveStatus }),
+        }),
+      );
+      expect(reviveRes.status).toBe(409);
+    }
+
+    // 9c. Optimistic concurrency check (409 conflict when meta.changes === 0)
+    await seedFlywheelSample({
+      id: "flw_occ_1",
+      split: "unassigned",
+      output_json: '{"total_vnd":150000000,"phone":"0912345678"}',
+    });
+
+    // Reject invalid JSON string in output_json with 400
+    const badJsonSample = await callWorker(
+      new Request("http://gateway.local/admin/flywheel/samples/flw_occ_1", {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ output_json: "{not-valid-json" }),
+      }),
+    );
+    expect(badJsonSample.status).toBe(400);
+
+    // Valid JSON string preserves numeric 150000000 while redacting PII strings
+    const okJsonSample = await callWorker(
+      new Request("http://gateway.local/admin/flywheel/samples/flw_occ_1", {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          output_json: '{"total_vnd":150000000,"phone":"0912.345.678"}',
+          split: "dpo_pref",
+        }),
+      }),
+    );
+    expect(okJsonSample.status).toBe(200);
+    const okJsonBody = (await okJsonSample.json()) as { output_json: string };
+    const parsedOut = JSON.parse(okJsonBody.output_json) as {
+      total_vnd: number;
+      phone: string;
+    };
+    expect(parsedOut).toEqual({
+      total_vnd: 150000000,
+      phone: "[REDACTED_PHONE]",
+    });
+
+    // Simulate concurrent modification during PATCH -> 409 conflict
+    const realPrepare = env.DB.prepare.bind(env.DB);
+    const occDb = {
+      prepare: (sql: string) => {
+        const stmt = realPrepare(sql);
+        if (sql.trimStart().startsWith("UPDATE flywheel_samples")) {
+          return {
+            bind: (...args: unknown[]) => ({
+              run: async () => {
+                void args;
+                return { success: true, meta: { changes: 0 } };
+              },
+            }),
+          } as unknown as D1PreparedStatement;
+        }
+        return stmt;
+      },
+    } as unknown as D1Database;
+    const occRes = await callWorker(
+      new Request("http://gateway.local/admin/flywheel/samples/flw_occ_1", {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ split: "train" }),
+      }),
+      { DB: occDb },
+    );
+    expect(occRes.status).toBe(409);
+
+    // 9d. Curated dpo_pref and train rows >14d old are NEVER deleted by scheduled()
+    const fixedNowMs = Date.parse("2026-12-04T00:00:00.000Z");
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(fixedNowMs);
+    try {
+      const nowSec = Math.floor(fixedNowMs / 1000);
+      const oldSec = nowSec - 30 * 86400;
+      await seedFlywheelSample({
+        id: "old_curated_dpo",
+        schema_valid: 0,
+        judge_score: 0.2,
+        split: "dpo_pref",
+        created_at: oldSec,
+      });
+      await seedFlywheelSample({
+        id: "old_curated_train",
+        schema_valid: 0,
+        judge_score: 0.3,
+        split: "train",
+        created_at: oldSec,
+      });
+
+      const ctx = createExecutionContext();
+      await worker.scheduled(
+        { cron: "0 */6 * * *", scheduledTime: nowSec * 1000, noRetry() {} },
+        env as unknown as Env,
+        ctx,
+      );
+      await waitOnExecutionContext(ctx);
+
+      const keptDpo = await env.DB.prepare(
+        "SELECT id FROM flywheel_samples WHERE id = 'old_curated_dpo'",
+      ).first();
+      const keptTrain = await env.DB.prepare(
+        "SELECT id FROM flywheel_samples WHERE id = 'old_curated_train'",
+      ).first();
+      expect(keptDpo).not.toBeNull();
+      expect(keptTrain).not.toBeNull();
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });

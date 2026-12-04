@@ -207,6 +207,48 @@ fn scrub_pii_redacts_expanded_api_key_prefixes_and_short_keys() {
 }
 
 #[test]
+fn scrub_pii_redacts_ipv4_cmnd_extended_vn_phones_and_langfuse_public_keys() {
+    let raw = concat!(
+        "IP: 192.168.1.42, internal=http://10.0.0.1:8080/v1, ",
+        "CMND: 123456789 và 024123456, ",
+        "Phones: +84-91-234-5678, (+84) 912-345-678, (+84)2838251234, ",
+        "02438251234, 024-3825-1234, 028 3822 9999, +84-24-3825-1234, ",
+        "Langfuse: pk-lf-12345678-abcd-ef90."
+    );
+
+    let scrubbed = scrub_pii(raw);
+
+    for leaked in [
+        "192.168.1.42",
+        "10.0.0.1",
+        "123456789",
+        "024123456",
+        "+84-91-234-5678",
+        "(+84) 912-345-678",
+        "(+84)2838251234",
+        "02438251234",
+        "024-3825-1234",
+        "028 3822 9999",
+        "+84-24-3825-1234",
+        "pk-lf-12345678-abcd-ef90",
+    ] {
+        assert!(
+            !scrubbed.contains(leaked),
+            "expected '{leaked}' to be redacted in '{scrubbed}'"
+        );
+    }
+
+    assert_eq!(scrubbed.matches("[REDACTED_IP]").count(), 2);
+    assert_eq!(scrubbed.matches("[REDACTED_NUM]").count(), 2);
+    assert_eq!(scrubbed.matches("[REDACTED_PHONE]").count(), 7);
+    assert_eq!(scrubbed.matches("[REDACTED_API_KEY]").count(), 1);
+
+    // Version numbers and Vietnamese prices remain untouched
+    let benign = "Phiên bản v1.2.3.4 giá 150.000 VND, mã đơn #12345678.";
+    assert_eq!(scrub_pii(benign), benign);
+}
+
+#[test]
 fn canonical_rejects_nesting_beyond_max_depth_and_handles_2_pow_53() {
     let mut nested = serde_json::json!("leaf");
     for _ in 0..=MAX_CANONICAL_DEPTH {

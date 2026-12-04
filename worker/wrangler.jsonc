@@ -10,7 +10,7 @@
   "assets": {
     "directory": "../ui/dist",
     "binding": "ASSETS",
-    "run_worker_first": ["/v1", "/v1/*", "/mcp", "/sse", "/admin", "/admin/*", "/health"],
+    "run_worker_first": ["/v1", "/v1/*", "/mcp", "/mcp/", "/sse", "/sse/", "/admin", "/admin/*", "/health", "/health/"],
     "not_found_handling": "single-page-application"
   },
   "ai": { "binding": "AI" },

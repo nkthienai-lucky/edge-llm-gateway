@@ -461,5 +461,24 @@ describe("Task 2: HMAC-SHA256 virtual key auth & /admin/keys control plane", () 
     const hashA = await hmacKeyHash("pepper-1", futureCreated.raw_key);
     const hashB = await hmacKeyHash("pepper-2", futureCreated.raw_key);
     expect(hashA).not.toBe(hashB);
+
+    // Safe integer bounds on limits and expires_at
+    for (const badPayload of [
+      { name: "unsafe-rpm", rpm_limit: Number.MAX_SAFE_INTEGER + 1 },
+      { name: "huge-tpm", tpm_limit: 100_000_001 },
+      { name: "huge-exp", expires_at: 32_503_680_001 },
+    ]) {
+      const badRes = await callWorker(
+        new Request("http://gateway.local/admin/keys", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(badPayload),
+        }),
+      );
+      expect(badRes.status).toBe(400);
+    }
   });
 });

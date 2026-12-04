@@ -70,7 +70,7 @@ Request Done
 ### 2.2 Grafana Cloud Free (OTLP/HTTP JSON — `14 ngày` retention)
 - **Endpoints:**
   - Traces (Tempo): `POST ${GRAFANA_OTLP_ENDPOINT}/v1/traces` (`resourceSpans` theo đặc tả OTLP JSON)
-  - Metrics (Prometheus): `POST ${GRAFANA_OTLP_ENDPOINT}/v1/metrics` (`gw_requests_total`, `gw_ttft_ms`, `gw_cache_hits_total`, `gw_provider_failovers_total`, `gw_rate_limit_429_total`, `gw_worker_cpu_ms`)
+  - Metrics (Prometheus): `POST ${GRAFANA_OTLP_ENDPOINT}/v1/metrics` (`gw_requests_total`, `gw_ttft_ms`, `gw_cache_hits_total`, `gw_provider_failovers_total`, `gw_rate_limit_429_total` — được phát bởi `worker/src/llmops.ts`; còn Worker CPU time / `gw_worker_cpu_ms` được theo dõi qua Cloudflare Workers Observability, không phát từ `worker/src/llmops.ts`)
   - Logs (Loki): `POST ${GRAFANA_OTLP_ENDPOINT}/v1/logs` (structured JSON logs **đã loại bỏ hoàn toàn API key & PII**)
 - **Auth:** `Authorization: Basic ${base64(GRAFANA_INSTANCE_ID + ":" + GRAFANA_API_TOKEN)}`
 

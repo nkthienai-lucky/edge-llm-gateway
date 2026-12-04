@@ -1,5 +1,9 @@
 import { ALL_PROVIDER_IDS } from "./circuit-breaker";
-import { redactPiiText } from "./redact";
+import { redactPiiJsonValue, redactPiiText } from "./redact";
+import {
+  MAX_UPSTREAM_RESPONSE_BYTES,
+  readResponseJsonWithCap,
+} from "./stream";
 import {
   applyPromptToBody,
   loadPromptBySpec,
@@ -76,7 +80,7 @@ export function deterministicBucket(seed: string): number {
   return (hash >>> 0) % 100;
 }
 
-const MAX_REDACT_DEPTH = 32;
+const SHADOW_TIMEOUT_MS = 8000;
 const SAFE_HEADER_TOKEN_RE = /^[\x21-\x7E]+$/;
 
 /**
@@ -105,34 +109,10 @@ export function parseProviderModelRef(
   return { provider: providerPart as ProviderId, model: modelPart };
 }
 
-function redactPiiString(text: string): string {
-  return redactPiiText(text);
-}
-
-function redactContentValue(value: unknown, depth = 0): unknown {
-  if (depth > MAX_REDACT_DEPTH) {
-    return "[REDACTED_DEPTH]";
-  }
-  if (typeof value === "string") {
-    return redactPiiString(value);
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => redactContentValue(item, depth + 1));
-  }
-  if (typeof value === "object" && value !== null) {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = redactContentValue(v, depth + 1);
-    }
-    return out;
-  }
-  return value;
-}
-
 function redactMessagesForFlywheel(messages: ChatMessage[]): string {
   const redacted = messages.map((msg) => ({
     role: msg.role,
-    content: redactContentValue(msg.content),
+    content: redactPiiJsonValue(msg.content),
   }));
   return JSON.stringify(redacted);
 }
@@ -347,11 +327,28 @@ export function runShadowExperimentWaitUntil(
           rawPayload = await invokeWorkersAi(candidate, shadowBody, env);
         } else {
           const { url, init } = buildUpstreamRequest(candidate, shadowBody, env);
-          const res = await fetch(url, init);
-          if (!res.ok) {
-            return;
+          const controller = new AbortController();
+          const timer = setTimeout(() => {
+            controller.abort();
+          }, SHADOW_TIMEOUT_MS);
+          let res: Response | null = null;
+          try {
+            res = await fetch(url, { ...init, signal: controller.signal });
+            if (!res.ok) {
+              await res.body?.cancel().catch(() => {});
+              return;
+            }
+            rawPayload = await readResponseJsonWithCap(
+              res,
+              MAX_UPSTREAM_RESPONSE_BYTES,
+              controller.signal,
+            );
+          } catch (err) {
+            await res?.body?.cancel().catch(() => {});
+            throw err;
+          } finally {
+            clearTimeout(timer);
           }
-          rawPayload = (await res.json()) as unknown;
         }
 
         const assistantText = extractShadowAssistantText(rawPayload);
@@ -394,7 +391,7 @@ export function runShadowExperimentWaitUntil(
             shadowSpec.model,
             redactMessagesForFlywheel(body.messages),
             JSON.stringify({
-              content: redactPiiString(assistantText),
+              content: redactPiiText(assistantText),
               experiment_ref: shadowSpec.experimentRef,
             }),
             schemaValid,

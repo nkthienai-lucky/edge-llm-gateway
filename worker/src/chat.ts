@@ -15,7 +15,7 @@ import {
 import {
   STRICT_PRIVACY_PLACEHOLDER,
   buildMessagesPreview,
-  exportLlmopsTelemetryWaitUntil,
+  emitRateLimit429TelemetryWaitUntil,
   extractResponsePreviewFromJson,
 } from "./llmops";
 import { checkAndIncrementRateLimit, estimateInputTokens } from "./ratelimit";
@@ -279,31 +279,16 @@ export async function executeChatPipeline(
         : CANONICAL_429_ROUTE_MODES.has(defaultRoute)
           ? defaultRoute
           : "auto:fastest";
-      ctx.waitUntil(
-        exportLlmopsTelemetryWaitUntil(env, auth, {
-          requestId,
-          routeMode: routeLabel,
-          provider: "none",
-          modelUsed: "none",
-          promptRef: null,
-          experimentRef: null,
-          sessionId,
-          cacheStatus: "BYPASS",
-          statusCode: 429,
-          errorCode: err.code,
-          ttftMs: null,
-          totalMs: Math.max(0, Date.now() - requestStartMs),
-          promptTokens: 0,
-          completionTokens: 0,
-          estimatedCostUsd: 0,
-          ok: false,
-          createdAtSec: nowSec,
-          failedAttempts: [],
-          privacyStrict: requestPrivacyStrict,
-          inputPreview: rawInputPreview,
-          outputPreview: null,
-        }).catch(() => {}),
-      );
+      emitRateLimit429TelemetryWaitUntil(ctx, env, auth, {
+        requestId,
+        routeMode: routeLabel,
+        errorCode: err.code,
+        totalMs: Date.now() - requestStartMs,
+        createdAtSec: nowSec,
+        sessionId,
+        privacyStrict: requestPrivacyStrict,
+        inputPreview: rawInputPreview,
+      });
     }
     throw err;
   }
@@ -601,11 +586,14 @@ export async function executeChatPipeline(
         ? extractJsonSchemaFromResponseFormat(effectiveBody.response_format)
         : null;
 
-    const defaultTtft =
+    const configuredTtft = parsePositiveIntEnv(
+      env.TTFT_TIMEOUT_MS,
+      DEFAULT_TTFT_TIMEOUT_MS,
+    );
+    const ttftTimeoutMs =
       candidates[0]?.provider === "modal-vllm"
-        ? MODAL_DEFAULT_TTFT_TIMEOUT_MS
-        : DEFAULT_TTFT_TIMEOUT_MS;
-    const ttftTimeoutMs = parsePositiveIntEnv(env.TTFT_TIMEOUT_MS, defaultTtft);
+        ? Math.max(configuredTtft, MODAL_DEFAULT_TTFT_TIMEOUT_MS)
+        : configuredTtft;
     const idleChunkTimeoutMs = parsePositiveIntEnv(
       env.IDLE_CHUNK_TIMEOUT_MS,
       DEFAULT_IDLE_CHUNK_TIMEOUT_MS,
@@ -783,12 +771,40 @@ export async function handleChatCompletions(
  * is CLOSED or HALF_OPEN.
  */
 export async function handleListModels(
-  _req: Request,
+  req: Request,
   env: Env,
   auth: AuthContext,
+  ctx?: ExecutionContext,
+  requestId = crypto.randomUUID(),
 ): Promise<Response> {
-  const nowSec = Math.floor(Date.now() / 1000);
-  await checkAndIncrementRateLimit(env.DB, auth, 0, nowSec);
+  const requestStartMs = Date.now();
+  const nowSec = Math.floor(requestStartMs / 1000);
+  const requestPrivacyStrict =
+    req.headers.get("x-data-privacy")?.trim().toLowerCase() === "strict" ||
+    auth.privacyMode === "strict";
+  try {
+    await checkAndIncrementRateLimit(env.DB, auth, 0, nowSec);
+  } catch (err) {
+    if (err instanceof GatewayError && err.status === 429) {
+      let sessionId: string | null = null;
+      try {
+        sessionId = parseSessionHeader(req);
+      } catch {
+        sessionId = null;
+      }
+      emitRateLimit429TelemetryWaitUntil(ctx, env, auth, {
+        requestId,
+        routeMode: "explicit",
+        errorCode: err.code,
+        totalMs: Date.now() - requestStartMs,
+        createdAtSec: nowSec,
+        sessionId,
+        privacyStrict: requestPrivacyStrict,
+        inputPreview: requestPrivacyStrict ? STRICT_PRIVACY_PLACEHOLDER : null,
+      });
+    }
+    throw err;
+  }
   const healthMap = await loadProviderHealth(env.DB, nowSec);
 
   const data: Array<{

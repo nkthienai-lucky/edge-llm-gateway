@@ -103,7 +103,7 @@ pub enum Commands {
         baseline: Option<PathBuf>,
         #[arg(long, default_value_t = 0.95)]
         min_schema_pass: f64,
-        #[arg(long, default_value_t = 1.2)]
+        #[arg(long, default_value_t = 1.0)]
         max_p95_multiplier: f64,
         #[arg(long, default_value_t = 0.90)]
         min_f1_ratio: f64,
@@ -382,6 +382,32 @@ struct CachePurgePayload {
     reset_circuit_breakers: bool,
 }
 
+/// Strips embedded `user:pass@` userinfo, query strings, and fragments from a URL before including it in errors.
+pub(crate) fn sanitize_url_for_error(raw: &str) -> String {
+    if let Ok(mut parsed) = reqwest::Url::parse(raw) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return parsed.to_string();
+    }
+    let without_qf = raw.split(['?', '#']).next().unwrap_or(raw);
+    if let Some(scheme_end) = without_qf.find("://") {
+        let after_scheme = &without_qf[scheme_end + 3..];
+        let auth_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            return format!(
+                "{}{}{}",
+                &without_qf[..scheme_end + 3],
+                &authority[at_pos + 1..],
+                &after_scheme[auth_end..]
+            );
+        }
+    }
+    without_qf.to_string()
+}
+
 /// Builds a pure-`rustls` HTTP client that never follows redirects (preventing token/key leaks).
 pub fn build_http_client() -> Result<Client> {
     Client::builder()
@@ -389,6 +415,25 @@ pub fn build_http_client() -> Result<Client> {
         .timeout(Duration::from_secs(30))
         .build()
         .context("failed to build rustls HTTP client")
+}
+
+pub(crate) fn scrub_json_strings(val: &mut Value) {
+    match val {
+        Value::String(s) => {
+            *s = scrub_pii(s);
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                scrub_json_strings(item);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                scrub_json_strings(v);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
 }
 
 pub(crate) fn format_response_outcome(
@@ -399,11 +444,13 @@ pub(crate) fn format_response_outcome(
 ) -> CommandOutcome {
     if status.is_success() {
         let stdout = if pretty_and_scrub_success {
-            let formatted = serde_json::from_str::<Value>(body)
-                .ok()
-                .and_then(|v| serde_json::to_string_pretty(&v).ok())
-                .unwrap_or_else(|| body.to_string());
-            scrub_pii(&formatted)
+            match serde_json::from_str::<Value>(body) {
+                Ok(mut v) => {
+                    scrub_json_strings(&mut v);
+                    serde_json::to_string_pretty(&v).unwrap_or_else(|_| scrub_pii(body))
+                }
+                Err(_) => scrub_pii(body),
+            }
         } else {
             body.to_string()
         };
@@ -508,14 +555,20 @@ fn parse_prompt_inputs(cfg: &PromptPushConfig) -> Result<PushPromptPayload> {
 pub async fn run_health(url: &str) -> Result<CommandOutcome> {
     let client = build_http_client()?;
     let target = join_url(url, "/health");
+    let safe_target = sanitize_url_for_error(&target);
     let resp = client
         .get(&target)
         .send()
         .await
-        .with_context(|| format!("GET {target} failed"))?;
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("GET {safe_target} failed"))?;
 
     let status = resp.status();
-    let body = resp.text().await.context("failed to read /health body")?;
+    let body = resp
+        .text()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("failed to read /health body")?;
     Ok(format_response_outcome(
         "health check",
         status,
@@ -536,6 +589,7 @@ pub async fn run_key_create(
 ) -> Result<CommandOutcome> {
     let client = build_http_client()?;
     let target = join_url(url, "/admin/keys");
+    let safe_target = sanitize_url_for_error(&target);
     let clean_routes: Option<Vec<String>> = match allowed_routes {
         None => None,
         Some(routes) => {
@@ -564,12 +618,14 @@ pub async fn run_key_create(
         .json(&payload)
         .send()
         .await
-        .with_context(|| format!("POST {target} failed"))?;
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("POST {safe_target} failed"))?;
 
     let status = resp.status();
     let body = resp
         .text()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("failed to read /admin/keys response body")?;
     Ok(format_response_outcome("key create", status, &body, false))
 }
@@ -579,6 +635,7 @@ pub async fn run_prompt_push(cfg: &PromptPushConfig) -> Result<CommandOutcome> {
     let payload = parse_prompt_inputs(cfg)?;
     let client = build_http_client()?;
     let target = join_url(&cfg.url, "/admin/prompts");
+    let safe_target = sanitize_url_for_error(&target);
 
     let resp = client
         .post(&target)
@@ -586,12 +643,14 @@ pub async fn run_prompt_push(cfg: &PromptPushConfig) -> Result<CommandOutcome> {
         .json(&payload)
         .send()
         .await
-        .with_context(|| format!("POST {target} failed"))?;
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("POST {safe_target} failed"))?;
 
     let status = resp.status();
     let body = resp
         .text()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("failed to read /admin/prompts response body")?;
     Ok(format_response_outcome("prompt push", status, &body, true))
 }
@@ -600,6 +659,7 @@ pub async fn run_prompt_push(cfg: &PromptPushConfig) -> Result<CommandOutcome> {
 pub async fn run_prompt_list(cfg: &PromptListConfig) -> Result<CommandOutcome> {
     let client = build_http_client()?;
     let target = join_url(&cfg.url, "/admin/prompts");
+    let safe_target = sanitize_url_for_error(&target);
     let mut query: Vec<(&str, &str)> = Vec::new();
     if let Some(slug) = cfg.slug.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         query.push(("slug", slug));
@@ -616,12 +676,14 @@ pub async fn run_prompt_list(cfg: &PromptListConfig) -> Result<CommandOutcome> {
         .query(&query)
         .send()
         .await
-        .with_context(|| format!("GET {target} failed"))?;
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("GET {safe_target} failed"))?;
 
     let status = resp.status();
     let body = resp
         .text()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("failed to read /admin/prompts response body")?;
     Ok(format_response_outcome("prompt list", status, &body, true))
 }
@@ -630,6 +692,7 @@ pub async fn run_prompt_list(cfg: &PromptListConfig) -> Result<CommandOutcome> {
 pub async fn run_cache_purge(cfg: &CachePurgeConfig) -> Result<CommandOutcome> {
     let client = build_http_client()?;
     let target = join_url(&cfg.url, "/admin/cache/purge");
+    let safe_target = sanitize_url_for_error(&target);
     let payload = CachePurgePayload {
         tenant_id: cfg
             .tenant_id
@@ -653,22 +716,25 @@ pub async fn run_cache_purge(cfg: &CachePurgeConfig) -> Result<CommandOutcome> {
         .json(&payload)
         .send()
         .await
-        .with_context(|| format!("POST {target} failed"))?;
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("POST {safe_target} failed"))?;
 
     let status = resp.status();
     let body = resp
         .text()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("failed to read /admin/cache/purge response body")?;
     Ok(format_response_outcome("cache purge", status, &body, true))
 }
 
 fn mcp_fail(target: &str, redacted_key: &str, step: &str, detail: &str) -> CommandOutcome {
+    let safe_target = sanitize_url_for_error(target);
     CommandOutcome {
         success: false,
         stdout: String::new(),
         stderr: format!(
-            "[FAIL] POST {target} (step={step}, key={redacted_key}): {}",
+            "[FAIL] POST {safe_target} (step={step}, key={redacted_key}): {}",
             scrub_pii(detail)
         ),
     }
@@ -688,7 +754,14 @@ async fn post_mcp_rpc(
         .json(payload)
         .send()
         .await
-        .map_err(|e| mcp_fail(target, redacted_key, step, &format!("{e:#}")))?;
+        .map_err(|e| {
+            mcp_fail(
+                target,
+                redacted_key,
+                step,
+                &format!("{:#}", e.without_url()),
+            )
+        })?;
 
     let status = resp.status();
     let body = resp.text().await.map_err(|e| {
@@ -696,7 +769,7 @@ async fn post_mcp_rpc(
             target,
             redacted_key,
             step,
-            &format!("read body failed: {e:#}"),
+            &format!("read body failed: {:#}", e.without_url()),
         )
     })?;
     Ok((status, body))
@@ -934,10 +1007,11 @@ pub async fn run_mcp_smoke(url: &str, api_key: &str) -> Result<CommandOutcome> {
         ));
     };
 
+    let safe_target = sanitize_url_for_error(&target);
     Ok(CommandOutcome {
         success: true,
         stdout: format!(
-            "[PASS] POST {target} (key={redacted_key})\n  initialize=ok (protocol={protocol_version}, server={server_name}) initialized=202 tools/list={}/{} tools/call(gateway_provider_status)=ok (providers={provider_count})",
+            "[PASS] POST {safe_target} (key={redacted_key})\n  initialize=ok (protocol={protocol_version}, server={server_name}) initialized=202 tools/list={}/{} tools/call(gateway_provider_status)=ok (providers={provider_count})",
             REQUIRED_MCP_TOOLS.len(),
             REQUIRED_MCP_TOOLS.len()
         ),

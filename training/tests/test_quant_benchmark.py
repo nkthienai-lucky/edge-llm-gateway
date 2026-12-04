@@ -648,6 +648,167 @@ class QuantBenchmarkTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_fp16_gate_bypasses_limit_artifact_path_redirects_and_predicted_ms(self) -> None:
+        from gw_train.quant_benchmark import (
+            BenchmarkVariantTarget,
+            _resolve_artifact_sha256,
+            eval_variant_http,
+            evaluate_quantization_gate,
+            run_quantization_benchmark,
+        )
+
+        # 1. FP16 itself must satisfy schema_pass_rate >= 0.95, errors == 0, http_errors == 0
+        ok_fp16, reasons_ok = evaluate_quantization_gate(
+            variant="fp16",
+            quantization="fp16",
+            schema_pass_rate=0.95,
+            delta_f1_vs_fp16=None,
+        )
+        self.assertTrue(ok_fp16, reasons_ok)
+
+        bad_fp16_schema, reasons_schema = evaluate_quantization_gate(
+            variant="fp16",
+            quantization="fp16",
+            schema_pass_rate=0.90,
+            delta_f1_vs_fp16=0.0,
+        )
+        self.assertFalse(bad_fp16_schema)
+        self.assertTrue(any("0.95" in r for r in reasons_schema))
+
+        bad_fp16_err, reasons_err = evaluate_quantization_gate(
+            variant="fp16",
+            quantization="fp16",
+            schema_pass_rate=1.0,
+            delta_f1_vs_fp16=0.0,
+            errors=1,
+        )
+        self.assertFalse(bad_fp16_err)
+        self.assertTrue(any("errors" in r for r in reasons_err))
+
+        bad_fp16_http, reasons_http = evaluate_quantization_gate(
+            variant="fp16",
+            quantization="fp16",
+            schema_pass_rate=1.0,
+            delta_f1_vs_fp16=0.0,
+            http_errors=1,
+        )
+        self.assertFalse(bad_fp16_http)
+        self.assertTrue(any("http_errors" in r for r in reasons_http))
+
+        # 2. Mismatched variant/quantization ("nvfp4" + "fp16") must NOT bypass delta_f1 check
+        bypass_blocked, reasons_bypass = evaluate_quantization_gate(
+            variant="nvfp4",
+            quantization="fp16",
+            schema_pass_rate=1.0,
+            delta_f1_vs_fp16=0.05,
+        )
+        self.assertFalse(bypass_blocked)
+        self.assertTrue(any("delta_f1_vs_fp16" in r for r in reasons_bypass))
+
+        # 3. Failing FP16 baseline must fail gate and NOT record fp16_field_f1
+        rows = load_jsonl(HELD_OUT_PATH)
+        invalid_ids = {"ho-vn-json-01", "ho-vn-json-02", "ho-vn-json-03"}
+        srv_bad_fp16, th_bad_fp16, url_bad_fp16 = _start_mock_variant_server(rows, invalid_ids=invalid_ids)
+        srv_good_nvfp4, th_good_nvfp4, url_good_nvfp4 = _start_mock_variant_server(rows)
+        try:
+            bad_fp16_report = run_quantization_benchmark(
+                held_out_path=HELD_OUT_PATH,
+                targets=[
+                    BenchmarkVariantTarget(variant="fp16", endpoint_url=url_bad_fp16),
+                    BenchmarkVariantTarget(variant="nvfp4", endpoint_url=url_good_nvfp4),
+                ],
+                baseline_path=BASELINE_PATH,
+            )
+            self.assertFalse(bad_fp16_report["gate_passed"])
+            self.assertIsNone(bad_fp16_report["fp16_field_f1"])
+            self.assertEqual(set(bad_fp16_report["failed_variants"]), {"fp16", "nvfp4"})
+        finally:
+            srv_bad_fp16.shutdown()
+            srv_bad_fp16.server_close()
+            th_bad_fp16.join(timeout=2)
+            srv_good_nvfp4.shutdown()
+            srv_good_nvfp4.server_close()
+            th_good_nvfp4.join(timeout=2)
+
+        # 4. limit rejects bool & <= 0; missing explicit artifact_path raises FileNotFoundError/ValueError
+        for bad_limit in (True, False, 0, -1):
+            with self.assertRaises(ValueError):
+                run_quantization_benchmark(
+                    held_out_path=HELD_OUT_PATH,
+                    limit=bad_limit,  # type: ignore[arg-type]
+                    dry_run=True,
+                )
+        with self.assertRaises(FileNotFoundError):
+            _resolve_artifact_sha256("/nonexistent/model.gguf", "r2://models/x", "seed")
+        with self.assertRaises(ValueError):
+            _resolve_artifact_sha256("   ", "r2://models/x", "seed")
+
+        # 5. eval_variant_http rejects non-loopback http:// and catches redirects without leaking Bearer
+        with self.assertRaises(ValueError):
+            eval_variant_http(rows[:1], "http://remote.example.com/v1", model="m")
+
+        redirect_seen_auth: list[str | None] = []
+
+        class _RedirectAndTimingsHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                if self.path.startswith("/redir"):
+                    self.send_response(302)
+                    self.send_header("Location", "http://127.0.0.1:1/leak")
+                    self.end_headers()
+                    return
+                if self.path.startswith("/target"):
+                    redirect_seen_auth.append(self.headers.get("Authorization"))
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                    return
+
+                row0 = rows[0]
+                payload = _oracle_openai_response(row0)
+                if self.path.startswith("/valid_ms"):
+                    payload["usage"]["completion_tokens"] = 50
+                    payload["timings"] = {"predicted_ms": 250.0}
+                elif self.path.startswith("/invalid_ms"):
+                    payload["usage"]["completion_tokens"] = 10
+                    payload["timings"] = {"predicted_ms": -5.0}
+                encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _RedirectAndTimingsHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_port}"
+            redir_metrics = eval_variant_http(
+                rows[:1],
+                f"{base}/redir/v1",
+                model="test",
+                api_key="secret-bearer",
+            )
+            self.assertEqual(redir_metrics["http_errors"], 1)
+            self.assertEqual(redir_metrics["errors"], 1)
+            self.assertEqual(redirect_seen_auth, [])
+
+            valid_ms_metrics = eval_variant_http(rows[:1], f"{base}/valid_ms/v1", model="test")
+            self.assertEqual(valid_ms_metrics["tokens_per_sec"], 200.0)
+
+            invalid_ms_metrics = eval_variant_http(rows[:1], f"{base}/invalid_ms/v1", model="test")
+            self.assertGreater(invalid_ms_metrics["tokens_per_sec"], 0.0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
+
+
 
 if __name__ == "__main__":
     unittest.main()

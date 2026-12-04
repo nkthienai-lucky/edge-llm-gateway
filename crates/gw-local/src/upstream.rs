@@ -1,0 +1,1246 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use axum::body::Body;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use futures_util::StreamExt;
+use gw_core::scrub_pii;
+use serde_json::{Map, Value, json};
+use tokio::sync::mpsc;
+use url::Url;
+
+use crate::AppState;
+use crate::auth::{AuthContext, GatewayError};
+use crate::db::{
+    CachedCompletion, DEFAULT_EXACT_CACHE_TTL_SEC, MAX_CACHE_RESPONSE_BYTES, TelemetryInput,
+    store_exact_cache, unix_now_sec, write_telemetry_best_effort,
+};
+
+const MAX_SCHEMA_DEPTH: usize = 16;
+const MAX_UPSTREAM_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+const OPENAI_CHAT_FIELDS: &[&str] = &[
+    "messages",
+    "temperature",
+    "top_p",
+    "n",
+    "stream",
+    "stream_options",
+    "stop",
+    "max_tokens",
+    "max_completion_tokens",
+    "presence_penalty",
+    "frequency_penalty",
+    "logit_bias",
+    "logprobs",
+    "top_logprobs",
+    "user",
+    "seed",
+    "response_format",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "reasoning_effort",
+];
+
+fn is_loopback_host(host: &str) -> bool {
+    let clean = host
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if clean.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    if a == 0 || a == 10 || a == 127 || a >= 224 {
+        return true;
+    }
+    if a == 100 && (64..=127).contains(&b) {
+        return true;
+    }
+    if a == 169 && b == 254 {
+        return true;
+    }
+    if a == 172 && (16..=31).contains(&b) {
+        return true;
+    }
+    if a == 192 && b == 168 {
+        return true;
+    }
+    false
+}
+
+fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_blocked_ipv4(mapped);
+    }
+    if let Some(compat) = ip.to_ipv4() {
+        return is_blocked_ipv4(compat);
+    }
+    let [g0, g1, g2, g3, g4, g5, g6, g7] = ip.segments();
+    if g0 == 0
+        && g1 == 0
+        && g2 == 0
+        && g3 == 0
+        && g4 == 0
+        && g5 == 0
+        && g6 == 0
+        && (g7 == 0 || g7 == 1)
+    {
+        return true;
+    }
+    if (g0 & 0xfe00) == 0xfc00 {
+        return true;
+    }
+    if (g0 & 0xffc0) == 0xfe80 || (g0 & 0xffc0) == 0xfec0 {
+        return true;
+    }
+    if (g0 & 0xff00) == 0xff00 {
+        return true;
+    }
+    if g0 == 0x2002 || (g0 == 0x2001 && g1 == 0x0000) {
+        return true;
+    }
+    if g0 == 0x0100 && g1 == 0 && g2 == 0 && g3 == 0 {
+        return true;
+    }
+    if g0 == 0x0064 && g1 == 0xff9b && ((g2 == 0 && g3 == 0 && g4 == 0 && g5 == 0) || g2 == 0x0001)
+    {
+        return true;
+    }
+    false
+}
+
+/// Validates local/remote LLM upstream URLs against SSRF:
+/// loopback (`localhost`, `127.0.0.0/8`, `::1`) may use `http://` or `https://`;
+/// any non-loopback host must use `https://` and non-private/non-internal IP ranges.
+pub fn validate_local_upstream_url(raw_url: &str) -> Result<Url, GatewayError> {
+    let parsed = Url::parse(raw_url.trim())
+        .map_err(|_| GatewayError::bad_request("Invalid LOCAL_LLM_BASE_URL."))?;
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(GatewayError::bad_request(
+            "Upstream URL must not contain embedded credentials.",
+        ));
+    }
+
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| GatewayError::bad_request("Upstream URL must include a host."))?;
+
+    if is_loopback_host(host) {
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            return Err(GatewayError::bad_request(
+                "Loopback upstream URL must use HTTP or HTTPS.",
+            ));
+        }
+        return Ok(parsed);
+    }
+
+    if parsed.scheme() != "https" {
+        return Err(GatewayError::bad_request(
+            "Non-loopback upstream URL must use HTTPS.",
+        ));
+    }
+
+    let clean_host = host
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+
+    if clean_host.is_empty()
+        || clean_host == "localhost"
+        || clean_host.ends_with(".localhost")
+        || clean_host.ends_with(".local")
+        || clean_host.ends_with(".internal")
+        || clean_host.contains('%')
+    {
+        return Err(GatewayError::bad_request(
+            "Upstream URL points to a blocked local or internal host.",
+        ));
+    }
+
+    if let Ok(ip) = clean_host.parse::<Ipv4Addr>()
+        && is_blocked_ipv4(ip)
+    {
+        return Err(GatewayError::bad_request(
+            "Upstream URL points to a blocked IPv4 range.",
+        ));
+    }
+    if let Ok(ip) = clean_host.parse::<Ipv6Addr>()
+        && is_blocked_ipv6(ip)
+    {
+        return Err(GatewayError::bad_request(
+            "Upstream URL points to a blocked IPv6 range.",
+        ));
+    }
+
+    Ok(parsed)
+}
+
+pub fn resolve_chat_endpoint(base_url: &str) -> Result<Url, GatewayError> {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err(GatewayError::new(
+            StatusCode::BAD_GATEWAY,
+            "provider_unconfigured",
+            "LOCAL_LLM_BASE_URL is not configured.",
+        ));
+    }
+    let full = if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else if base.ends_with("/v1") {
+        format!("{base}/chat/completions")
+    } else {
+        format!("{base}/v1/chat/completions")
+    };
+    validate_local_upstream_url(&full)
+}
+
+pub fn sanitize_openai_payload(body: &Value, model: &str) -> Value {
+    let mut out = Map::new();
+    out.insert("model".to_string(), Value::String(model.to_string()));
+    if let Some(obj) = body.as_object() {
+        for &field in OPENAI_CHAT_FIELDS {
+            if let Some(val) = obj.get(field)
+                && !val.is_null()
+            {
+                out.insert(field.to_string(), val.clone());
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+pub fn extract_json_schema_from_response_format(rf: Option<&Value>) -> Option<&Map<String, Value>> {
+    let obj = rf?.as_object()?;
+    if obj.get("type")?.as_str()? != "json_schema" {
+        return None;
+    }
+    obj.get("json_schema")?
+        .as_object()?
+        .get("schema")?
+        .as_object()
+}
+
+fn matches_single_type(val: &Value, expected: &str) -> bool {
+    match expected {
+        "null" => val.is_null(),
+        "boolean" => val.is_boolean(),
+        "string" => val.is_string(),
+        "number" => val.as_f64().is_some_and(f64::is_finite),
+        "integer" => {
+            val.as_i64().is_some()
+                || val.as_u64().is_some()
+                || val
+                    .as_f64()
+                    .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+        }
+        "array" => val.is_array(),
+        "object" => val.is_object(),
+        _ => false,
+    }
+}
+
+/// Subset JSON Schema validator matching `worker/src/schema-check.ts`.
+pub fn validate_json_against_schema(
+    value: &Value,
+    schema: &Map<String, Value>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return Err(format!(
+            "Schema nesting depth exceeds maximum of {MAX_SCHEMA_DEPTH}."
+        ));
+    }
+
+    if let Some(type_val) = schema.get("type") {
+        match type_val {
+            Value::String(expected) => {
+                if !matches_single_type(value, expected) {
+                    return Err(format!("Expected type '{expected}'."));
+                }
+            }
+            Value::Array(items) if !items.is_empty() && items.iter().all(|v| v.is_string()) => {
+                let any_ok = items
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .any(|t| matches_single_type(value, t));
+                if !any_ok {
+                    return Err("Value did not match any expected union type.".to_string());
+                }
+            }
+            _ => return Err("Invalid 'type' constraint in schema.".to_string()),
+        }
+    }
+
+    if let Some(enum_val) = schema.get("enum") {
+        let Some(allowed) = enum_val.as_array() else {
+            return Err("Invalid 'enum' constraint in schema.".to_string());
+        };
+        if !allowed.iter().any(|cand| cand == value) {
+            return Err("Value is not included in allowed enum values.".to_string());
+        }
+    }
+
+    if let Some(obj) = value.as_object() {
+        if let Some(req_val) = schema.get("required") {
+            let Some(req_list) = req_val.as_array() else {
+                return Err("Invalid 'required' constraint in schema.".to_string());
+            };
+            for item in req_list {
+                let Some(key) = item.as_str() else {
+                    return Err("Invalid non-string entry in 'required'.".to_string());
+                };
+                if !obj.contains_key(key) {
+                    return Err(format!("Missing required property '{key}'."));
+                }
+            }
+        }
+
+        let props = match schema.get("properties") {
+            Some(Value::Object(map)) => {
+                for (prop_key, prop_schema_val) in map {
+                    if let Some(prop_val) = obj.get(prop_key) {
+                        let Some(prop_schema) = prop_schema_val.as_object() else {
+                            return Err(format!("Invalid schema for property '{prop_key}'."));
+                        };
+                        if let Err(reason) =
+                            validate_json_against_schema(prop_val, prop_schema, depth + 1)
+                        {
+                            return Err(format!("Property '{prop_key}': {reason}"));
+                        }
+                    }
+                }
+                Some(map)
+            }
+            Some(_) => return Err("Invalid 'properties' definition in schema.".to_string()),
+            None => None,
+        };
+
+        if schema.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
+            for key in obj.keys() {
+                if props.is_none_or(|p| !p.contains_key(key)) {
+                    return Err(format!("Additional property '{key}' is not allowed."));
+                }
+            }
+        }
+    }
+
+    if let Some(arr) = value.as_array()
+        && let Some(items_val) = schema.get("items")
+    {
+        let Some(item_schema) = items_val.as_object() else {
+            return Err("Invalid 'items' definition in schema.".to_string());
+        };
+        for (idx, item) in arr.iter().enumerate() {
+            if let Err(reason) = validate_json_against_schema(item, item_schema, depth + 1) {
+                return Err(format!("Item [{idx}]: {reason}"));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_completion_against_response_format(
+    completion: &Value,
+    response_format: Option<&Value>,
+) -> bool {
+    let Some(schema) = extract_json_schema_from_response_format(response_format) else {
+        return true;
+    };
+    let Some(content) = completion
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|c| c.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(content) else {
+        return false;
+    };
+    validate_json_against_schema(&parsed, schema, 0).is_ok()
+}
+
+fn extract_usage(val: &Value) -> (i64, i64) {
+    let Some(usage) = val.get("usage").and_then(Value::as_object) else {
+        return (0, 0);
+    };
+    let p = usage
+        .get("prompt_tokens")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    let c = usage
+        .get("completion_tokens")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    (p, c)
+}
+
+fn apply_gw_headers(
+    headers: &mut HeaderMap,
+    provider: &str,
+    model_used: &str,
+    cache_status: &str,
+    ttft_ms: i64,
+    prompt_ref: Option<&str>,
+) {
+    if let Ok(v) = HeaderValue::from_str(provider) {
+        headers.insert("x-gw-provider", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(model_used) {
+        headers.insert("x-gw-model-used", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(cache_status) {
+        headers.insert("x-gw-cache-status", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&ttft_ms.max(0).to_string()) {
+        headers.insert("x-gw-ttft-ms", v);
+    }
+    if let Some(pr) = prompt_ref
+        && let Ok(v) = HeaderValue::from_str(pr)
+    {
+        headers.insert("x-gw-prompt-version", v);
+    }
+}
+
+/// Builds a `200` JSON or synthesized OpenAI SSE response from an L1 `exact_cache` hit.
+pub fn build_cache_hit_response(
+    cached: &CachedCompletion,
+    is_stream: bool,
+    request_id: &str,
+    ttft_ms: i64,
+    prompt_ref: Option<&str>,
+) -> Response {
+    if !is_stream {
+        let mut res = Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json; charset=utf-8")
+            .body(Body::from(cached.response_json.clone()))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        apply_gw_headers(
+            res.headers_mut(),
+            "cache",
+            &cached.model_used,
+            "HIT-L1",
+            ttft_ms,
+            prompt_ref,
+        );
+        return res;
+    }
+
+    let parsed: Value = serde_json::from_str(&cached.response_json).unwrap_or(json!({}));
+    let completion_id = parsed
+        .get("id")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("chatcmpl-{request_id}"));
+    let created_sec = parsed
+        .get("created")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(unix_now_sec);
+
+    let first_choice = parsed
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_object);
+    let message = first_choice
+        .and_then(|c| c.get("message"))
+        .and_then(Value::as_object);
+    let finish_reason = first_choice
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(Value::as_str)
+        .unwrap_or("stop");
+
+    let mut delta = Map::new();
+    let role = message
+        .and_then(|m| m.get("role"))
+        .and_then(Value::as_str)
+        .unwrap_or("assistant");
+    delta.insert("role".to_string(), Value::String(role.to_string()));
+    if let Some(content) = message.and_then(|m| m.get("content"))
+        && !content.is_null()
+    {
+        delta.insert("content".to_string(), content.clone());
+    }
+    if let Some(tool_calls) = message.and_then(|m| m.get("tool_calls"))
+        && tool_calls.is_array()
+    {
+        delta.insert("tool_calls".to_string(), tool_calls.clone());
+    }
+
+    let chunk1 = json!({
+        "id": completion_id,
+        "object": "chat.completion.chunk",
+        "created": created_sec,
+        "model": cached.model_used,
+        "choices": [{ "index": 0, "delta": delta, "finish_reason": null }]
+    });
+    let chunk2 = json!({
+        "id": completion_id,
+        "object": "chat.completion.chunk",
+        "created": created_sec,
+        "model": cached.model_used,
+        "choices": [{ "index": 0, "delta": {}, "finish_reason": finish_reason }]
+    });
+
+    let mut sse = format!("data: {chunk1}\n\ndata: {chunk2}\n\n");
+    if let Some(usage) = parsed.get("usage").filter(|u| u.is_object()) {
+        let chunk3 = json!({
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "created": created_sec,
+            "model": cached.model_used,
+            "choices": [],
+            "usage": usage
+        });
+        sse.push_str(&format!("data: {chunk3}\n\n"));
+    } else if cached.prompt_tokens > 0 || cached.completion_tokens > 0 {
+        let chunk3 = json!({
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "created": created_sec,
+            "model": cached.model_used,
+            "choices": [],
+            "usage": {
+                "prompt_tokens": cached.prompt_tokens,
+                "completion_tokens": cached.completion_tokens,
+                "total_tokens": cached.prompt_tokens + cached.completion_tokens
+            }
+        });
+        sse.push_str(&format!("data: {chunk3}\n\n"));
+    }
+    sse.push_str("data: [DONE]\n\n");
+
+    let mut res = Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream; charset=utf-8")
+        .header("cache-control", "no-cache")
+        .body(Body::from(sse))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    apply_gw_headers(
+        res.headers_mut(),
+        "cache",
+        &cached.model_used,
+        "HIT-L1",
+        ttft_ms,
+        prompt_ref,
+    );
+    res
+}
+
+fn synthesize_value_for_schema(schema: &Map<String, Value>, depth: usize) -> Value {
+    if depth > 4 {
+        return Value::Null;
+    }
+    if let Some(Value::Array(vals)) = schema.get("enum")
+        && let Some(first) = vals.first()
+    {
+        return first.clone();
+    }
+    let ty = match schema.get("type") {
+        Some(Value::String(s)) => s.as_str(),
+        Some(Value::Array(arr)) => arr.first().and_then(Value::as_str).unwrap_or("string"),
+        _ => "object",
+    };
+    match ty {
+        "string" => Value::String("mock".to_string()),
+        "integer" => json!(1),
+        "number" => json!(1.0),
+        "boolean" => json!(true),
+        "null" => Value::Null,
+        "array" => {
+            if let Some(Value::Object(item_schema)) = schema.get("items") {
+                Value::Array(vec![synthesize_value_for_schema(item_schema, depth + 1)])
+            } else {
+                Value::Array(vec![])
+            }
+        }
+        _ => {
+            let mut obj = Map::new();
+            if let Some(Value::Object(props)) = schema.get("properties") {
+                for (k, v) in props {
+                    if let Some(sub) = v.as_object() {
+                        obj.insert(k.clone(), synthesize_value_for_schema(sub, depth + 1));
+                    }
+                }
+            }
+            Value::Object(obj)
+        }
+    }
+}
+
+fn build_mock_reply_content(body: &Value) -> String {
+    if let Some(schema) = extract_json_schema_from_response_format(body.get("response_format")) {
+        return serde_json::to_string(&synthesize_value_for_schema(schema, 0))
+            .unwrap_or_else(|_| "{}".to_string());
+    }
+    let last_user = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|msgs| {
+            msgs.iter()
+                .rev()
+                .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        })
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+        .unwrap_or("ok");
+    let preview: String = last_user.chars().take(64).collect();
+    format!("local-mock: {preview}")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn call_upstream_and_respond(
+    state: Arc<AppState>,
+    auth: &AuthContext,
+    request_id: &str,
+    route_mode: &str,
+    model_used: &str,
+    body: &Value,
+    cache_key: &str,
+    cache_status: &str,
+    allow_cache_write: bool,
+    prompt_ref: Option<&str>,
+    start: Instant,
+) -> Result<Response, GatewayError> {
+    let is_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let now_sec = unix_now_sec();
+
+    if state.config.mock_upstream {
+        let hit_num = state.upstream_hits.fetch_add(1, Ordering::SeqCst) + 1;
+        let reply_text = build_mock_reply_content(body);
+        let completion_id = format!("chatcmpl-local-mock-{hit_num}");
+        let prompt_tokens = 12i64;
+        let completion_tokens = (reply_text.len() as i64 / 4).max(1);
+        let completion = json!({
+            "id": completion_id,
+            "object": "chat.completion",
+            "created": now_sec,
+            "model": model_used,
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": reply_text
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens
+            }
+        });
+        let response_json = serde_json::to_string(&completion)
+            .map_err(|_| GatewayError::internal("Failed to serialize mock completion."))?;
+
+        let total_ms = start.elapsed().as_millis() as i64;
+        let valid_schema =
+            validate_completion_against_response_format(&completion, body.get("response_format"));
+
+        let _ = state.db.with_conn_gw(|conn| {
+            if allow_cache_write && valid_schema && response_json.len() <= MAX_CACHE_RESPONSE_BYTES
+            {
+                let _ = store_exact_cache(
+                    conn,
+                    cache_key,
+                    &auth.tenant_id,
+                    model_used,
+                    "local-mock",
+                    &response_json,
+                    prompt_tokens,
+                    completion_tokens,
+                    now_sec,
+                    DEFAULT_EXACT_CACHE_TTL_SEC,
+                );
+            }
+            write_telemetry_best_effort(
+                conn,
+                &TelemetryInput {
+                    request_id,
+                    tenant_id: &auth.tenant_id,
+                    api_key_id: &auth.api_key_id,
+                    route_mode,
+                    provider: "local-mock",
+                    model_used,
+                    prompt_ref,
+                    experiment_ref: None,
+                    cache_status,
+                    status_code: 200,
+                    error_code: None,
+                    ttft_ms: Some(total_ms),
+                    total_ms,
+                    prompt_tokens,
+                    completion_tokens,
+                    created_at: now_sec,
+                },
+            );
+            Ok(())
+        });
+
+        if !is_stream {
+            let mut res = Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json; charset=utf-8")
+                .body(Body::from(response_json))
+                .map_err(|_| GatewayError::internal("Failed to build response."))?;
+            apply_gw_headers(
+                res.headers_mut(),
+                "local-mock",
+                model_used,
+                cache_status,
+                total_ms,
+                prompt_ref,
+            );
+            return Ok(res);
+        }
+
+        let chunk1 = json!({
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "created": now_sec,
+            "model": model_used,
+            "choices": [{
+                "index": 0,
+                "delta": { "role": "assistant", "content": completion["choices"][0]["message"]["content"] },
+                "finish_reason": null
+            }]
+        });
+        let chunk2 = json!({
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "created": now_sec,
+            "model": model_used,
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
+        });
+        let chunk3 = json!({
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "created": now_sec,
+            "model": model_used,
+            "choices": [],
+            "usage": completion["usage"]
+        });
+        let sse = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: {chunk3}\n\ndata: [DONE]\n\n");
+        let mut res = Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream; charset=utf-8")
+            .header("cache-control", "no-cache")
+            .body(Body::from(sse))
+            .map_err(|_| GatewayError::internal("Failed to build SSE response."))?;
+        apply_gw_headers(
+            res.headers_mut(),
+            "local-mock",
+            model_used,
+            cache_status,
+            total_ms,
+            prompt_ref,
+        );
+        return Ok(res);
+    }
+
+    // Live local LLM proxy (e.g. llama-server / Ollama)
+    let endpoint = resolve_chat_endpoint(&state.config.llm_base_url)?;
+    let sanitized_payload = sanitize_openai_payload(body, model_used);
+    state.upstream_hits.fetch_add(1, Ordering::SeqCst);
+
+    let upstream_resp = state
+        .http_client
+        .post(endpoint)
+        .header("content-type", "application/json")
+        .header(
+            "accept",
+            if is_stream {
+                "text/event-stream"
+            } else {
+                "application/json"
+            },
+        )
+        .json(&sanitized_payload)
+        .send()
+        .await
+        .map_err(|err| {
+            let safe_msg = scrub_pii(&err.to_string());
+            record_upstream_error(
+                &state,
+                auth,
+                request_id,
+                route_mode,
+                model_used,
+                prompt_ref,
+                cache_status,
+                502,
+                "upstream_error",
+                start,
+                now_sec,
+            );
+            GatewayError::new(
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                format!("Local upstream LLM request failed: {safe_msg}"),
+            )
+        })?;
+
+    let status = upstream_resp.status();
+    if !status.is_success() {
+        let err_bytes = upstream_resp.bytes().await.unwrap_or_default();
+        let preview = String::from_utf8_lossy(&err_bytes[..err_bytes.len().min(256)]);
+        let scrubbed = scrub_pii(&preview);
+        record_upstream_error(
+            &state,
+            auth,
+            request_id,
+            route_mode,
+            model_used,
+            prompt_ref,
+            cache_status,
+            status.as_u16() as i64,
+            "upstream_error",
+            start,
+            now_sec,
+        );
+        return Err(GatewayError::new(
+            StatusCode::BAD_GATEWAY,
+            "upstream_error",
+            format!(
+                "Local upstream returned HTTP {}: {scrubbed}",
+                status.as_u16()
+            ),
+        ));
+    }
+
+    if !is_stream {
+        let bytes = read_bounded_upstream_bytes(upstream_resp).await?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| {
+            GatewayError::new(
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                "Local upstream returned invalid UTF-8.",
+            )
+        })?;
+        let parsed: Value = serde_json::from_str(text).map_err(|_| {
+            GatewayError::new(
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                "Local upstream returned malformed JSON.",
+            )
+        })?;
+        let (prompt_tokens, completion_tokens) = extract_usage(&parsed);
+        let total_ms = start.elapsed().as_millis() as i64;
+        let valid_schema =
+            validate_completion_against_response_format(&parsed, body.get("response_format"));
+
+        let _ = state.db.with_conn_gw(|conn| {
+            if allow_cache_write && valid_schema && bytes.len() <= MAX_CACHE_RESPONSE_BYTES {
+                let _ = store_exact_cache(
+                    conn,
+                    cache_key,
+                    &auth.tenant_id,
+                    model_used,
+                    "local-llm",
+                    text,
+                    prompt_tokens,
+                    completion_tokens,
+                    now_sec,
+                    DEFAULT_EXACT_CACHE_TTL_SEC,
+                );
+            }
+            write_telemetry_best_effort(
+                conn,
+                &TelemetryInput {
+                    request_id,
+                    tenant_id: &auth.tenant_id,
+                    api_key_id: &auth.api_key_id,
+                    route_mode,
+                    provider: "local-llm",
+                    model_used,
+                    prompt_ref,
+                    experiment_ref: None,
+                    cache_status,
+                    status_code: 200,
+                    error_code: None,
+                    ttft_ms: Some(total_ms),
+                    total_ms,
+                    prompt_tokens,
+                    completion_tokens,
+                    created_at: now_sec,
+                },
+            );
+            Ok(())
+        });
+
+        let mut res = Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json; charset=utf-8")
+            .body(Body::from(bytes.to_vec()))
+            .map_err(|_| GatewayError::internal("Failed to build response."))?;
+        apply_gw_headers(
+            res.headers_mut(),
+            "local-llm",
+            model_used,
+            cache_status,
+            total_ms,
+            prompt_ref,
+        );
+        return Ok(res);
+    }
+
+    // Streaming SSE pass-through with <= 32 KB cache capture
+    let ttft_ms = start.elapsed().as_millis() as i64;
+    let (tx, rx) = mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(16);
+
+    let state_bg = Arc::clone(&state);
+    let tenant_id = auth.tenant_id.clone();
+    let api_key_id = auth.api_key_id.clone();
+    let request_id_owned = request_id.to_string();
+    let route_mode_owned = route_mode.to_string();
+    let model_used_owned = model_used.to_string();
+    let cache_key_owned = cache_key.to_string();
+    let cache_status_owned = cache_status.to_string();
+    let prompt_ref_owned = prompt_ref.map(ToOwned::to_owned);
+    let response_format_owned = body.get("response_format").cloned();
+
+    tokio::spawn(async move {
+        let mut stream = upstream_resp.bytes_stream();
+        let mut capture = SseCacheCollector::new(allow_cache_write, model_used_owned.clone());
+        let mut first_chunk_ms: Option<i64> = None;
+
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(chunk) => {
+                    if first_chunk_ms.is_none() && !chunk.is_empty() {
+                        first_chunk_ms = Some(start.elapsed().as_millis() as i64);
+                    }
+                    capture.push_bytes(&chunk);
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let msg = scrub_pii(&err.to_string());
+                    let _ = tx
+                        .send(Err(std::io::Error::other(format!("stream error: {msg}"))))
+                        .await;
+                    capture.disable();
+                    break;
+                }
+            }
+        }
+
+        let total_ms = start.elapsed().as_millis() as i64;
+        let final_ttft = first_chunk_ms.unwrap_or(ttft_ms);
+        let assembled = capture.finish();
+
+        let _ = state_bg.db.with_conn_gw(|conn| {
+            let mut prompt_tokens = 0;
+            let mut completion_tokens = 0;
+            if let Some((completion_val, p_tok, c_tok)) = assembled {
+                prompt_tokens = p_tok;
+                completion_tokens = c_tok;
+                if validate_completion_against_response_format(
+                    &completion_val,
+                    response_format_owned.as_ref(),
+                ) && let Ok(json_str) = serde_json::to_string(&completion_val)
+                    && json_str.len() <= MAX_CACHE_RESPONSE_BYTES
+                {
+                    let _ = store_exact_cache(
+                        conn,
+                        &cache_key_owned,
+                        &tenant_id,
+                        &model_used_owned,
+                        "local-llm",
+                        &json_str,
+                        prompt_tokens,
+                        completion_tokens,
+                        now_sec,
+                        DEFAULT_EXACT_CACHE_TTL_SEC,
+                    );
+                }
+            }
+
+            write_telemetry_best_effort(
+                conn,
+                &TelemetryInput {
+                    request_id: &request_id_owned,
+                    tenant_id: &tenant_id,
+                    api_key_id: &api_key_id,
+                    route_mode: &route_mode_owned,
+                    provider: "local-llm",
+                    model_used: &model_used_owned,
+                    prompt_ref: prompt_ref_owned.as_deref(),
+                    experiment_ref: None,
+                    cache_status: &cache_status_owned,
+                    status_code: 200,
+                    error_code: None,
+                    ttft_ms: Some(final_ttft),
+                    total_ms,
+                    prompt_tokens,
+                    completion_tokens,
+                    created_at: now_sec,
+                },
+            );
+            Ok(())
+        });
+    });
+
+    let body_stream = tokio_stream_from_mpsc(rx);
+    let mut res = Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream; charset=utf-8")
+        .header("cache-control", "no-cache")
+        .body(Body::from_stream(body_stream))
+        .map_err(|_| GatewayError::internal("Failed to build SSE stream response."))?;
+    apply_gw_headers(
+        res.headers_mut(),
+        "local-llm",
+        model_used,
+        cache_status,
+        ttft_ms,
+        prompt_ref,
+    );
+    Ok(res)
+}
+
+fn tokio_stream_from_mpsc(
+    rx: mpsc::Receiver<Result<axum::body::Bytes, std::io::Error>>,
+) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send + 'static {
+    futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    })
+}
+
+async fn read_bounded_upstream_bytes(resp: reqwest::Response) -> Result<Vec<u8>, GatewayError> {
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|err| {
+            GatewayError::new(
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                format!(
+                    "Failed reading upstream response: {}",
+                    scrub_pii(&err.to_string())
+                ),
+            )
+        })?;
+        if buf.len().saturating_add(chunk.len()) > MAX_UPSTREAM_RESPONSE_BYTES {
+            return Err(GatewayError::new(
+                StatusCode::BAD_GATEWAY,
+                "upstream_response_too_large",
+                "Upstream response exceeded maximum allowed size.",
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_upstream_error(
+    state: &AppState,
+    auth: &AuthContext,
+    request_id: &str,
+    route_mode: &str,
+    model_used: &str,
+    prompt_ref: Option<&str>,
+    cache_status: &str,
+    status_code: i64,
+    error_code: &str,
+    start: Instant,
+    now_sec: i64,
+) {
+    let total_ms = start.elapsed().as_millis() as i64;
+    let _ = state.db.with_conn_gw(|conn| {
+        write_telemetry_best_effort(
+            conn,
+            &TelemetryInput {
+                request_id,
+                tenant_id: &auth.tenant_id,
+                api_key_id: &auth.api_key_id,
+                route_mode,
+                provider: "local-llm",
+                model_used,
+                prompt_ref,
+                experiment_ref: None,
+                cache_status,
+                status_code,
+                error_code: Some(error_code),
+                ttft_ms: None,
+                total_ms,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                created_at: now_sec,
+            },
+        );
+        Ok(())
+    });
+}
+
+struct SseCacheCollector {
+    enabled: bool,
+    buffer: String,
+    model_used: String,
+    completion_id: Option<String>,
+    created: Option<i64>,
+    content: String,
+    finish_reason: String,
+    saw_done: bool,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+}
+
+impl SseCacheCollector {
+    fn new(enabled: bool, model_used: String) -> Self {
+        Self {
+            enabled,
+            buffer: String::new(),
+            model_used,
+            completion_id: None,
+            created: None,
+            content: String::new(),
+            finish_reason: "stop".to_string(),
+            saw_done: false,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+        }
+    }
+
+    fn disable(&mut self) {
+        self.enabled = false;
+        self.buffer.clear();
+        self.content.clear();
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        if !self.enabled {
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            self.disable();
+            return;
+        };
+        if self.buffer.len().saturating_add(text.len()) > MAX_CACHE_RESPONSE_BYTES * 2 {
+            self.disable();
+            return;
+        }
+        self.buffer.push_str(&text.replace("\r\n", "\n"));
+        while let Some(idx) = self.buffer.find("\n\n") {
+            let frame = self.buffer[..idx].to_string();
+            self.buffer.drain(..idx + 2);
+            self.process_frame(&frame);
+            if !self.enabled {
+                return;
+            }
+        }
+    }
+
+    fn process_frame(&mut self, frame: &str) {
+        for line in frame.lines() {
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let payload = data.trim();
+            if payload == "[DONE]" {
+                self.saw_done = true;
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(payload) else {
+                continue;
+            };
+            if self.completion_id.is_none()
+                && let Some(id) = val.get("id").and_then(Value::as_str)
+            {
+                self.completion_id = Some(id.to_string());
+            }
+            if self.created.is_none()
+                && let Some(created) = val.get("created").and_then(Value::as_i64)
+            {
+                self.created = Some(created);
+            }
+            if let Some(usage) = val.get("usage").and_then(Value::as_object) {
+                if let Some(p) = usage.get("prompt_tokens").and_then(Value::as_i64) {
+                    self.prompt_tokens = p.max(0);
+                }
+                if let Some(c) = usage.get("completion_tokens").and_then(Value::as_i64) {
+                    self.completion_tokens = c.max(0);
+                }
+            }
+            if let Some(choice) = val
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|c| c.first())
+                .and_then(Value::as_object)
+            {
+                if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+                    self.finish_reason = fr.to_string();
+                }
+                if let Some(delta_content) = choice
+                    .get("delta")
+                    .and_then(Value::as_object)
+                    .and_then(|d| d.get("content"))
+                    .and_then(Value::as_str)
+                {
+                    if self.content.len().saturating_add(delta_content.len())
+                        > MAX_CACHE_RESPONSE_BYTES
+                    {
+                        self.disable();
+                        return;
+                    }
+                    self.content.push_str(delta_content);
+                }
+            }
+        }
+    }
+
+    fn finish(mut self) -> Option<(Value, i64, i64)> {
+        if !self.enabled {
+            return None;
+        }
+        if !self.buffer.is_empty() {
+            let rem = std::mem::take(&mut self.buffer);
+            self.process_frame(&rem);
+        }
+        if !self.enabled || !self.saw_done {
+            return None;
+        }
+        let completion = json!({
+            "id": self.completion_id.unwrap_or_else(|| "chatcmpl-local-stream".to_string()),
+            "object": "chat.completion",
+            "created": self.created.unwrap_or_else(unix_now_sec),
+            "model": self.model_used,
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": self.content
+                },
+                "finish_reason": self.finish_reason
+            }],
+            "usage": {
+                "prompt_tokens": self.prompt_tokens,
+                "completion_tokens": self.completion_tokens,
+                "total_tokens": self.prompt_tokens + self.completion_tokens
+            }
+        });
+        Some((completion, self.prompt_tokens, self.completion_tokens))
+    }
+}

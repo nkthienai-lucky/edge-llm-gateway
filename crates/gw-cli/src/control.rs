@@ -1,0 +1,920 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use gw_core::scrub_pii;
+use reqwest::redirect::Policy;
+use reqwest::{Client, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::burst::{
+    BurstConfig, BurstMethod, format_summary, join_url, redact_secret, run_burst_test,
+};
+
+const REQUIRED_MCP_TOOLS: &[&str] = &[
+    "gateway_complete",
+    "gateway_extract_json",
+    "gateway_provider_status",
+    "gateway_eval_prompt",
+];
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "gw-cli",
+    version,
+    about = "CLI for Edge LLM Gateway health checks, virtual key management, prompt/cache control, MCP smoke tests, and concurrent burst testing"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Check gateway health via GET /health
+    Health {
+        #[arg(long, env = "GATEWAY_URL")]
+        url: String,
+    },
+    /// Manage virtual API keys
+    Key {
+        #[command(subcommand)]
+        command: KeyCommands,
+    },
+    /// Manage prompt registry templates
+    Prompt {
+        #[command(subcommand)]
+        command: PromptCommands,
+    },
+    /// Manage gateway exact and semantic caches
+    Cache {
+        #[command(subcommand)]
+        command: CacheCommands,
+    },
+    /// Run a stateless JSON-RPC 2.0 smoke check against POST /mcp
+    McpSmoke {
+        #[arg(long, env = "GATEWAY_URL")]
+        url: String,
+        #[arg(long, env = "GATEWAY_API_KEY")]
+        api_key: String,
+    },
+    /// Fire concurrent requests to verify rate-limiting enforcement
+    BurstTest {
+        #[arg(long, env = "GATEWAY_URL")]
+        url: String,
+        #[arg(long, env = "GATEWAY_API_KEY")]
+        api_key: String,
+        #[arg(long, default_value_t = 25)]
+        count: usize,
+        #[arg(long, default_value_t = 10)]
+        expect_allowed: usize,
+        #[arg(long, default_value = "auto:fastest")]
+        route: String,
+        #[arg(long, default_value = "/v1/chat/completions")]
+        path: String,
+        #[arg(long, value_enum, ignore_case = true, default_value_t = HttpMethodArg::Post)]
+        method: HttpMethodArg,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum KeyCommands {
+    /// Create a new virtual API key via POST /admin/keys
+    Create {
+        #[arg(long, env = "GATEWAY_URL")]
+        url: String,
+        #[arg(long, env = "GATEWAY_ADMIN_TOKEN")]
+        admin_token: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value_t = 20)]
+        rpm: u64,
+        #[arg(long, default_value_t = 500)]
+        rpd: u64,
+        #[arg(long, default_value_t = 40000)]
+        tpm: u64,
+        #[arg(long, value_delimiter = ',')]
+        allowed_routes: Option<Vec<String>>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PromptCommands {
+    /// Push a prompt template version via POST /admin/prompts
+    Push {
+        #[arg(long, env = "GATEWAY_URL")]
+        url: String,
+        #[arg(long, env = "GATEWAY_ADMIN_TOKEN")]
+        admin_token: String,
+        #[arg(long)]
+        slug: String,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        default_route: Option<String>,
+        #[arg(long)]
+        schema_file: Option<PathBuf>,
+        #[arg(long)]
+        version: Option<u32>,
+    },
+    /// List prompt templates via GET /admin/prompts
+    List {
+        #[arg(long, env = "GATEWAY_URL")]
+        url: String,
+        #[arg(long, env = "GATEWAY_ADMIN_TOKEN")]
+        admin_token: String,
+        #[arg(long)]
+        slug: Option<String>,
+        #[arg(long)]
+        active_only: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CacheCommands {
+    /// Purge gateway cache entries via POST /admin/cache/purge
+    Purge {
+        #[arg(long, env = "GATEWAY_URL")]
+        url: String,
+        #[arg(long, env = "GATEWAY_ADMIN_TOKEN")]
+        admin_token: String,
+        #[arg(long)]
+        tenant_id: Option<String>,
+        #[arg(long)]
+        cache_key: Option<String>,
+        #[arg(long)]
+        vectorize: bool,
+        #[arg(long)]
+        reset_breakers: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[clap(rename_all = "UPPER")]
+pub enum HttpMethodArg {
+    Get,
+    Post,
+}
+
+impl From<HttpMethodArg> for BurstMethod {
+    fn from(value: HttpMethodArg) -> Self {
+        match value {
+            HttpMethodArg::Get => Self::Get,
+            HttpMethodArg::Post => Self::Post,
+        }
+    }
+}
+
+/// Captured stdout/stderr and pass/fail status from a CLI subcommand execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutcome {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PromptPushConfig {
+    pub url: String,
+    pub admin_token: String,
+    pub slug: String,
+    pub file: PathBuf,
+    pub default_route: Option<String>,
+    pub schema_file: Option<PathBuf>,
+    pub version: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PromptListConfig {
+    pub url: String,
+    pub admin_token: String,
+    pub slug: Option<String>,
+    pub active_only: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CachePurgeConfig {
+    pub url: String,
+    pub admin_token: String,
+    pub tenant_id: Option<String>,
+    pub cache_key: Option<String>,
+    pub vectorize: bool,
+    pub reset_breakers: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct CreateKeyRequest<'a> {
+    name: &'a str,
+    rpm_limit: u64,
+    rpd_limit: u64,
+    tpm_limit: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allowed_routes: Option<&'a [String]>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromptFileJson {
+    system_template: String,
+    #[serde(default)]
+    json_schema: Option<Value>,
+    #[serde(default)]
+    default_route: Option<String>,
+    #[serde(default)]
+    version: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+struct PushPromptPayload {
+    slug: String,
+    system_template: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    json_schema: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_route: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+struct CachePurgePayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tenant_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_key: Option<String>,
+    purge_vectorize: bool,
+    reset_circuit_breakers: bool,
+}
+
+/// Builds a pure-`rustls` HTTP client that never follows redirects (preventing token/key leaks).
+pub fn build_http_client() -> Result<Client> {
+    Client::builder()
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .context("failed to build rustls HTTP client")
+}
+
+fn format_response_outcome(
+    action: &str,
+    status: StatusCode,
+    body: &str,
+    pretty_and_scrub_success: bool,
+) -> CommandOutcome {
+    if status.is_success() {
+        let stdout = if pretty_and_scrub_success {
+            let formatted = serde_json::from_str::<Value>(body)
+                .ok()
+                .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                .unwrap_or_else(|| body.to_string());
+            scrub_pii(&formatted)
+        } else {
+            body.to_string()
+        };
+        CommandOutcome {
+            success: true,
+            stdout,
+            stderr: String::new(),
+        }
+    } else if body.is_empty() {
+        CommandOutcome {
+            success: false,
+            stdout: String::new(),
+            stderr: format!("{action} returned HTTP {}", status.as_u16()),
+        }
+    } else {
+        CommandOutcome {
+            success: false,
+            stdout: String::new(),
+            stderr: format!(
+                "{action} failed with HTTP {}: {}",
+                status.as_u16(),
+                scrub_pii(body)
+            ),
+        }
+    }
+}
+
+fn read_schema_file(path: &Path) -> Result<Value> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read schema file {}", path.display()))?;
+    let parsed: Value = serde_json::from_str(&raw)
+        .with_context(|| format!("schema file {} is not valid JSON", path.display()))?;
+    if !parsed.is_object() {
+        bail!("schema file {} must contain a JSON object", path.display());
+    }
+    Ok(parsed)
+}
+
+fn parse_prompt_inputs(cfg: &PromptPushConfig) -> Result<PushPromptPayload> {
+    let raw = std::fs::read_to_string(&cfg.file)
+        .with_context(|| format!("failed to read prompt file {}", cfg.file.display()))?;
+
+    let is_json = cfg
+        .file
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+
+    let (system_template, mut json_schema, mut default_route, mut version) = if is_json {
+        let parsed: PromptFileJson = serde_json::from_str(&raw)
+            .with_context(|| format!("failed to parse JSON prompt file {}", cfg.file.display()))?;
+        let schema = match parsed.json_schema {
+            None | Some(Value::Null) => None,
+            Some(v) if v.is_object() => Some(v),
+            Some(_) => bail!(
+                "prompt file {} field 'json_schema' must be a JSON object or null",
+                cfg.file.display()
+            ),
+        };
+        (
+            parsed.system_template,
+            schema,
+            parsed.default_route,
+            parsed.version,
+        )
+    } else {
+        (raw, None, None, None)
+    };
+
+    if system_template.trim().is_empty() {
+        bail!(
+            "prompt system_template in {} must not be empty",
+            cfg.file.display()
+        );
+    }
+
+    if let Some(schema_path) = &cfg.schema_file {
+        json_schema = Some(read_schema_file(schema_path)?);
+    }
+    if let Some(route) = cfg
+        .default_route
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        default_route = Some(route.to_string());
+    }
+    if cfg.version.is_some() {
+        version = cfg.version;
+    }
+
+    Ok(PushPromptPayload {
+        slug: cfg.slug.clone(),
+        system_template,
+        json_schema,
+        default_route,
+        version,
+    })
+}
+
+/// Checks gateway health via `GET /health`.
+pub async fn run_health(url: &str) -> Result<CommandOutcome> {
+    let client = build_http_client()?;
+    let target = join_url(url, "/health");
+    let resp = client
+        .get(&target)
+        .send()
+        .await
+        .with_context(|| format!("GET {target} failed"))?;
+
+    let status = resp.status();
+    let body = resp.text().await.context("failed to read /health body")?;
+    Ok(format_response_outcome(
+        "health check",
+        status,
+        &body,
+        false,
+    ))
+}
+
+/// Creates a virtual API key via `POST /admin/keys`.
+pub async fn run_key_create(
+    url: &str,
+    admin_token: &str,
+    name: &str,
+    rpm: u64,
+    rpd: u64,
+    tpm: u64,
+    allowed_routes: Option<&[String]>,
+) -> Result<CommandOutcome> {
+    let client = build_http_client()?;
+    let target = join_url(url, "/admin/keys");
+    let clean_routes: Option<Vec<String>> = match allowed_routes {
+        None => None,
+        Some(routes) => {
+            let filtered: Vec<String> = routes
+                .iter()
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty())
+                .collect();
+            if filtered.is_empty() {
+                bail!("--allowed-routes must contain at least one non-empty route");
+            }
+            Some(filtered)
+        }
+    };
+    let payload = CreateKeyRequest {
+        name,
+        rpm_limit: rpm,
+        rpd_limit: rpd,
+        tpm_limit: tpm,
+        allowed_routes: clean_routes.as_deref(),
+    };
+
+    let resp = client
+        .post(&target)
+        .bearer_auth(admin_token)
+        .json(&payload)
+        .send()
+        .await
+        .with_context(|| format!("POST {target} failed"))?;
+
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .context("failed to read /admin/keys response body")?;
+    Ok(format_response_outcome("key create", status, &body, false))
+}
+
+/// Pushes a prompt template version via `POST /admin/prompts`.
+pub async fn run_prompt_push(cfg: &PromptPushConfig) -> Result<CommandOutcome> {
+    let payload = parse_prompt_inputs(cfg)?;
+    let client = build_http_client()?;
+    let target = join_url(&cfg.url, "/admin/prompts");
+
+    let resp = client
+        .post(&target)
+        .bearer_auth(&cfg.admin_token)
+        .json(&payload)
+        .send()
+        .await
+        .with_context(|| format!("POST {target} failed"))?;
+
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .context("failed to read /admin/prompts response body")?;
+    Ok(format_response_outcome("prompt push", status, &body, true))
+}
+
+/// Lists prompts via `GET /admin/prompts`.
+pub async fn run_prompt_list(cfg: &PromptListConfig) -> Result<CommandOutcome> {
+    let client = build_http_client()?;
+    let target = join_url(&cfg.url, "/admin/prompts");
+    let mut query: Vec<(&str, &str)> = Vec::new();
+    if let Some(slug) = cfg.slug.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        query.push(("slug", slug));
+    }
+    if cfg.active_only {
+        query.push(("active_only", "true"));
+    }
+
+    let resp = client
+        .get(&target)
+        .bearer_auth(&cfg.admin_token)
+        .query(&query)
+        .send()
+        .await
+        .with_context(|| format!("GET {target} failed"))?;
+
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .context("failed to read /admin/prompts response body")?;
+    Ok(format_response_outcome("prompt list", status, &body, true))
+}
+
+/// Purges gateway exact/semantic caches via `POST /admin/cache/purge`.
+pub async fn run_cache_purge(cfg: &CachePurgeConfig) -> Result<CommandOutcome> {
+    let client = build_http_client()?;
+    let target = join_url(&cfg.url, "/admin/cache/purge");
+    let payload = CachePurgePayload {
+        tenant_id: cfg
+            .tenant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        cache_key: cfg
+            .cache_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        purge_vectorize: cfg.vectorize,
+        reset_circuit_breakers: cfg.reset_breakers,
+    };
+
+    let resp = client
+        .post(&target)
+        .bearer_auth(&cfg.admin_token)
+        .json(&payload)
+        .send()
+        .await
+        .with_context(|| format!("POST {target} failed"))?;
+
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .context("failed to read /admin/cache/purge response body")?;
+    Ok(format_response_outcome("cache purge", status, &body, true))
+}
+
+fn mcp_fail(target: &str, redacted_key: &str, step: &str, detail: &str) -> CommandOutcome {
+    CommandOutcome {
+        success: false,
+        stdout: String::new(),
+        stderr: format!(
+            "[FAIL] POST {target} (step={step}, key={redacted_key}): {}",
+            scrub_pii(detail)
+        ),
+    }
+}
+
+async fn post_mcp_rpc(
+    client: &Client,
+    target: &str,
+    api_key: &str,
+    redacted_key: &str,
+    step: &str,
+    payload: &Value,
+) -> std::result::Result<(StatusCode, String), CommandOutcome> {
+    let resp = client
+        .post(target)
+        .bearer_auth(api_key)
+        .json(payload)
+        .send()
+        .await
+        .map_err(|e| mcp_fail(target, redacted_key, step, &format!("{e:#}")))?;
+
+    let status = resp.status();
+    let body = resp.text().await.map_err(|e| {
+        mcp_fail(
+            target,
+            redacted_key,
+            step,
+            &format!("read body failed: {e:#}"),
+        )
+    })?;
+    Ok((status, body))
+}
+
+fn parse_mcp_rpc_result(
+    target: &str,
+    redacted_key: &str,
+    step: &str,
+    status: StatusCode,
+    body: &str,
+) -> std::result::Result<Value, CommandOutcome> {
+    if status != StatusCode::OK {
+        return Err(mcp_fail(
+            target,
+            redacted_key,
+            step,
+            &format!("expected HTTP 200, got {}: {}", status.as_u16(), body),
+        ));
+    }
+    let parsed: Value = serde_json::from_str(body)
+        .map_err(|e| mcp_fail(target, redacted_key, step, &format!("invalid JSON: {e}")))?;
+    if let Some(err_obj) = parsed.get("error").filter(|v| !v.is_null()) {
+        return Err(mcp_fail(
+            target,
+            redacted_key,
+            step,
+            &format!("JSON-RPC error: {err_obj}"),
+        ));
+    }
+    parsed
+        .get("result")
+        .cloned()
+        .ok_or_else(|| mcp_fail(target, redacted_key, step, "missing JSON-RPC 'result'"))
+}
+
+/// Executes the 4-step Stateless MCP Streamable HTTP smoke check against `POST /mcp`.
+pub async fn run_mcp_smoke(url: &str, api_key: &str) -> Result<CommandOutcome> {
+    let client = build_http_client()?;
+    let target = join_url(url, "/mcp");
+    let redacted_key = redact_secret(api_key);
+
+    // 1. initialize
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "gw-cli", "version": env!("CARGO_PKG_VERSION") }
+        }
+    });
+    let (status, body) = match post_mcp_rpc(
+        &client,
+        &target,
+        api_key,
+        &redacted_key,
+        "initialize",
+        &init_req,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(outcome) => return Ok(outcome),
+    };
+    let init_res = match parse_mcp_rpc_result(&target, &redacted_key, "initialize", status, &body) {
+        Ok(r) => r,
+        Err(outcome) => return Ok(outcome),
+    };
+    let Some(protocol_version) = init_res
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(mcp_fail(
+            &target,
+            &redacted_key,
+            "initialize",
+            "missing result.protocolVersion",
+        ));
+    };
+    if !init_res.get("capabilities").is_some_and(Value::is_object) {
+        return Ok(mcp_fail(
+            &target,
+            &redacted_key,
+            "initialize",
+            "missing result.capabilities object",
+        ));
+    }
+    let Some(server_info) = init_res.get("serverInfo").and_then(Value::as_object) else {
+        return Ok(mcp_fail(
+            &target,
+            &redacted_key,
+            "initialize",
+            "missing result.serverInfo object",
+        ));
+    };
+    let server_name = server_info
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+
+    // 2. notifications/initialized -> expects HTTP 202
+    let notif_req = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    });
+    let (status, body) = match post_mcp_rpc(
+        &client,
+        &target,
+        api_key,
+        &redacted_key,
+        "notifications/initialized",
+        &notif_req,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(outcome) => return Ok(outcome),
+    };
+    if status != StatusCode::ACCEPTED {
+        return Ok(mcp_fail(
+            &target,
+            &redacted_key,
+            "notifications/initialized",
+            &format!("expected HTTP 202, got {}: {}", status.as_u16(), body),
+        ));
+    }
+
+    // 3. tools/list -> assert all 4 gateway tools exist
+    let tools_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": {}
+    });
+    let (status, body) = match post_mcp_rpc(
+        &client,
+        &target,
+        api_key,
+        &redacted_key,
+        "tools/list",
+        &tools_req,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(outcome) => return Ok(outcome),
+    };
+    let tools_res = match parse_mcp_rpc_result(&target, &redacted_key, "tools/list", status, &body)
+    {
+        Ok(r) => r,
+        Err(outcome) => return Ok(outcome),
+    };
+    let Some(tools) = tools_res.get("tools").and_then(Value::as_array) else {
+        return Ok(mcp_fail(
+            &target,
+            &redacted_key,
+            "tools/list",
+            "missing result.tools array",
+        ));
+    };
+    let tool_names: Vec<&str> = tools
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .collect();
+    for required in REQUIRED_MCP_TOOLS {
+        if !tool_names.contains(required) {
+            return Ok(mcp_fail(
+                &target,
+                &redacted_key,
+                "tools/list",
+                &format!("missing required tool '{required}'"),
+            ));
+        }
+    }
+
+    // 4. tools/call on gateway_provider_status
+    let call_req = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "gateway_provider_status",
+            "arguments": {}
+        }
+    });
+    let (status, body) = match post_mcp_rpc(
+        &client,
+        &target,
+        api_key,
+        &redacted_key,
+        "tools/call",
+        &call_req,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(outcome) => return Ok(outcome),
+    };
+    let call_res = match parse_mcp_rpc_result(&target, &redacted_key, "tools/call", status, &body) {
+        Ok(r) => r,
+        Err(outcome) => return Ok(outcome),
+    };
+    if call_res.get("isError").and_then(Value::as_bool) == Some(true) {
+        return Ok(mcp_fail(
+            &target,
+            &redacted_key,
+            "tools/call",
+            &format!("gateway_provider_status returned isError=true: {call_res}"),
+        ));
+    }
+
+    let providers_from_structured = call_res
+        .get("structuredContent")
+        .and_then(|sc| sc.get("providers"))
+        .and_then(Value::as_array)
+        .map(Vec::len);
+    let providers_from_text = call_res
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|item| item.get("text"))
+        .and_then(Value::as_str)
+        .and_then(|txt| serde_json::from_str::<Value>(txt).ok())
+        .and_then(|v| v.get("providers").and_then(Value::as_array).map(Vec::len));
+
+    let Some(provider_count) = providers_from_structured.or(providers_from_text) else {
+        return Ok(mcp_fail(
+            &target,
+            &redacted_key,
+            "tools/call",
+            "gateway_provider_status response missing 'providers' payload",
+        ));
+    };
+
+    Ok(CommandOutcome {
+        success: true,
+        stdout: format!(
+            "[PASS] POST {target} (key={redacted_key})\n  initialize=ok (protocol={protocol_version}, server={server_name}) initialized=202 tools/list={}/{} tools/call(gateway_provider_status)=ok (providers={provider_count})",
+            REQUIRED_MCP_TOOLS.len(),
+            REQUIRED_MCP_TOOLS.len()
+        ),
+        stderr: String::new(),
+    })
+}
+
+/// Dispatches any parsed `Commands` variant and returns a uniform `CommandOutcome`.
+pub async fn execute_command(command: Commands) -> Result<CommandOutcome> {
+    match command {
+        Commands::Health { url } => run_health(&url).await,
+        Commands::Key { command } => match command {
+            KeyCommands::Create {
+                url,
+                admin_token,
+                name,
+                rpm,
+                rpd,
+                tpm,
+                allowed_routes,
+            } => {
+                run_key_create(
+                    &url,
+                    &admin_token,
+                    &name,
+                    rpm,
+                    rpd,
+                    tpm,
+                    allowed_routes.as_deref(),
+                )
+                .await
+            }
+        },
+        Commands::Prompt { command } => match command {
+            PromptCommands::Push {
+                url,
+                admin_token,
+                slug,
+                file,
+                default_route,
+                schema_file,
+                version,
+            } => {
+                run_prompt_push(&PromptPushConfig {
+                    url,
+                    admin_token,
+                    slug,
+                    file,
+                    default_route,
+                    schema_file,
+                    version,
+                })
+                .await
+            }
+            PromptCommands::List {
+                url,
+                admin_token,
+                slug,
+                active_only,
+            } => {
+                run_prompt_list(&PromptListConfig {
+                    url,
+                    admin_token,
+                    slug,
+                    active_only,
+                })
+                .await
+            }
+        },
+        Commands::Cache { command } => match command {
+            CacheCommands::Purge {
+                url,
+                admin_token,
+                tenant_id,
+                cache_key,
+                vectorize,
+                reset_breakers,
+            } => {
+                run_cache_purge(&CachePurgeConfig {
+                    url,
+                    admin_token,
+                    tenant_id,
+                    cache_key,
+                    vectorize,
+                    reset_breakers,
+                })
+                .await
+            }
+        },
+        Commands::McpSmoke { url, api_key } => run_mcp_smoke(&url, &api_key).await,
+        Commands::BurstTest {
+            url,
+            api_key,
+            count,
+            expect_allowed,
+            route,
+            path,
+            method,
+        } => {
+            let config = BurstConfig {
+                url,
+                api_key,
+                count,
+                expect_allowed,
+                route,
+                path,
+                method: method.into(),
+            };
+            let summary = run_burst_test(&config).await?;
+            Ok(CommandOutcome {
+                success: summary.passed,
+                stdout: format_summary(&summary, &config),
+                stderr: String::new(),
+            })
+        }
+    }
+}

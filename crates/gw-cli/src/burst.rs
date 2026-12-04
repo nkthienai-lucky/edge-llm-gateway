@@ -1,9 +1,11 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use reqwest::{Client, StatusCode};
 use serde::Serialize;
 use tokio::task::JoinSet;
+
+use crate::control::build_http_client;
 
 /// HTTP method supported by the concurrent burst test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,10 +154,7 @@ async fn send_single_request(
 
 /// Fires `config.count` concurrent requests and validates `ok == config.expect_allowed && other_errors == 0`.
 pub async fn run_burst_test(config: &BurstConfig) -> Result<BurstSummary> {
-    let client = Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .context("failed to build HTTP client")?;
+    let client = build_http_client()?;
 
     let target_url = join_url(&config.url, &config.path);
     let mut set = JoinSet::new();

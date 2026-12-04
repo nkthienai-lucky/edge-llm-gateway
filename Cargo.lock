@@ -445,8 +445,10 @@ name = "gw-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "clap",
  "gw-core",
+ "gw-local",
  "reqwest",
  "serde",
  "serde_json",

@@ -3,7 +3,7 @@ import {
   parseProviderModelRef,
   type ExperimentRow,
 } from "./experiments";
-import { listPromptRecords, parsePromptSpec } from "./prompts";
+import { listPromptRecords, parsePromptSpec, type PromptRow } from "./prompts";
 import type {
   Env,
   ExperimentKind,
@@ -316,6 +316,96 @@ export async function handleAdminPrompts(
       created_at: createdAt,
     },
     201,
+  );
+}
+
+function parseStoredPromptSchema(
+  rawSchema: string | null,
+): Record<string, unknown> | null {
+  if (rawSchema === null || rawSchema.trim().length === 0) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(rawSchema) as unknown;
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Handles `PATCH /admin/prompts/:id`, accepting `{ is_active: boolean }` ONLY
+ * so prompt templates remain immutable after creation.
+ */
+export async function handlePatchAdminPrompt(
+  req: Request,
+  env: Env,
+  promptId: string,
+): Promise<Response> {
+  const rawBody = await parseJsonBody<unknown>(req, parseMaxRequestBytes(env));
+  if (!isPlainObject(rawBody)) {
+    throw new GatewayError(
+      400,
+      "invalid_request",
+      "Request body must be a JSON object.",
+    );
+  }
+
+  const keys = Object.keys(rawBody);
+  if (keys.length === 0) {
+    throw new GatewayError(
+      400,
+      "invalid_request",
+      "PATCH requires field 'is_active'.",
+    );
+  }
+  const unknownKeys = keys.filter((key) => key !== "is_active");
+  if (unknownKeys.length > 0) {
+    throw new GatewayError(
+      400,
+      "invalid_request",
+      `Unsupported mutable field(s) on /admin/prompts/:id: ${unknownKeys.join(", ")}. Only 'is_active' may be updated.`,
+    );
+  }
+  if (typeof rawBody.is_active !== "boolean") {
+    throw new GatewayError(
+      400,
+      "invalid_request",
+      "Field 'is_active' must be a boolean.",
+    );
+  }
+
+  const existing = await env.DB.prepare(
+    `SELECT id, slug, version, system_template, json_schema, default_route, is_active, created_at
+     FROM prompts
+     WHERE id = ?1
+     LIMIT 1`,
+  )
+    .bind(promptId)
+    .first<PromptRow>();
+
+  if (!existing) {
+    throw new GatewayError(404, "not_found", "Prompt not found.");
+  }
+
+  await env.DB.prepare("UPDATE prompts SET is_active = ?1 WHERE id = ?2")
+    .bind(rawBody.is_active ? 1 : 0, promptId)
+    .run();
+
+  const version = Number(existing.version);
+  return jsonResponse(
+    {
+      id: existing.id,
+      slug: existing.slug,
+      version,
+      prompt_ref: `${existing.slug}@v${version}`,
+      system_template: existing.system_template,
+      json_schema: parseStoredPromptSchema(existing.json_schema),
+      default_route: existing.default_route,
+      is_active: rawBody.is_active,
+      created_at: Number(existing.created_at),
+    },
+    200,
   );
 }
 

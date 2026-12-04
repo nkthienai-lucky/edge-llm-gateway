@@ -64,6 +64,30 @@ const VIRTUAL_ROUTE_MODELS = [
   "auto:distilled",
 ] as const;
 const VALID_ROLES = new Set(["system", "user", "assistant", "tool"]);
+const SESSION_ID_RE = /^[\x21-\x7E]{1,128}$/;
+
+/**
+ * Extracts and validates optional `X-GW-Session` header (1-128 printable ASCII
+ * characters without whitespace or control characters).
+ */
+export function parseSessionHeader(req: Request): string | null {
+  const raw = req.headers.get("x-gw-session");
+  if (raw === null) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  if (!SESSION_ID_RE.test(trimmed)) {
+    throw new GatewayError(
+      400,
+      "invalid_request",
+      "Header 'X-GW-Session' must be 1-128 printable ASCII characters without whitespace or control characters.",
+    );
+  }
+  return trimmed;
+}
 
 function parsePositiveIntEnv(
   raw: string | undefined,
@@ -216,6 +240,7 @@ export async function executeChatPipeline(
   requestId: string,
   pipelineOpts?: ChatPipelineOptions,
 ): Promise<Response> {
+  const sessionId = parseSessionHeader(req);
   const requestStartMs = Date.now();
   const nowSec = Math.floor(requestStartMs / 1000);
   const estTokens = estimateInputTokens(rawBody);
@@ -352,6 +377,7 @@ export async function executeChatPipeline(
         modelUsed: l1Hit.modelUsed,
         promptRef,
         experimentRef,
+        sessionId,
         cacheStatus: "HIT-L1",
         statusCode: 200,
         errorCode: null,
@@ -396,6 +422,7 @@ export async function executeChatPipeline(
           modelUsed: l2Hit.payload.modelUsed,
           promptRef,
           experimentRef,
+          sessionId,
           cacheStatus: "HIT-L2",
           statusCode: 200,
           errorCode: null,
@@ -558,6 +585,7 @@ export async function executeChatPipeline(
       cacheStatus,
       promptRef,
       experimentRef,
+      sessionId,
       onComplete: scheduleTelemetry,
       onCacheableCompletion,
       validateResponse: canaryJsonSchema
@@ -612,6 +640,7 @@ export async function executeChatPipeline(
       modelUsed: isFailoverErr ? err.lastModel : "none",
       promptRef,
       experimentRef,
+      sessionId,
       cacheStatus,
       statusCode: isGatewayErr ? err.status : 500,
       errorCode: isGatewayErr ? err.code : "internal_error",

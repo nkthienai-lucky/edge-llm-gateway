@@ -194,24 +194,31 @@ async fn scenario_1_migrations_idempotent_11_tables_and_ten_default() {
     // Second boot on the exact same SQLite file must succeed idempotently
     let (_router2, state2) = build_app(cfg).expect("second build_app");
 
-    let (tables, tenant_exists): (BTreeSet<String>, bool) = state2
-        .with_db(|conn| {
-            let mut stmt = conn.prepare(
+    let (tables, tenant_exists, model_version_cols): (BTreeSet<String>, bool, BTreeSet<String>) =
+        state2
+            .with_db(|conn| {
+                let mut stmt = conn.prepare(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
             )?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-            let mut set = BTreeSet::new();
-            for r in rows {
-                set.insert(r?);
-            }
-            let has_default: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM tenants WHERE id = 'ten_default' AND is_active = 1",
-                [],
-                |row| row.get(0),
-            )?;
-            Ok((set, has_default == 1))
-        })
-        .expect("inspect sqlite schema");
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                let mut set = BTreeSet::new();
+                for r in rows {
+                    set.insert(r?);
+                }
+                let has_default: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM tenants WHERE id = 'ten_default' AND is_active = 1",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let mut col_stmt = conn.prepare("PRAGMA table_info(model_versions)")?;
+                let col_rows = col_stmt.query_map([], |row| row.get::<_, String>(1))?;
+                let mut cols = BTreeSet::new();
+                for c in col_rows {
+                    cols.insert(c?);
+                }
+                Ok((set, has_default == 1, cols))
+            })
+            .expect("inspect sqlite schema");
 
     let expected: BTreeSet<String> = [
         "tenants",
@@ -232,6 +239,14 @@ async fn scenario_1_migrations_idempotent_11_tables_and_ten_default() {
 
     assert_eq!(tables, expected);
     assert!(tenant_exists);
+    assert!(
+        model_version_cols.contains("abstention_accuracy"),
+        "migration 0005 must add abstention_accuracy"
+    );
+    assert!(
+        model_version_cols.contains("teacher_field_f1"),
+        "migration 0005 must add teacher_field_f1"
+    );
 
     let _ = std::fs::remove_file(&db_path);
     let _ = std::fs::remove_file(format!("{db_str}-wal"));

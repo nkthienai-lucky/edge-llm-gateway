@@ -44,6 +44,7 @@ export interface FailoverOptions {
   cacheStatus?: CacheStatus;
   promptRef?: string | null;
   experimentRef?: string | null;
+  sessionId?: string | null;
 }
 
 export class GatewayFailoverError extends GatewayError {
@@ -583,6 +584,7 @@ export async function executeWithFailover(
   const cacheStatus = opts.cacheStatus ?? "MISS";
   const promptRef = opts.promptRef ?? null;
   const experimentRef = opts.experimentRef ?? null;
+  const sessionId = opts.sessionId ?? null;
   const ttftTimeoutMs = normalizeTimeoutMs(opts.ttftTimeoutMs, 8000);
   const idleChunkTimeoutMs = normalizeTimeoutMs(opts.idleChunkTimeoutMs, 10000);
   const isStream = Boolean(body.stream);
@@ -685,6 +687,7 @@ export async function executeWithFailover(
             modelUsed: candidate.model,
             promptRef,
             experimentRef,
+            sessionId,
             cacheStatus,
             statusCode: 200,
             errorCode: null,
@@ -780,6 +783,7 @@ export async function executeWithFailover(
             cacheStatus,
             promptRef,
             experimentRef,
+            sessionId,
             ttftMs,
             requestStartMs,
             createdAtSec,
@@ -978,6 +982,7 @@ export async function executeWithFailover(
           modelUsed: candidate.model,
           promptRef,
           experimentRef,
+          sessionId,
           cacheStatus,
           statusCode: 200,
           errorCode: null,
@@ -1040,6 +1045,7 @@ export async function executeWithFailover(
         cacheStatus,
         promptRef,
         experimentRef,
+        sessionId,
         ttftMs,
         requestStartMs,
         createdAtSec,
@@ -1111,6 +1117,7 @@ interface SseStreamContext {
   cacheStatus: CacheStatus;
   promptRef: string | null;
   experimentRef: string | null;
+  sessionId: string | null;
   ttftMs: number;
   requestStartMs: number;
   createdAtSec: number;
@@ -1265,6 +1272,7 @@ function createSseResponseStream(
       modelUsed: ctx.candidate.model,
       promptRef: ctx.promptRef,
       experimentRef: ctx.experimentRef,
+      sessionId: ctx.sessionId,
       cacheStatus: ctx.cacheStatus,
       statusCode: ok ? 200 : 504,
       errorCode,

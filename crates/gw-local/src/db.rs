@@ -16,6 +16,8 @@ const MIGRATION_0003: &str =
     include_str!("../../../worker/migrations/0003_prompts_experiments_and_telemetry.sql");
 const MIGRATION_0004: &str =
     include_str!("../../../worker/migrations/0004_flywheel_and_model_registry.sql");
+const MIGRATION_0005: &str =
+    include_str!("../../../worker/migrations/0005_m3_flywheel_registry.sql");
 
 const SECONDS_PER_MINUTE: i64 = 60;
 const SECONDS_PER_DAY: i64 = 86_400;
@@ -38,7 +40,7 @@ pub struct LocalDb {
 
 impl LocalDb {
     /// Opens SQLite at `sqlite_path`, enables WAL + foreign keys + busy timeout,
-    /// and applies migrations `0001..0004` idempotently.
+    /// and applies migrations `0001..0005` idempotently.
     pub fn open(sqlite_path: &str) -> Result<Self> {
         let trimmed = sqlite_path.trim();
         let target = if trimmed.is_empty() {
@@ -76,6 +78,30 @@ impl LocalDb {
         ] {
             conn.execute_batch(sql)
                 .with_context(|| format!("failed to apply migration {name}"))?;
+        }
+
+        let has_abstention_accuracy = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(model_versions)")
+                .context("failed to inspect model_versions columns")?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .context("failed to query model_versions table_info")?;
+            let mut found = false;
+            for col in cols {
+                if col.context("failed to decode model_versions column name")?
+                    == "abstention_accuracy"
+                {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+
+        if !has_abstention_accuracy {
+            conn.execute_batch(MIGRATION_0005)
+                .context("failed to apply migration 0005_m3_flywheel_registry.sql")?;
         }
 
         Ok(Self {

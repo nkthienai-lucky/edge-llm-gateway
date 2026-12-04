@@ -2,10 +2,12 @@ import {
   deleteVectorizeIdsInChunks,
   handleAdminCachePurge,
 } from "./admin-cache";
+import { handleAdminFlywheel } from "./admin-flywheel";
 import { handleAdminKeys } from "./admin-keys";
 import {
   handleAdminExperiments,
   handleAdminPrompts,
+  handlePatchAdminPrompt,
 } from "./admin-prompts";
 import { verifyAdminAuth, verifyVirtualKey } from "./auth";
 import {
@@ -136,11 +138,39 @@ export default {
           return withRequestId(res, requestId);
         }
 
+        if (pathname.startsWith("/admin/prompts/")) {
+          const promptId = pathname.slice("/admin/prompts/".length);
+          if (!promptId || promptId.includes("/")) {
+            throw new GatewayError(404, "not_found", "Route not found.");
+          }
+          if (req.method !== "PATCH") {
+            throw new GatewayError(
+              405,
+              "method_not_allowed",
+              `Method ${req.method} is not allowed on /admin/prompts/:id.`,
+            );
+          }
+          const res = await handlePatchAdminPrompt(req, env, promptId);
+          return withRequestId(res, requestId);
+        }
+
         if (
           pathname === "/admin/experiments" ||
           pathname.startsWith("/admin/experiments/")
         ) {
           const res = await handleAdminExperiments(req, env, url, pathname);
+          return withRequestId(res, requestId);
+        }
+
+        if (
+          pathname === "/admin/flywheel/samples" ||
+          pathname.startsWith("/admin/flywheel/samples/") ||
+          pathname === "/admin/flywheel/export" ||
+          pathname === "/admin/feedback" ||
+          pathname === "/admin/models" ||
+          pathname.startsWith("/admin/models/")
+        ) {
+          const res = await handleAdminFlywheel(req, env, ctx, url, pathname);
           return withRequestId(res, requestId);
         }
 
@@ -231,6 +261,7 @@ export default {
   ): Promise<void> {
     const nowSec = Math.floor(Date.now() / 1000);
     const retentionCutoffSec = nowSec - 7 * 86400;
+    const flywheelRetentionCutoffSec = nowSec - 14 * 86400;
     const todayUtc = new Date(nowSec * 1000).toISOString().slice(0, 10);
 
     // Purge expired L2 Vectorize entries + over-50k LRU rows before deleting
@@ -287,6 +318,24 @@ export default {
       env.DB.prepare(
         "UPDATE provider_health SET daily_requests = 0, daily_tokens = 0, quota_day = ?1, updated_at = ?2 WHERE quota_day < ?1",
       ).bind(todayUtc, nowSec),
+      env.DB.prepare(
+        `DELETE FROM flywheel_samples
+         WHERE rowid IN (
+           SELECT rowid FROM flywheel_samples
+           WHERE (schema_valid = 0 OR (judge_score IS NOT NULL AND judge_score < 0.85))
+             AND created_at < ?1
+           LIMIT 5000
+         )`,
+      ).bind(flywheelRetentionCutoffSec),
+      env.DB.prepare(
+        `DELETE FROM flywheel_samples
+         WHERE rowid IN (
+           SELECT rowid FROM flywheel_samples
+           WHERE split = 'unassigned'
+           ORDER BY created_at ASC, id ASC
+           LIMIT MIN(5000, MAX(0, (SELECT COUNT(*) FROM flywheel_samples WHERE split = 'unassigned') - 20000))
+         )`,
+      ),
     ];
 
     // Chunk IN (...) binds to stay under D1's per-statement parameter limit.

@@ -21,6 +21,7 @@ export interface TelemetryRecord {
   modelUsed: string;
   promptRef: string | null;
   experimentRef: string | null;
+  sessionId?: string | null;
   cacheStatus: CacheStatus;
   statusCode: number;
   errorCode: string | null;

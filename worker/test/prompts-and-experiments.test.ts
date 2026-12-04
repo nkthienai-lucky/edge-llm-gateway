@@ -1114,7 +1114,7 @@ describe("Task 4: Prompt Registry, A/B & Canary Experiments & Runtime Resolution
           messages: [{ role: "user", content: "Commercial-safe canary L1 check" }],
         }),
       }),
-      { NVIDIA_NIM_API_KEY: "nv_test_key" },
+      { NVIDIA_NIM_API_KEY: "nv_test_key", GEMINI_API_KEY: "" },
     );
     expect(nimStandardRes.status).toBe(200);
     expect(nimStandardRes.headers.get("X-GW-Cache-Status")).toBe("MISS");
@@ -1136,7 +1136,7 @@ describe("Task 4: Prompt Registry, A/B & Canary Experiments & Runtime Resolution
           messages: [{ role: "user", content: "Commercial-safe canary L1 check" }],
         }),
       }),
-      { NVIDIA_NIM_API_KEY: "nv_test_key" },
+      { NVIDIA_NIM_API_KEY: "nv_test_key", GEMINI_API_KEY: "" },
     );
     expect(nimCommercialSafeRes.status).toBe(200);
     expect(nimCommercialSafeRes.headers.get("X-GW-Cache-Status")).toBe("MISS");
@@ -1158,7 +1158,7 @@ describe("Task 4: Prompt Registry, A/B & Canary Experiments & Runtime Resolution
           messages: [{ role: "user", content: "Commercial-safe canary L1 check" }],
         }),
       }),
-      { NVIDIA_NIM_API_KEY: "nv_test_key" },
+      { NVIDIA_NIM_API_KEY: "nv_test_key", GEMINI_API_KEY: "" },
     );
     expect(nimCommercialSafeHitRes.status).toBe(200);
     expect(nimCommercialSafeHitRes.headers.get("X-GW-Cache-Status")).toBe("HIT-L1");
@@ -1225,6 +1225,7 @@ describe("Task 4: Prompt Registry, A/B & Canary Experiments & Runtime Resolution
           messages: [{ role: "user", content: "Open circuit canary isolation" }],
         }),
       }),
+      { GEMINI_API_KEY: "" },
     );
     expect(openCircuitRes.status).toBe(200);
     expect(openCircuitRes.headers.get("X-GW-Cache-Status")).toBe("MISS");
@@ -1250,6 +1251,7 @@ describe("Task 4: Prompt Registry, A/B & Canary Experiments & Runtime Resolution
           messages: [{ role: "user", content: "Open circuit canary isolation" }],
         }),
       }),
+      { GEMINI_API_KEY: "" },
     );
     expect(closedCircuitRes.status).toBe(200);
     expect(closedCircuitRes.headers.get("X-GW-Cache-Status")).toBe("MISS");

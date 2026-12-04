@@ -5,6 +5,7 @@ import {
   utcDateYYYYMMDD,
 } from "./circuit-breaker";
 import { GatewayError } from "./errors";
+import { validateOutboundUrl } from "./providers";
 import { estimateInputTokens } from "./ratelimit";
 import type {
   AuthContext,
@@ -40,6 +41,14 @@ const OPENAI_ROUTE_ALIASES: Record<string, RouteMode> = {
 
 const GROQ_TPM_GUARD_MAX_TOKENS = 6000;
 const SMART_LONG_CONTEXT_THRESHOLD = 4000;
+export const MODAL_WARM_CACHE_TTL_MS = 30_000;
+const MODAL_HEALTH_PREWARM_TIMEOUT_MS = 1_500;
+
+let modalWarmCache: { warmUntilMs: number; url: string } | null = null;
+
+export function clearModalWarmCacheForTest(): void {
+  modalWarmCache = null;
+}
 
 export const SOFT_DAILY_CAPS: Record<ProviderId, number> = {
   groq: 900,
@@ -133,6 +142,89 @@ function nonEmpty(value: string | undefined | null): string | null {
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
 }
+
+function normalizeModalBaseUrl(env: Env): string | null {
+  const base = nonEmpty(env.MODAL_VLLM_BASE_URL);
+  return base ? base.replace(/\/+$/, "") : null;
+}
+
+export function isModalPrewarmEnabled(env: Env): boolean {
+  return (
+    normalizeModalBaseUrl(env) !== null &&
+    env.MODAL_HEALTH_PREWARM?.trim().toLowerCase() === "true"
+  );
+}
+
+export function isModalWarm(env: Env, nowMs = Date.now()): boolean {
+  const baseUrl = normalizeModalBaseUrl(env);
+  if (!baseUrl || !modalWarmCache) {
+    return false;
+  }
+  return modalWarmCache.url === baseUrl && nowMs < modalWarmCache.warmUntilMs;
+}
+
+/**
+ * Non-blocking Modal `/health` prewarm intended for `ctx.waitUntil(...)`.
+ * Validates `${baseUrl}/health` with `validateOutboundUrl`, attaches optional
+ * `Authorization: Bearer ${env.MODAL_VLLM_AUTH_TOKEN}`, passes `redirect: "error"`,
+ * enforces a 1500ms timeout, cancels the body cleanly, and caches warm state for 30s on HTTP 200.
+ */
+export async function prewarmModalHealthWaitUntil(env: Env): Promise<boolean> {
+  if (!isModalPrewarmEnabled(env)) {
+    return false;
+  }
+  const baseUrl = normalizeModalBaseUrl(env);
+  if (!baseUrl) {
+    return false;
+  }
+  if (isModalWarm(env)) {
+    return true;
+  }
+
+  let healthUrl: string;
+  try {
+    healthUrl = validateOutboundUrl(`${baseUrl}/health`).toString();
+  } catch {
+    return false;
+  }
+
+  const headers: Record<string, string> = {};
+  const token = nonEmpty(env.MODAL_VLLM_AUTH_TOKEN);
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(),
+    MODAL_HEALTH_PREWARM_TIMEOUT_MS,
+  );
+  try {
+    const res = await fetch(healthUrl, {
+      method: "GET",
+      headers,
+      redirect: "error",
+      signal: controller.signal,
+    });
+    if (res.body) {
+      await res.body.cancel().catch(() => {});
+    }
+    if (res.status === 200) {
+      modalWarmCache = {
+        warmUntilMs: Date.now() + MODAL_WARM_CACHE_TTL_MS,
+        url: baseUrl,
+      };
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export const prewarmModalHealth = prewarmModalHealthWaitUntil;
 
 function isProviderId(value: string): value is ProviderId {
   return (ALL_PROVIDER_IDS as readonly string[]).includes(value);
@@ -547,7 +639,16 @@ export function selectCandidates(
         ts,
         today,
       );
-      return students.concat(fallbacks);
+      const combined = students.concat(fallbacks);
+      if (isModalPrewarmEnabled(env) && !isModalWarm(env)) {
+        const withoutModal = combined.filter(
+          (candidate) => candidate.provider !== "modal-vllm",
+        );
+        if (withoutModal.length > 0) {
+          return withoutModal;
+        }
+      }
+      return combined;
     }
   }
 }

@@ -1,0 +1,304 @@
+"""Cloudflare Workers AI BYO-LoRA validator & uploader (0 ms cold-start student).
+
+Validates exported LoRA adapter directories against Cloudflare Workers AI
+BYO-LoRA constraints:
+  - Unquantized (``quantization == "none"`` or unset, no ``quantization_config``,
+    ``load_in_4bit``/``load_in_8bit`` falsy)
+  - Rank ``1 <= r <= 32``
+  - ``model_type`` in ``{"mistral", "gemma", "gemma2", "llama"}``
+  - Supported CF base model:
+      * ``@cf/mistral/mistral-7b-instruct-v0.2-lora``
+      * ``@cf/google/gemma-2b-it-lora``
+      * ``@cf/google/gemma-7b-it-lora``
+      * ``@cf/meta/llama-2-7b-chat-hf-lora``
+  - Non-empty ``adapter_model.safetensors`` and total directory size ``< 300 MB``
+
+Zero top-level third-party imports (``httpx`` is imported lazily only for live
+uploads) so ``--dry-run`` and offline unit tests run with stdlib only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+CF_BYO_LORA_MODEL_TYPES = frozenset({"mistral", "gemma", "gemma2", "llama"})
+CF_BYO_LORA_MAX_RANK = 32
+CF_BYO_LORA_MAX_BYTES = 300 * 1024 * 1024
+
+SUPPORTED_CF_BASE_MODELS: dict[str, frozenset[str]] = {
+    "@cf/mistral/mistral-7b-instruct-v0.2-lora": frozenset({"mistral"}),
+    "@cf/google/gemma-2b-it-lora": frozenset({"gemma", "gemma2"}),
+    "@cf/google/gemma-7b-it-lora": frozenset({"gemma", "gemma2"}),
+    "@cf/meta/llama-2-7b-chat-hf-lora": frozenset({"llama"}),
+}
+DEFAULT_CF_BASE_MODEL = "@cf/mistral/mistral-7b-instruct-v0.2-lora"
+CLOUDFLARE_API_BASE = "https://api.cloudflare.com/client/v4"
+
+
+def sha256_file(path: Path) -> str:
+    """Compute hex SHA-256 of a file using fixed-size streaming reads."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def validate_cf_byo_lora_adapter(
+    adapter_dir: Path | str,
+    base_model: str = DEFAULT_CF_BASE_MODEL,
+) -> dict[str, Any]:
+    """Validate an exported LoRA adapter directory and target Cloudflare base model."""
+    resolved_base = base_model.strip()
+    if resolved_base not in SUPPORTED_CF_BASE_MODELS:
+        raise ValueError(
+            f"Unsupported CF BYO-LoRA base model {resolved_base!r}; supported: "
+            f"{sorted(SUPPORTED_CF_BASE_MODELS)}"
+        )
+
+    root = Path(adapter_dir)
+    if not root.is_dir():
+        raise ValueError(f"Adapter directory does not exist: {root}")
+
+    config_path = root / "adapter_config.json"
+    if not config_path.is_file():
+        raise ValueError(f"Missing required adapter_config.json in {root}")
+
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in {config_path}: {exc}") from exc
+    if not isinstance(config, Mapping):
+        raise ValueError(f"{config_path} must contain a JSON object")
+
+    quant_val = config.get("quantization")
+    if quant_val is not None and str(quant_val).strip().lower() != "none":
+        raise ValueError(
+            f"CF BYO-LoRA requires unquantized adapter (quantization='none'), got {quant_val!r}"
+        )
+    if config.get("quantization_config") is not None:
+        raise ValueError("CF BYO-LoRA rejects adapters with quantization_config")
+    if config.get("load_in_4bit") or config.get("load_in_8bit"):
+        raise ValueError("CF BYO-LoRA rejects 4-bit/8-bit quantized adapters")
+
+    rank = config.get("r")
+    if isinstance(rank, bool) or not isinstance(rank, int) or not (1 <= rank <= CF_BYO_LORA_MAX_RANK):
+        raise ValueError(
+            f"CF BYO-LoRA requires integer LoRA rank 1 <= r <= {CF_BYO_LORA_MAX_RANK}, got {rank!r}"
+        )
+
+    raw_model_type = config.get("model_type")
+    if not isinstance(raw_model_type, str) or not raw_model_type.strip():
+        raise ValueError("adapter_config.json must specify 'model_type' for CF BYO-LoRA")
+    model_type = raw_model_type.strip().lower()
+    if model_type not in CF_BYO_LORA_MODEL_TYPES:
+        raise ValueError(
+            f"Unsupported CF BYO-LoRA model_type {model_type!r}; allowed: "
+            f"{sorted(CF_BYO_LORA_MODEL_TYPES)}"
+        )
+
+    allowed_types = SUPPORTED_CF_BASE_MODELS[resolved_base]
+    if model_type not in allowed_types:
+        raise ValueError(
+            f"Adapter model_type {model_type!r} is incompatible with CF base model "
+            f"{resolved_base!r} (expected {sorted(allowed_types)})"
+        )
+
+    weights_path = root / "adapter_model.safetensors"
+    if not weights_path.is_file():
+        raise ValueError(f"Missing required adapter_model.safetensors in {root}")
+    weights_size = weights_path.stat().st_size
+    if weights_size <= 0:
+        raise ValueError(f"adapter_model.safetensors in {root} must not be empty")
+
+    files_info: list[dict[str, Any]] = []
+    total_bytes = 0
+    for file_path in sorted(p for p in root.rglob("*") if p.is_file()):
+        size = file_path.stat().st_size
+        total_bytes += size
+        files_info.append(
+            {
+                "path": file_path.relative_to(root).as_posix(),
+                "bytes": size,
+            }
+        )
+
+    if total_bytes >= CF_BYO_LORA_MAX_BYTES:
+        raise ValueError(
+            f"CF BYO-LoRA adapter total size ({total_bytes} bytes) exceeds limit "
+            f"(< {CF_BYO_LORA_MAX_BYTES} bytes)"
+        )
+
+    weights_sha256 = sha256_file(weights_path)
+    return {
+        "valid": True,
+        "adapter_dir": str(root),
+        "base_model": resolved_base,
+        "model_type": model_type,
+        "r": rank,
+        "quantization": "none",
+        "adapter_safetensors_bytes": weights_size,
+        "adapter_safetensors_sha256": weights_sha256,
+        "total_bytes": total_bytes,
+        "files": files_info,
+    }
+
+
+def build_upload_manifest(
+    adapter_dir: Path | str,
+    base_model: str = DEFAULT_CF_BASE_MODEL,
+    name: str | None = None,
+    description: str = "",
+) -> dict[str, Any]:
+    """Validate adapter directory and build an upload manifest with SHA-256."""
+    validation = validate_cf_byo_lora_adapter(adapter_dir, base_model=base_model)
+    resolved_name = (name or Path(adapter_dir).name or "gw-student-lora").strip()
+    if not resolved_name:
+        raise ValueError("Finetune upload name must not be empty")
+
+    return {
+        **validation,
+        "name": resolved_name,
+        "description": description.strip(),
+        "model": validation["base_model"],
+    }
+
+
+def upload_cf_byo_lora(
+    adapter_dir: Path | str,
+    base_model: str = DEFAULT_CF_BASE_MODEL,
+    name: str | None = None,
+    description: str = "",
+    account_id: str | None = None,
+    api_token: str | None = None,
+    api_base: str = CLOUDFLARE_API_BASE,
+) -> dict[str, Any]:
+    """Validate and upload an unquantized LoRA adapter to Cloudflare Workers AI."""
+    manifest = build_upload_manifest(
+        adapter_dir=adapter_dir,
+        base_model=base_model,
+        name=name,
+        description=description,
+    )
+    resolved_account = (
+        account_id
+        or os.environ.get("CF_ACCOUNT_ID")
+        or os.environ.get("CLOUDFLARE_ACCOUNT_ID")
+        or ""
+    ).strip()
+    resolved_token = (
+        api_token
+        or os.environ.get("CF_API_TOKEN")
+        or os.environ.get("CLOUDFLARE_API_TOKEN")
+        or ""
+    ).strip()
+    if not resolved_account:
+        raise ValueError("Cloudflare account_id (or CF_ACCOUNT_ID) is required for live upload")
+    if not resolved_token:
+        raise ValueError("Cloudflare api_token (or CF_API_TOKEN) is required for live upload")
+
+    import httpx
+
+    root = Path(adapter_dir)
+    endpoint = f"{api_base.rstrip('/')}/accounts/{resolved_account}/ai/finetunes"
+    headers = {"Authorization": f"Bearer {resolved_token}"}
+    form_data = {
+        "model": manifest["base_model"],
+        "name": manifest["name"],
+        "description": manifest["description"],
+    }
+
+    with (
+        (root / "adapter_config.json").open("rb") as cfg_fp,
+        (root / "adapter_model.safetensors").open("rb") as weights_fp,
+        httpx.Client(timeout=120.0) as client,
+    ):
+        files = [
+            ("files", ("adapter_config.json", cfg_fp, "application/json")),
+            ("files", ("adapter_model.safetensors", weights_fp, "application/octet-stream")),
+        ]
+        response = client.post(endpoint, headers=headers, data=form_data, files=files)
+        response.raise_for_status()
+        body = response.json()
+
+    if not isinstance(body, Mapping) or not body.get("success"):
+        raise RuntimeError(f"Cloudflare BYO-LoRA upload failed: {body!r}")
+    result = body.get("result")
+    finetune_id = result.get("id") if isinstance(result, Mapping) else None
+    return {
+        "dry_run": False,
+        "finetune_id": finetune_id,
+        "endpoint": endpoint,
+        "manifest": manifest,
+        "response": body,
+    }
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Validate and upload a Cloudflare Workers AI BYO-LoRA adapter."
+    )
+    parser.add_argument("--adapter-dir", required=True, help="Directory with adapter_config.json & adapter_model.safetensors")
+    parser.add_argument(
+        "--base-model",
+        default=DEFAULT_CF_BASE_MODEL,
+        help=f"Cloudflare supported -lora base model (default: {DEFAULT_CF_BASE_MODEL})",
+    )
+    parser.add_argument("--name", default=None, help="Finetune adapter name in Cloudflare")
+    parser.add_argument("--description", default="", help="Optional finetune description")
+    parser.add_argument("--account-id", default=None, help="Cloudflare Account ID (or CF_ACCOUNT_ID env)")
+    parser.add_argument("--api-token", default=None, help="Cloudflare API Token (or CF_API_TOKEN env)")
+    parser.add_argument("--output", default=None, help="Optional JSON output path")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate adapter and print upload manifest + SHA-256 without network calls.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        if args.dry_run:
+            manifest = build_upload_manifest(
+                adapter_dir=args.adapter_dir,
+                base_model=args.base_model,
+                name=args.name,
+                description=args.description,
+            )
+            payload: dict[str, Any] = {"dry_run": True, **manifest}
+        else:
+            payload = upload_cf_byo_lora(
+                adapter_dir=args.adapter_dir,
+                base_model=args.base_model,
+                name=args.name,
+                description=args.description,
+                account_id=args.account_id,
+                api_token=args.api_token,
+            )
+    except (ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    rendered = json.dumps(payload, indent=2)
+    if args.output:
+        Path(args.output).write_text(rendered + "\n", encoding="utf-8")
+    print(rendered)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

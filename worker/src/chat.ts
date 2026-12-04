@@ -21,8 +21,11 @@ import {
 import { checkAndIncrementRateLimit, estimateInputTokens } from "./ratelimit";
 import {
   defaultModelForProvider,
+  isModalPrewarmEnabled,
+  isModalWarm,
   isProviderConfigured,
   isProviderEligible,
+  prewarmModalHealthWaitUntil,
   resolveRoutingContext,
   selectCandidates,
 } from "./router";
@@ -536,6 +539,13 @@ export async function executeChatPipeline(
   try {
     const effectiveHealthMap =
       healthMap ?? (await loadProviderHealth(env.DB, nowSec));
+    if (
+      routingCtx.routeMode !== "explicit" &&
+      isModalPrewarmEnabled(env) &&
+      !isModalWarm(env)
+    ) {
+      ctx.waitUntil(prewarmModalHealthWaitUntil(env).catch(() => false));
+    }
     let candidates = selectCandidates(
       routingCtx,
       effectiveHealthMap,

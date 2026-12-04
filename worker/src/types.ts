@@ -64,6 +64,7 @@ export interface Env {
   CEREBRAS_API_KEY?: string;
   MODAL_VLLM_BASE_URL?: string;
   MODAL_VLLM_AUTH_TOKEN?: string;
+  MODAL_HEALTH_PREWARM?: string;
   CUSTOM_OPENAI_BASE_URL?: string;
   CUSTOM_OPENAI_API_KEY?: string;
   CUSTOM_OPENAI_MODEL?: string;

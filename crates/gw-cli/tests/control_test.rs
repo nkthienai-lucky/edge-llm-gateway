@@ -646,42 +646,96 @@ async fn non_2xx_errors_are_scrubbed_with_scrub_pii_and_redirects_are_not_follow
 
 #[tokio::test]
 async fn mcp_smoke_fails_cleanly_when_tools_missing_or_is_error_true() {
-    let app = Router::new().route(
-        "/mcp",
-        post(|body: axum::body::Bytes| async move {
-            let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
-            let method = v.get("method").and_then(Value::as_str).unwrap_or("");
-            let id = v.get("id").cloned().unwrap_or(Value::Null);
-            match method {
-                "initialize" => (
-                    StatusCode::OK,
-                    axum::Json(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "protocolVersion": "2025-03-26",
-                            "capabilities": { "tools": {} },
-                            "serverInfo": { "name": "mock", "version": "0.1.0" }
-                        }
-                    })),
-                )
-                    .into_response(),
-                "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
-                "tools/list" => (
-                    StatusCode::OK,
-                    axum::Json(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "tools": [{ "name": "gateway_complete" }]
-                        }
-                    })),
-                )
-                    .into_response(),
-                _ => (StatusCode::BAD_REQUEST, "unexpected method").into_response(),
-            }
-        }),
-    );
+    let app = Router::new()
+        .route(
+            "/missing/mcp",
+            post(|body: axum::body::Bytes| async move {
+                let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+                let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = v.get("id").cloned().unwrap_or(Value::Null);
+                match method {
+                    "initialize" => (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "mock", "version": "0.1.0" }
+                            }
+                        })),
+                    )
+                        .into_response(),
+                    "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                    "tools/list" => (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [{ "name": "gateway_complete" }]
+                            }
+                        })),
+                    )
+                        .into_response(),
+                    _ => (StatusCode::BAD_REQUEST, "unexpected method").into_response(),
+                }
+            }),
+        )
+        .route(
+            "/is-error/mcp",
+            post(|body: axum::body::Bytes| async move {
+                let v: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+                let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = v.get("id").cloned().unwrap_or(Value::Null);
+                match method {
+                    "initialize" => (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "mock", "version": "0.1.0" }
+                            }
+                        })),
+                    )
+                        .into_response(),
+                    "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                    "tools/list" => (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [
+                                    { "name": "gateway_complete" },
+                                    { "name": "gateway_extract_json" },
+                                    { "name": "gateway_provider_status" },
+                                    { "name": "gateway_eval_prompt" }
+                                ]
+                            }
+                        })),
+                    )
+                        .into_response(),
+                    "tools/call" => (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "isError": true,
+                                "content": [{ "type": "text", "text": "provider status check failed" }]
+                            }
+                        })),
+                    )
+                        .into_response(),
+                    _ => (StatusCode::BAD_REQUEST, "unexpected method").into_response(),
+                }
+            }),
+        );
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -689,10 +743,31 @@ async fn mcp_smoke_fails_cleanly_when_tools_missing_or_is_error_true() {
         axum::serve(listener, app).await.unwrap();
     });
 
-    let outcome = run_mcp_smoke(&format!("http://{addr}"), "gw_live_test_secret_1234567890")
-        .await
-        .unwrap();
-    assert!(!outcome.success);
-    assert!(outcome.stderr.contains("missing required tool"));
-    assert!(!outcome.stderr.contains("gw_live_test_secret_1234567890"));
+    let missing_outcome = run_mcp_smoke(
+        &format!("http://{addr}/missing"),
+        "gw_live_test_secret_1234567890",
+    )
+    .await
+    .unwrap();
+    assert!(!missing_outcome.success);
+    assert!(missing_outcome.stderr.contains("missing required tool"));
+    assert!(
+        !missing_outcome
+            .stderr
+            .contains("gw_live_test_secret_1234567890")
+    );
+
+    let is_error_outcome = run_mcp_smoke(
+        &format!("http://{addr}/is-error"),
+        "gw_live_test_secret_1234567890",
+    )
+    .await
+    .unwrap();
+    assert!(!is_error_outcome.success);
+    assert!(is_error_outcome.stderr.contains("isError=true"));
+    assert!(
+        !is_error_outcome
+            .stderr
+            .contains("gw_live_test_secret_1234567890")
+    );
 }

@@ -4,6 +4,7 @@ import {
   waitOnExecutionContext,
 } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
+import { GatewayError } from "../src/errors";
 import worker from "../src/index";
 import {
   computeSchemaHash,
@@ -257,6 +258,17 @@ describe("Task 1: Edge JSON Schema validator & POST /v1/embeddings", () => {
     expect(hashA).not.toBe(nullHash);
     expect(hashA).toBe(hashB);
     expect(hashA).not.toBe(hashDiff);
+
+    let tooDeepNormSchema: Record<string, unknown> = { type: "string" };
+    for (let i = 0; i < 33; i += 1) {
+      tooDeepNormSchema = { next: tooDeepNormSchema };
+    }
+    await expect(computeSchemaHash(tooDeepNormSchema)).rejects.toMatchObject({
+      name: "GatewayError",
+      status: 400,
+      code: "invalid_request",
+      message: "JSON schema exceeds maximum normalization depth",
+    });
   });
 
   it("3. POST /v1/embeddings enforces auth/scopes/method/input, invokes Workers AI with fallback, normalizes OpenAI output, and fails closed when AI is unbound", async () => {
@@ -522,5 +534,60 @@ describe("Task 1: Edge JSON Schema validator & POST /v1/embeddings", () => {
     const errBody = (await r3.json()) as { error: { code: string } };
     expect(errBody.error.code).toBe("rate_limit_exceeded");
     expect(aiRun).toHaveBeenCalledTimes(2);
+  });
+
+  it("5. rejects unauthenticated GET /v1/embeddings with 401 and does not burn TPM or inflate hourly_rollups.sum_tokens on 502 all_providers_failed", async () => {
+    const unauthGet = await callWorker(
+      new Request("http://gateway.local/v1/embeddings", { method: "GET" }),
+    );
+    expect(unauthGet.status).toBe(401);
+
+    const failKey = await createVirtualKey({
+      name: "embed-fail-no-tpm",
+      scopes: ["embed"],
+      rpm_limit: 20,
+      rpd_limit: 500,
+    });
+
+    const beforeRollup = await env.DB.prepare(
+      `SELECT COALESCE(SUM(sum_tokens), 0) AS total_tokens,
+              COALESCE(SUM(error_count), 0) AS total_errors
+       FROM hourly_rollups`,
+    ).first<{ total_tokens: number; total_errors: number }>();
+
+    const aiFailBoth = vi.fn().mockRejectedValue(new Error("AI outage"));
+    const failRes = await callWorker(
+      new Request("http://gateway.local/v1/embeddings", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${failKey.raw_key}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          input: "This embedding request will fail with 502 and must not burn TPM tokens",
+        }),
+      }),
+      { AI: { run: aiFailBoth } as unknown as Ai },
+    );
+    expect(failRes.status).toBe(502);
+    const failJson = (await failRes.json()) as { error: { code: string } };
+    expect(failJson.error.code).toBe("all_providers_failed");
+
+    const tpmRows = await env.DB.prepare(
+      `SELECT COUNT(*) AS cnt
+       FROM rate_limit_windows
+       WHERE scope_key LIKE ?1 AND window_type = 'tpm'`,
+    )
+      .bind(`tpm:${failKey.id}:%`)
+      .first<{ cnt: number }>();
+    expect(tpmRows?.cnt).toBe(0);
+
+    const afterRollup = await env.DB.prepare(
+      `SELECT COALESCE(SUM(sum_tokens), 0) AS total_tokens,
+              COALESCE(SUM(error_count), 0) AS total_errors
+       FROM hourly_rollups`,
+    ).first<{ total_tokens: number; total_errors: number }>();
+    expect(afterRollup?.total_tokens).toBe(beforeRollup?.total_tokens ?? 0);
+    expect(afterRollup?.total_errors).toBe((beforeRollup?.total_errors ?? 0) + 1);
   });
 });

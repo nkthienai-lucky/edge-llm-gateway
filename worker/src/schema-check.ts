@@ -1,4 +1,7 @@
+import { GatewayError } from "./errors";
+
 const MAX_SCHEMA_DEPTH = 16;
+const MAX_SCHEMA_NORMALIZATION_DEPTH = 32;
 const TEXT_ENCODER = new TextEncoder();
 
 export interface SchemaValidationResult {
@@ -75,7 +78,14 @@ function deepEqual(a: unknown, b: unknown, depth = 0): boolean {
   return false;
 }
 
-function serializeDeterministicJson(value: unknown): string {
+function serializeDeterministicJson(value: unknown, depth = 0): string {
+  if (depth > MAX_SCHEMA_NORMALIZATION_DEPTH) {
+    throw new GatewayError(
+      400,
+      "invalid_request",
+      "JSON schema exceeds maximum normalization depth",
+    );
+  }
   if (value === null || value === undefined) {
     return "null";
   }
@@ -93,7 +103,7 @@ function serializeDeterministicJson(value: unknown): string {
   }
   if (Array.isArray(value)) {
     const parts = value.map((item) =>
-      item === undefined ? "null" : serializeDeterministicJson(item),
+      item === undefined ? "null" : serializeDeterministicJson(item, depth + 1),
     );
     return `[${parts.join(",")}]`;
   }
@@ -109,7 +119,7 @@ function serializeDeterministicJson(value: unknown): string {
     const keys = Array.from(normalized.keys()).sort(compareAscii);
     const entries = keys.map(
       (key) =>
-        `${JSON.stringify(key)}:${serializeDeterministicJson(normalized.get(key))}`,
+        `${JSON.stringify(key)}:${serializeDeterministicJson(normalized.get(key), depth + 1)}`,
     );
     return `{${entries.join(",")}}`;
   }

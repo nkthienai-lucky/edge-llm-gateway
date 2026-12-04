@@ -49,6 +49,7 @@ import type {
   ProviderCandidate,
   ProviderHealthRow,
   ProviderId,
+  ResolvedPrompt,
 } from "./types";
 
 const DEFAULT_MAX_REQUEST_BYTES = 65536;
@@ -175,6 +176,7 @@ export interface ChatPipelineOptions {
   experimentVariant?: string | null;
   promptDefaultRoute?: string;
   canaryOverrideCandidate?: ProviderCandidate;
+  onPromptResolved?: (prompt: ResolvedPrompt | null) => void;
 }
 
 function attachExperimentAndPromptHeaders(
@@ -219,6 +221,7 @@ export async function executeChatPipeline(
   await checkAndIncrementRateLimit(env.DB, auth, estTokens, nowSec);
 
   const resolved = await resolvePromptAndExperiment(req, rawBody, env, requestId);
+  pipelineOpts?.onPromptResolved?.(resolved.prompt);
   const effectiveBody = resolved.effectiveBody;
   const promptDefaultRoute =
     pipelineOpts?.promptDefaultRoute ?? resolved.prompt?.defaultRoute;

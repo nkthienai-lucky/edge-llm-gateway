@@ -219,7 +219,7 @@ export async function handleEmbeddings(
       errorCode,
       ttftMs: ok ? totalMs : null,
       totalMs,
-      promptTokens: estTokens,
+      promptTokens: ok ? estTokens : 0,
       completionTokens: 0,
       estimatedCostUsd: 0,
       ok,

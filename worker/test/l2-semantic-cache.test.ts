@@ -254,6 +254,12 @@ describe("Task 3: L2 Semantic Cache & /v1/chat/completions L1/L2 Integration", (
         tool_choice: "auto",
       }),
     ).toBeNull();
+    expect(
+      extractSingleTurnSemanticText({
+        messages: [{ role: "user", content: "Hay goi ham tra cuu thoi tiet Ha Noi ngay." }],
+        tool_choice: null,
+      }),
+    ).toBe("Hay goi ham tra cuu thoi tiet Ha Noi ngay.");
 
     // Cache control exact-only, bypass, ENABLE_SEMANTIC_CACHE=false, missing AI/VEC
     expect(isSemanticCacheEligible(singleUser, exactOnlyDecision, mockEnv)).toBe(false);

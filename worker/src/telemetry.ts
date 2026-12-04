@@ -169,6 +169,7 @@ export async function writeTelemetryNow(
   }
 
   if (
+    record.ok &&
     totalTokens > 0 &&
     record.provider !== "cache" &&
     record.provider !== "none"

@@ -977,4 +977,180 @@ describe("Task 5: Stateless MCP Streamable HTTP Endpoint (POST /mcp)", () => {
     expect(secondStatusBody.result.isError).toBe(true);
     expect(secondStatusBody.result.content[0].text).toContain("RPM");
   });
+
+  it("4. gateway_eval_prompt evaluates unversioned prompt_ab control and treatment against each selected variant's json_schema", async () => {
+    const { rawKey } = await createVirtualKey({
+      name: "mcp-prompt-ab-eval",
+      scopes: ["chat", "mcp"],
+      rpm_limit: 50,
+    });
+
+    const seedPrompt = async (body: Record<string, unknown>) => {
+      const res = await callWorker(
+        new Request("http://gateway.local/admin/prompts", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(body),
+        }),
+      );
+      expect(res.status).toBe(201);
+    };
+
+    // v1 (control) and v2 (treatment) have distinct json_schemas
+    await seedPrompt({
+      slug: "ab-eval-schema",
+      system_template: "Prompt V1 control",
+      default_route: "auto:fastest",
+      json_schema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["legacy_code"],
+        properties: { legacy_code: { type: "string" } },
+      },
+    });
+    await seedPrompt({
+      slug: "ab-eval-schema",
+      system_template: "Prompt V2 treatment",
+      default_route: "auto:fastest",
+      json_schema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["customer_name", "total_vnd"],
+        properties: {
+          customer_name: { type: "string" },
+          total_vnd: { type: "integer" },
+        },
+      },
+    });
+
+    // Activate prompt_ab with 0% traffic -> selects control (v1) even though latest is v2
+    const createAbRes = await callWorker(
+      new Request("http://gateway.local/admin/experiments", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          name: "MCP Eval Prompt AB",
+          kind: "prompt_ab",
+          control_ref: "ab-eval-schema@v1",
+          treatment_ref: "ab-eval-schema@v2",
+          traffic_pct: 0,
+          status: "active",
+        }),
+      }),
+    );
+    expect(createAbRes.status).toBe(201);
+    const abExp = (await createAbRes.json()) as { id: string };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      const bodyObj =
+        typeof init?.body === "string"
+          ? (JSON.parse(init.body) as {
+              messages?: Array<{ role: string; content: string }>;
+            })
+          : {};
+      const sysMsg =
+        bodyObj.messages?.find((m) => m.role === "system")?.content ?? "";
+      if (sysMsg.includes("Prompt V1 control")) {
+        return makeChatCompletionResponse(
+          JSON.stringify({ legacy_code: "ORD-101" }),
+        );
+      }
+      return makeChatCompletionResponse(
+        JSON.stringify({ customer_name: "Minh", total_vnd: 50000 }),
+      );
+    });
+
+    // Control (v1) must validate against v1's json_schema, NOT v2's
+    const controlRes = await callWorker(
+      mcpPostRequest(rawKey, {
+        jsonrpc: "2.0",
+        id: 401,
+        method: "tools/call",
+        params: {
+          name: "gateway_eval_prompt",
+          arguments: {
+            prompt_slug: "ab-eval-schema",
+            sample_input: "sample control input",
+          },
+        },
+      }),
+    );
+    expect(controlRes.status).toBe(200);
+    const controlBody = (await controlRes.json()) as {
+      result: {
+        isError: boolean;
+        structuredContent: {
+          prompt_ref: string;
+          schema_valid: boolean;
+          data: { legacy_code: string };
+          schema_error: string | null;
+        };
+      };
+    };
+    expect(controlBody.result.isError).toBe(false);
+    expect(controlBody.result.structuredContent.prompt_ref).toBe(
+      "ab-eval-schema@v1",
+    );
+    expect(controlBody.result.structuredContent.schema_valid).toBe(true);
+    expect(controlBody.result.structuredContent.schema_error).toBeNull();
+    expect(controlBody.result.structuredContent.data).toEqual({
+      legacy_code: "ORD-101",
+    });
+
+    // Flip traffic_pct to 100 -> treatment (v2) must validate against v2's json_schema
+    const patchRes = await callWorker(
+      new Request(`http://gateway.local/admin/experiments/${abExp.id}`, {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ traffic_pct: 100 }),
+      }),
+    );
+    expect(patchRes.status).toBe(200);
+
+    const treatmentRes = await callWorker(
+      mcpPostRequest(rawKey, {
+        jsonrpc: "2.0",
+        id: 402,
+        method: "tools/call",
+        params: {
+          name: "gateway_eval_prompt",
+          arguments: {
+            prompt_slug: "ab-eval-schema",
+            sample_input: "sample treatment input",
+          },
+        },
+      }),
+    );
+    expect(treatmentRes.status).toBe(200);
+    const treatmentBody = (await treatmentRes.json()) as {
+      result: {
+        isError: boolean;
+        structuredContent: {
+          prompt_ref: string;
+          schema_valid: boolean;
+          data: { customer_name: string; total_vnd: number };
+          schema_error: string | null;
+        };
+      };
+    };
+    expect(treatmentBody.result.isError).toBe(false);
+    expect(treatmentBody.result.structuredContent.prompt_ref).toBe(
+      "ab-eval-schema@v2",
+    );
+    expect(treatmentBody.result.structuredContent.schema_valid).toBe(true);
+    expect(treatmentBody.result.structuredContent.schema_error).toBeNull();
+    expect(treatmentBody.result.structuredContent.data).toEqual({
+      customer_name: "Minh",
+      total_vnd: 50000,
+    });
+  });
 });

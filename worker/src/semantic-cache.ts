@@ -151,7 +151,7 @@ export function extractSingleTurnSemanticText(
   if (Array.isArray(body.tools) && body.tools.length > 0) {
     return null;
   }
-  if (body.tool_choice !== undefined) {
+  if (body.tool_choice !== undefined && body.tool_choice !== null) {
     return null;
   }
   if (!Array.isArray(body.messages) || body.messages.length === 0) {

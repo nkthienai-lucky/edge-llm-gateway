@@ -297,6 +297,7 @@ async function runChatTool(
   ctx: ExecutionContext,
   auth: AuthContext,
   requestId: string,
+  onPromptResolved?: (prompt: ResolvedPrompt | null) => void,
 ): Promise<{
   text: string;
   provider: string;
@@ -313,6 +314,7 @@ async function runChatTool(
     ctx,
     auth,
     requestId,
+    onPromptResolved ? { onPromptResolved } : undefined,
   );
   const parsed = (await res.json()) as Record<string, unknown>;
 
@@ -579,7 +581,6 @@ async function handleToolEvalPrompt(
   const expectedSchema = isPlainObject(args.expected_schema)
     ? args.expected_schema
     : null;
-  const effectiveSchema = expectedSchema ?? loaded.jsonSchema;
 
   const { req: syntheticReq } = buildSyntheticRequest(req, {
     promptSpec,
@@ -603,6 +604,7 @@ async function handleToolEvalPrompt(
       : {}),
   };
 
+  const promptHolder: { resolved: ResolvedPrompt | null } = { resolved: null };
   const out = await runChatTool(
     syntheticReq,
     chatBody,
@@ -610,7 +612,15 @@ async function handleToolEvalPrompt(
     ctx,
     auth,
     requestId,
+    (prompt) => {
+      promptHolder.resolved = prompt;
+    },
   );
+  const effectiveSchema =
+    expectedSchema ??
+    (promptHolder.resolved !== null
+      ? promptHolder.resolved.jsonSchema
+      : loaded.jsonSchema);
   const checked = validateJsonOutput(out.text, effectiveSchema);
   const payload = {
     prompt_ref: out.promptVersion ?? loaded.promptRef,

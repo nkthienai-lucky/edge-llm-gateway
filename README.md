@@ -47,9 +47,9 @@ flowchart LR
 
 ---
 
-## Cấu trúc Repository (M1 Implemented; M2–M4 Planned)
+## Cấu trúc Repository (M1–M2 Implemented; M3–M4 Planned)
 
-> **Trạng thái hiện tại:** **M1 — Core Edge Gateway** đã hoàn tất và kiểm chứng offline (`worker/`, `crates/gw-core`, `crates/gw-cli`, `test-vectors/`). Các thành phần M2–M4 (`crates/gw-local`, `ui/`, `training/`, `eval/`, `ops/`, `.github/workflows/`) đang ở trạng thái planned theo lộ trình bên dưới.
+> **Trạng thái hiện tại:** **M1 — Core Edge Gateway** và **M2 — 2-Tier Cache, Prompt Registry/A-B, Stateless MCP & Local `gw-local`** đã hoàn tất (`worker/`, `crates/gw-core`, `crates/gw-cli`, `crates/gw-local`, `test-vectors/`). Các thành phần M3–M4 (`ui/`, `training/`, `eval/`, `ops/`, `.github/workflows/`) đang ở trạng thái planned theo lộ trình bên dưới.
 
 ```text
 edge-llm-gateway/
@@ -58,7 +58,7 @@ edge-llm-gateway/
 ├── LESSONS.md
 ├── .env.example
 ├── .gitignore
-├── Cargo.toml                           # [M1] Rust workspace (gw-core, gw-cli)
+├── Cargo.toml                           # [M1-M2] Rust workspace (gw-core, gw-cli, gw-local)
 ├── docs/                                # Tài liệu chuẩn production (Phase 0 — ĐÃ CÓ)
 │   ├── 01-PRD-AND-SCOPE.md
 │   ├── 02-ARCHITECTURE.md
@@ -71,17 +71,53 @@ edge-llm-gateway/
 │   ├── 09-MODEL-AND-HARDWARE-RESEARCH.md
 │   └── adr/                             # Architecture Decision Records (ADR-001..006)
 ├── test-vectors/                        # [M1] Shared cross-language canonical SHA-256 vectors (ĐÃ CÓ)
-├── worker/                              # [M1] Edge Hot Path (TypeScript / Cloudflare Workers — ĐÃ CÓ)
-├── crates/                              # [M1-M3] Rust Workspace (rustls)
+├── worker/                              # [M1-M2] Edge Hot Path (TypeScript / Cloudflare Workers — ĐÃ CÓ)
+│   ├── migrations/                      #   D1 SQLite migrations (0001..0004)
+│   └── src/
+│       ├── index.ts                     #   Entrypoint, fail-closed auth gates, scheduled() cron
+│       ├── auth.ts / admin-keys.ts      #   HMAC-SHA256 Virtual Keys & /admin/keys CRUD
+│       ├── ratelimit.ts                 #   Atomic D1 RPM/RPD/TPM/shadow rate limiting
+│       ├── router.ts / providers.ts     #   Late-2026 Smart Router & upstream adapters
+│       ├── circuit-breaker.ts           #   Atomic D1 provider_health & monotonic OPEN cooldowns
+│       ├── chat.ts / stream.ts          #   /v1/chat/completions, SSE pass-through, /admin/overview, /admin/logs
+│       ├── canonical.ts / errors.ts     #   NFC/JSON canonical SHA-256 & standard error envelope
+│       ├── telemetry.ts / types.ts      #   ctx.waitUntil D1 rollups & shared TypeScript types
+│       ├── schema-check.ts              #   [M2] JSON Schema draft validator for structured outputs
+│       ├── embeddings.ts                #   [M2] POST /v1/embeddings (@cf/qwen/qwen3-embedding-0.6b 1024d)
+│       ├── cache.ts / semantic-cache.ts #   [M2] L1 Exact Cache (D1/Upstash) + L2 Vectorize Semantic Cache
+│       ├── prompts.ts / experiments.ts  #   [M2] Prompt Registry lookup, X-GW-Prompt & deterministic A/B/Canary
+│       ├── admin-prompts.ts             #   [M2] /admin/prompts & /admin/experiments* management
+│       ├── admin-cache.ts               #   [M2] POST /admin/cache/purge & chunked Vectorize purge
+│       └── mcp.ts                       #   [M2] Stateless Streamable HTTP JSON-RPC 2.0 POST /mcp
+├── crates/                              # [M1-M3] Rust Workspace (pure rustls, zero openssl-sys)
 │   ├── gw-core/                         #   [M1] Canonical NFC/JSON hash, VN-safe PII scrub (ĐÃ CÓ)
-│   ├── gw-cli/                          #   [M1] health, key create, burst-test CLI (ĐÃ CÓ)
-│   └── gw-local/                        #   [M2 Planned] Local native Axum server (Ollama / llama-server / mock)
+│   ├── gw-cli/                          #   [M1-M2] health, key create, prompt push/list, cache purge, mcp-smoke, burst-test (ĐÃ CÓ)
+│   └── gw-local/                        #   [M2] Local native Axum server (SQLite + Ollama/llama-server/mock) (ĐÃ CÓ)
 ├── ui/                                  # [M3 Planned] Admin Console (React + Vite + TypeScript)
 ├── training/                            # [M3 Planned] QLoRA/BF16-LoRA/DPO + NVFP4/GGUF/AWQ + Modal vLLM
 ├── eval/                                # [M2-M3 Planned] Frozen Vietnamese/bilingual JSON & Tool datasets
 ├── ops/                                 # [M3-M4 Planned] Grafana dashboard JSON, alerts, k6 scripts
 └── .github/workflows/                   # [M4 Planned] CI/CD + Eval Regression Gate
 ```
+
+### API Endpoints & `gw-cli` Commands (M1 + M2)
+
+- **Data Plane (`/v1/*` & `/mcp`, yêu cầu Virtual Key + atomic rate limit):**
+  - `GET /health` — Kiểm tra trạng thái gateway (`200 { status: "ok" }`, không cần key).
+  - `GET /v1/models` — Danh sách model khả dụng và trạng thái health.
+  - `POST /v1/chat/completions` — OpenAI-compatible chat/SSE streaming, 2-tier L1/L2 cache, `X-GW-Prompt` / `X-GW-Experiment` A/B & Canary, `json_schema` validation.
+  - `POST /v1/embeddings` — OpenAI-compatible embeddings qua Workers AI `@cf/qwen/qwen3-embedding-0.6b` (`1024d`, fallback `@cf/baai/bge-m3`).
+  - `POST /mcp` — Stateless Streamable HTTP MCP (JSON-RPC 2.0: `initialize`, `tools/list`, `tools/call` với `gateway_complete`, `gateway_extract_json`, `gateway_provider_status`, `gateway_eval_prompt`; `GET /sse` trả `410 Gone`).
+- **Control Plane (`/admin/*`, yêu cầu `ADMIN_TOKEN`):**
+  - `GET / POST /admin/keys`, `DELETE /admin/keys/:id` — Quản lý Virtual Keys.
+  - `GET /admin/overview`, `GET /admin/logs` — Thống kê tổng quan & log gần nhất.
+  - `GET / POST /admin/prompts` — Đăng ký & liệt kê Prompt Registry có version (`slug@vN`, optional `json_schema`, `default_route`).
+  - `GET / POST /admin/experiments`, `PATCH /admin/experiments/:id` — Quản lý experiment `prompt_ab`, `model_canary`, `model_shadow`.
+  - `POST /admin/cache/purge` — Xóa L1 `exact_cache` (D1/Upstash), tùy chọn `purge_vectorize` & `reset_circuit_breakers`.
+- **Rust CLI (`gw-cli`) & Local Server (`gw-local`):**
+  - Biến môi trường `gw-cli`: `GATEWAY_URL`, `GATEWAY_ADMIN_TOKEN`, `GATEWAY_API_KEY`.
+  - Lệnh `gw-cli`: `health`, `key create`, `prompt push`, `prompt list`, `cache purge`, `mcp-smoke`, `burst-test`.
+  - Server offline `gw-local`: chạy trên SQLite cục bộ + `llama-server` / Ollama hoặc `LOCAL_MOCK_UPSTREAM=true` (`LISTEN_ADDR`, `LOCAL_SQLITE_PATH`, `LOCAL_LLM_BASE_URL`, `LOCAL_LLM_MODEL`, `ADMIN_TOKEN`/`GATEWAY_ADMIN_TOKEN`, `KEY_PEPPER`, `INTERNAL_TOKEN`, `MAX_REQUEST_BYTES`).
 
 ---
 

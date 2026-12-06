@@ -116,6 +116,10 @@ pub enum Commands {
         require_provider: Option<String>,
         #[arg(long)]
         out_metrics: Option<PathBuf>,
+        #[arg(long, default_value_t = 0)]
+        delay_ms: u64,
+        #[arg(long, default_value_t = 0)]
+        max_retries: u32,
     },
     /// Register and promote distilled student models
     Model {
@@ -1713,6 +1717,8 @@ pub async fn execute_command(command: Commands) -> Result<CommandOutcome> {
             stream,
             require_provider,
             out_metrics,
+            delay_ms,
+            max_retries,
         } => {
             run_eval(&EvalConfig {
                 dataset,
@@ -1728,6 +1734,8 @@ pub async fn execute_command(command: Commands) -> Result<CommandOutcome> {
                 stream,
                 require_provider,
                 out_metrics,
+                delay_ms,
+                max_retries,
             })
             .await
         }

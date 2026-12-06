@@ -10,7 +10,6 @@ export const STRICT_PRIVACY_PLACEHOLDER = "[REDACTED_STRICT_PRIVACY]";
 const DEFAULT_LANGFUSE_BASE_URL = "https://cloud.langfuse.com";
 const EXPORT_TIMEOUT_MS = 5000;
 const MAX_LANGFUSE_BATCH_BYTES = 3_500_000;
-const MAX_MULTI_STATUS_READ_BYTES = 64 * 1024;
 const TEXT_ENCODER = new TextEncoder();
 const JWT_LIKE_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9._-]{8,}/;
 
@@ -180,76 +179,11 @@ function resolveValidatedUrl(rawUrl: string): string | null {
   }
 }
 
-async function consumeMultiStatusSafely(res: Response): Promise<void> {
-  if (!res.body) {
-    return;
-  }
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        break;
-      }
-      if (!value || value.byteLength === 0) {
-        continue;
-      }
-      const remaining = MAX_MULTI_STATUS_READ_BYTES - totalBytes;
-      if (remaining <= 0) {
-        await reader.cancel().catch(() => {});
-        break;
-      }
-      if (value.byteLength > remaining) {
-        chunks.push(value.slice(0, remaining));
-        totalBytes += remaining;
-        await reader.cancel().catch(() => {});
-        break;
-      }
-      chunks.push(value);
-      totalBytes += value.byteLength;
-    }
-  } catch {
-    await reader.cancel().catch(() => {});
-    return;
-  } finally {
-    try {
-      reader.releaseLock();
-    } catch {
-      // ignore if already released
-    }
-  }
-
-  if (totalBytes === 0) {
-    return;
-  }
-
-  const combined = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-
-  try {
-    const parsed = JSON.parse(new TextDecoder().decode(combined)) as unknown;
-    if (isPlainObject(parsed) && Array.isArray(parsed.errors) && parsed.errors.length > 0) {
-      console.warn(
-        `[llmops] Langfuse ingestion 207 partial errors: count=${parsed.errors.length}`,
-      );
-    }
-  } catch {
-    // Ignore malformed partial JSON in 207 body.
-  }
-}
-
 async function postJsonExport(
   validatedUrl: string,
   authHeader: string,
   bodyJson: string,
-  handle207: boolean,
+  extraHeaders?: Record<string, string>,
 ): Promise<void> {
   const controller = new AbortController();
   const timer = setTimeout(() => {
@@ -260,6 +194,7 @@ async function postJsonExport(
     const res = await fetch(validatedUrl, {
       method: "POST",
       headers: {
+        ...extraHeaders,
         Authorization: authHeader,
         "Content-Type": "application/json",
       },
@@ -267,11 +202,6 @@ async function postJsonExport(
       redirect: "error",
       signal: controller.signal,
     });
-
-    if (handle207 && res.status === 207) {
-      await consumeMultiStatusSafely(res);
-      return;
-    }
 
     if (!res.ok) {
       console.warn(
@@ -287,9 +217,46 @@ async function postJsonExport(
   }
 }
 
+interface OtlpTiming {
+  traceId: string;
+  spanId: string;
+  safeTotalMs: number;
+  startNano: string;
+  endNano: string;
+  ttftValue: number;
+}
+
+function computeOtlpTiming(record: TelemetryRecord): OtlpTiming {
+  const traceId = toOtlpTraceId(record.requestId);
+  const spanId = toOtlpSpanId(record.requestId);
+  const safeTotalMs = Number.isFinite(record.totalMs)
+    ? Math.max(0, Math.round(record.totalMs))
+    : 0;
+  const rawEndMs =
+    Number.isFinite(record.createdAtSec) && record.createdAtSec > 0
+      ? Math.floor(record.createdAtSec) * 1000 + safeTotalMs
+      : Date.now();
+  const endMs = Number.isSafeInteger(rawEndMs) ? rawEndMs : Date.now();
+  const startMs = Math.max(0, endMs - safeTotalMs);
+  const jitterUs = parseInt(traceId.slice(0, 4), 16) % 1000;
+  const microJitterNs = BigInt(Number.isFinite(jitterUs) ? jitterUs : 0) * 1_000n;
+  const startNano = (
+    BigInt(startMs) * 1_000_000n +
+    (safeTotalMs > 0 ? microJitterNs : 0n)
+  ).toString();
+  const endNano = (BigInt(endMs) * 1_000_000n + microJitterNs).toString();
+  const ttftValue =
+    record.ttftMs !== null && Number.isFinite(record.ttftMs)
+      ? Math.max(0, Math.round(record.ttftMs))
+      : 0;
+  return { traceId, spanId, safeTotalMs, startNano, endNano, ttftValue };
+}
+
 function getLangfuseConfig(env: Env): {
-  ingestionUrl: string;
+  otelTracesUrl: string;
+  scoresUrl: string;
   authHeader: string;
+  environment: string;
 } | null {
   const pub = nonEmptyEnv(env.LANGFUSE_PUBLIC_KEY);
   const sec = nonEmptyEnv(env.LANGFUSE_SECRET_KEY);
@@ -300,14 +267,17 @@ function getLangfuseConfig(env: Env): {
   const baseUrl = (
     nonEmptyEnv(env.LANGFUSE_BASE_URL) ?? DEFAULT_LANGFUSE_BASE_URL
   ).replace(/\/+$/, "");
-  const ingestionUrl = resolveValidatedUrl(`${baseUrl}/api/public/ingestion`);
-  if (!ingestionUrl) {
+  const otelTracesUrl = resolveValidatedUrl(`${baseUrl}/api/public/otel/v1/traces`);
+  const scoresUrl = resolveValidatedUrl(`${baseUrl}/api/public/scores`);
+  if (!otelTracesUrl || !scoresUrl) {
     return null;
   }
 
   return {
-    ingestionUrl,
+    otelTracesUrl,
+    scoresUrl,
     authHeader: toBasicAuth(pub, sec),
+    environment: nonEmptyEnv(env.ENVIRONMENT) ?? "production",
   };
 }
 
@@ -319,27 +289,49 @@ export function isLangfuseConfigured(env: Env): boolean {
   return getLangfuseConfig(env) !== null;
 }
 
-function serializeLangfuseBatchWithinLimit(
-  batch: Array<Record<string, unknown>>,
+type OtlpAttribute = {
+  key: string;
+  value: { stringValue: string } | { intValue: string };
+};
+
+function serializeLangfuseOtelWithinLimit(
+  span: Record<string, unknown>,
+  attributes: OtlpAttribute[],
 ): string {
-  let serialized = JSON.stringify({ batch });
+  const buildJson = (attrs: OtlpAttribute[]) =>
+    JSON.stringify({
+      resourceSpans: [
+        {
+          resource: otlpResource(),
+          scopeSpans: [
+            {
+              scope: { name: "edge-llm-gateway" },
+              spans: [{ ...span, attributes: attrs }],
+            },
+          ],
+        },
+      ],
+    });
+
+  const serialized = buildJson(attributes);
   if (TEXT_ENCODER.encode(serialized).byteLength < MAX_LANGFUSE_BATCH_BYTES) {
     return serialized;
   }
 
-  // Fallback shrink if unexpected oversized fields pushed batch over 3.5 MB.
-  const trimmedBatch = batch.map((evt) => {
-    const body = isPlainObject(evt.body) ? { ...evt.body } : {};
-    if (typeof body.input === "string") {
-      body.input = truncateChars(body.input, 512);
+  const trimmedAttrs = attributes.map((attr) => {
+    if (
+      (attr.key === "langfuse.observation.input" ||
+        attr.key === "langfuse.observation.output") &&
+      "stringValue" in attr.value
+    ) {
+      return {
+        key: attr.key,
+        value: { stringValue: truncateChars(attr.value.stringValue, 512) },
+      };
     }
-    if (typeof body.output === "string") {
-      body.output = truncateChars(body.output, 512);
-    }
-    return { ...evt, body };
+    return attr;
   });
-  serialized = JSON.stringify({ batch: trimmedBatch });
-  return serialized;
+  return buildJson(trimmedAttrs);
 }
 
 async function exportLangfuseTelemetry(
@@ -369,67 +361,104 @@ async function exportLangfuseTelemetry(
   const sanitizedInput = sanitizePreview(record.inputPreview, isStrict);
   const sanitizedOutput = sanitizePreview(record.outputPreview, isStrict);
 
-  const createdMs = Number.isFinite(record.createdAtSec)
-    ? Math.floor(record.createdAtSec) * 1000
-    : Date.now();
-  const timestampIso = new Date(createdMs).toISOString();
-  const totalTokens = Math.max(
-    0,
-    record.promptTokens + record.completionTokens,
-  );
+  const { traceId, spanId, startNano, endNano, ttftValue } =
+    computeOtlpTiming(record);
 
-  const traceBody: Record<string, unknown> = {
-    id: record.requestId,
-    name: "gateway.chat.completions",
-    userId: auth.tenantId,
-    input: sanitizedInput,
-    output: sanitizedOutput,
-    metadata: {
-      route: safeRoute,
-      cache: record.cacheStatus,
-      experiment: record.experimentRef,
-      provider: record.provider,
-    },
-  };
-  if (safeSessionId) {
-    traceBody.sessionId = safeSessionId;
-  }
-
-  const generationBody: Record<string, unknown> = {
-    id: crypto.randomUUID(),
-    traceId: record.requestId,
-    name: `${record.provider}:${safeModel}`,
-    model: safeModel,
-    input: sanitizedInput,
-    output: sanitizedOutput,
-    usage: {
-      promptTokens: record.promptTokens,
-      completionTokens: record.completionTokens,
-      totalTokens,
-    },
-  };
-
-  const batch = [
+  const attributes: OtlpAttribute[] = [
+    { key: "langfuse.observation.type", value: { stringValue: "generation" } },
     {
-      id: crypto.randomUUID(),
-      type: "TRACE_CREATE",
-      timestamp: timestampIso,
-      body: traceBody,
+      key: "langfuse.trace.name",
+      value: { stringValue: "gateway.chat.completions" },
+    },
+    { key: "langfuse.user.id", value: { stringValue: auth.tenantId } },
+    { key: "langfuse.environment", value: { stringValue: cfg.environment } },
+    { key: "langfuse.observation.model.name", value: { stringValue: safeModel } },
+    { key: "gen_ai.request.model", value: { stringValue: safeModel } },
+    {
+      key: "gen_ai.usage.input_tokens",
+      value: { intValue: String(record.promptTokens) },
     },
     {
-      id: crypto.randomUUID(),
-      type: "GENERATION_CREATE",
-      timestamp: timestampIso,
-      body: generationBody,
+      key: "gen_ai.usage.output_tokens",
+      value: { intValue: String(record.completionTokens) },
+    },
+    { key: "langfuse.trace.metadata.route", value: { stringValue: safeRoute } },
+    {
+      key: "langfuse.trace.metadata.provider",
+      value: { stringValue: record.provider },
+    },
+    {
+      key: "langfuse.trace.metadata.cache",
+      value: { stringValue: record.cacheStatus },
+    },
+    {
+      key: "langfuse.trace.metadata.request_id",
+      value: { stringValue: record.requestId },
+    },
+    {
+      key: "langfuse.observation.metadata.route",
+      value: { stringValue: safeRoute },
+    },
+    {
+      key: "langfuse.observation.metadata.provider",
+      value: { stringValue: record.provider },
+    },
+    {
+      key: "langfuse.observation.metadata.cache",
+      value: { stringValue: record.cacheStatus },
+    },
+    {
+      key: "langfuse.observation.metadata.ttft_ms",
+      value: { intValue: String(ttftValue) },
     },
   ];
+  if (safeSessionId) {
+    attributes.push({
+      key: "langfuse.session.id",
+      value: { stringValue: safeSessionId },
+    });
+  }
+  if (record.experimentRef) {
+    attributes.push({
+      key: "langfuse.trace.metadata.experiment",
+      value: { stringValue: record.experimentRef },
+    });
+  }
+  if (sanitizedInput !== null) {
+    attributes.push({
+      key: "langfuse.observation.input",
+      value: { stringValue: sanitizedInput },
+    });
+  }
+  if (sanitizedOutput !== null) {
+    attributes.push({
+      key: "langfuse.observation.output",
+      value: { stringValue: sanitizedOutput },
+    });
+  }
 
-  const payloadJson = serializeLangfuseBatchWithinLimit(batch);
-  await postJsonExport(cfg.ingestionUrl, cfg.authHeader, payloadJson, true);
+  const payloadJson = serializeLangfuseOtelWithinLimit(
+    {
+      traceId,
+      spanId,
+      name: `${record.provider}:${safeModel}`,
+      kind: 2,
+      startTimeUnixNano: startNano,
+      endTimeUnixNano: endNano,
+      status: {
+        code: record.ok ? 1 : 2,
+      },
+    },
+    attributes,
+  );
+
+  await postJsonExport(cfg.otelTracesUrl, cfg.authHeader, payloadJson, {
+    "x-langfuse-ingestion-version": "4",
+  });
 }
 
 /**
- * Asynchronously exports a Langfuse `SCORE_CREATE` event (`admin_feedback`)
+ * Asynchronously exports a Langfuse score (`admin_feedback`) to `/api/public/scores`
  * for `/admin/feedback` inside `ctx.waitUntil`. Complete no-op when Langfuse
  * credentials are unset or SSRF-invalid.
  */
@@ -459,26 +488,20 @@ export async function exportLangfuseScoreWaitUntil(
 
   const scoreBody: Record<string, unknown> = {
     id: crypto.randomUUID(),
-    traceId: input.requestId,
+    traceId: toOtlpTraceId(input.requestId),
     name: "admin_feedback",
     value: input.score,
+    environment: cfg.environment,
   };
   if (sanitizedComment !== null) {
     scoreBody.comment = sanitizedComment;
   }
 
-  const payloadJson = JSON.stringify({
-    batch: [
-      {
-        id: crypto.randomUUID(),
-        type: "SCORE_CREATE",
-        timestamp: new Date().toISOString(),
-        body: scoreBody,
-      },
-    ],
-  });
-
-  await postJsonExport(cfg.ingestionUrl, cfg.authHeader, payloadJson, true);
+  await postJsonExport(
+    cfg.scoresUrl,
+    cfg.authHeader,
+    JSON.stringify(scoreBody),
+  );
 }
 
 function fnv1aHex(input: string, seed: number, length: number): string {
@@ -578,28 +601,8 @@ async function exportGrafanaOtlpTelemetry(
   const sanitizedInput = sanitizePreview(record.inputPreview, isStrict);
   const sanitizedOutput = sanitizePreview(record.outputPreview, isStrict);
 
-  const traceId = toOtlpTraceId(record.requestId);
-  const spanId = toOtlpSpanId(record.requestId);
-  const safeTotalMs = Number.isFinite(record.totalMs)
-    ? Math.max(0, Math.round(record.totalMs))
-    : 0;
-  const rawEndMs =
-    Number.isFinite(record.createdAtSec) && record.createdAtSec > 0
-      ? Math.floor(record.createdAtSec) * 1000 + safeTotalMs
-      : Date.now();
-  const endMs = Number.isSafeInteger(rawEndMs) ? rawEndMs : Date.now();
-  const startMs = Math.max(0, endMs - safeTotalMs);
-  const jitterUs = parseInt(traceId.slice(0, 4), 16) % 1000;
-  const microJitterNs = BigInt(Number.isFinite(jitterUs) ? jitterUs : 0) * 1_000n;
-  const startNanoBig =
-    BigInt(startMs) * 1_000_000n + (safeTotalMs > 0 ? microJitterNs : 0n);
-  const endNanoBig = BigInt(endMs) * 1_000_000n + microJitterNs;
-  const startNano = startNanoBig.toString();
-  const endNano = endNanoBig.toString();
-  const ttftValue =
-    record.ttftMs !== null && Number.isFinite(record.ttftMs)
-      ? Math.max(0, Math.round(record.ttftMs))
-      : 0;
+  const { traceId, spanId, safeTotalMs, startNano, endNano, ttftValue } =
+    computeOtlpTiming(record);
 
   const commonAttributes = [
     { key: "gw.route", value: { stringValue: safeRoute } },
@@ -868,9 +871,9 @@ async function exportGrafanaOtlpTelemetry(
   });
 
   await Promise.allSettled([
-    postJsonExport(cfg.tracesUrl, cfg.authHeader, tracePayload, false),
-    postJsonExport(cfg.metricsUrl, cfg.authHeader, metricsPayload, false),
-    postJsonExport(cfg.logsUrl, cfg.authHeader, logsPayload, false),
+    postJsonExport(cfg.tracesUrl, cfg.authHeader, tracePayload),
+    postJsonExport(cfg.metricsUrl, cfg.authHeader, metricsPayload),
+    postJsonExport(cfg.logsUrl, cfg.authHeader, logsPayload),
   ]);
 }
 

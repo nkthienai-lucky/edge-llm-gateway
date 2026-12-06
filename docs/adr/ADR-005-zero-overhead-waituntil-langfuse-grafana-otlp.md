@@ -14,7 +14,7 @@ Việc self-host Langfuse v3 (yêu cầu ClickHouse + Redis + Postgres) hoặc P
 - Đẩy toàn bộ telemetry bất đồng bộ trong **`ctx.waitUntil(Promise.allSettled([...]))`** sau khi response đã stream xong (hoặc trả từ cache), đảm bảo **`0 ms` độ trễ cộng thêm cho người dùng**.
 - Ghi song song 3 đích (kích hoạt lũy tiến bằng secret):
   1. **Cloudflare D1 (`request_logs` + `hourly_rollups`)** — luôn bật, phục vụ Admin Console tích hợp.
-  2. **Langfuse Cloud Free** (`50k units/tháng`, `POST /api/public/ingestion`) — mặc định chỉ gửi các request `MISS` / `experiment` để tiết kiệm quota `50k/tháng`.
+  2. **Langfuse Cloud Free** (`50k units/tháng`, Langfuse v4 `POST /api/public/otel/v1/traces` kèm `x-langfuse-ingestion-version: 4` và `POST /api/public/scores` cho feedback; được nâng cấp từ v3 `/api/public/ingestion` sau khi Langfuse Cloud ngưng v3 vào 2026-11-16) — mặc định chỉ gửi các request `MISS` / `BYPASS` / `experiment` để tiết kiệm quota `50k/tháng`.
   3. **Grafana Cloud Free** (OTLP/HTTP JSON tới Tempo + Prometheus + Loki, nằm trong `50 GB` logs/traces & `10k` series/tháng).
 
 ## Alternatives Considered
@@ -23,4 +23,4 @@ Việc self-host Langfuse v3 (yêu cầu ClickHouse + Redis + Postgres) hoặc P
 
 ## Consequences
 - **Tích cực:** Đạt chuẩn LLMOps + SRE đầy đủ với `$0/tháng` và không làm chậm bất kỳ request nào của người dùng.
-- **Đánh đổi:** Khi triển khai cần viết client OTLP/HTTP JSON và Langfuse Batch Ingestion gọn nhẹ (có xử lý HTTP `207 Multi-Status` và giới hạn kích thước payload `< 3.5 MB`) thay vì cài SDK cồng kềnh.
+- **Đánh đổi:** Khi triển khai cần tự build payload OTLP/HTTP JSON gọn nhẹ tới cả Langfuse v4 (`/api/public/otel/v1/traces` + `/api/public/scores`) và Grafana Cloud (với giới hạn kích thước `< 3.5 MB` và fallback cắt bớt input/output) thay vì cài SDK OTel cồng kềnh.

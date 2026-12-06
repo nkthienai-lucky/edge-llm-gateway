@@ -23,49 +23,26 @@
 Request Done
    │
    ├──► 1. D1 `request_logs` + `hourly_rollups` (luôn bật, xem ngay trên Admin UI)
-   ├──► 2. Langfuse Cloud Free (`POST /api/public/ingestion`, tối đa 50k units/tháng)
-   └──► 3. Grafana Cloud Free (OTLP/HTTP JSON: `/otlp/v1/traces`, `/metrics`, `/logs`)
+   ├──► 2. Langfuse Cloud Free (`POST /api/public/otel/v1/traces` + `POST /api/public/scores`, tối đa 50k units/tháng)
+   └──► 3. Grafana Cloud Free (OTLP/HTTP JSON: `${GRAFANA_OTLP_ENDPOINT}/v1/traces`, `/v1/metrics`, `/v1/logs`)
 ```
 
 ### 2.1 Langfuse Cloud Free (`50,000 units/tháng`, giữ `30 ngày`)
-- **Endpoint:** `POST ${LANGFUSE_BASE_URL}/api/public/ingestion` (mặc định `https://cloud.langfuse.com/api/public/ingestion`)
+> **Lưu ý Cutover 2026-11-16:** Langfuse Cloud đã ngưng v3 `POST /api/public/ingestion` cho trace/observation (`HTTP 410 LANGFUSE_V3_API_REMOVED`). Gateway phát trực tiếp định dạng **Langfuse v4 OTLP** và đọc kiểm bằng `/api/public/v2/observations` & `/api/public/v3/scores`.
+
+- **Endpoints:**
+  - Traces & Generations: `POST ${LANGFUSE_BASE_URL}/api/public/otel/v1/traces` (mặc định `https://cloud.langfuse.com/api/public/otel/v1/traces`) kèm header **`x-langfuse-ingestion-version: 4`**.
+  - Scores (`POST /admin/feedback`): `POST ${LANGFUSE_BASE_URL}/api/public/scores` (`traceId` là `requestId` đã chuẩn hóa 32-hex OTLP khớp span OTLP).
 - **Auth:** `Authorization: Basic ${base64(LANGFUSE_PUBLIC_KEY + ":" + LANGFUSE_SECRET_KEY)}`
-- **Cấu trúc Batch (giữ tổng payload `< 3.5 MB`):**
-  ```json
-  {
-    "batch": [
-      {
-        "id": "<uuid>",
-        "type": "TRACE_CREATE",
-        "timestamp": "2026-12-03T10:30:00.000Z",
-        "body": {
-          "id": "<request_id>",
-          "name": "gateway.chat.completions",
-          "userId": "<tenant_id>",
-          "sessionId": "<X-GW-Session>",
-          "metadata": { "route": "auto:fastest", "cache": "MISS", "experiment": "..." }
-        }
-      },
-      {
-        "id": "<uuid>",
-        "type": "GENERATION_CREATE",
-        "timestamp": "2026-12-03T10:30:00.450Z",
-        "body": {
-          "id": "<gen_uuid>",
-          "traceId": "<request_id>",
-          "name": "<provider>:<model_used>",
-          "model": "<model_used>",
-          "input": "<redacted_if_strict_or_truncated_4kb>",
-          "output": "<redacted_or_truncated_4kb>",
-          "usage": { "promptTokens": 120, "completionTokens": 64, "totalTokens": 184 }
-        }
-      }
-    ]
-  }
-  ```
+- **Cấu trúc OTLP Root Generation Span (giữ tổng payload `< 3.5 MB`):**
+  - `resourceSpans[0].scopeSpans[0].spans[0]`: `traceId` (32-hex từ `requestId`), `spanId` (16-hex), `name: "<provider>:<model_used>"`, `status.code` (`1` ok / `2` error), kèm attributes:
+    - `langfuse.observation.type="generation"`, `langfuse.trace.name="gateway.chat.completions"`, `langfuse.user.id=<tenant_id>`, `langfuse.environment=<ENVIRONMENT>`, `langfuse.session.id=<X-GW-Session nếu hợp lệ & không chứa PII>`
+    - `langfuse.observation.model.name` & `gen_ai.request.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`
+    - `langfuse.observation.input` / `langfuse.observation.output` (đã scrub PII/API keys, hoặc `[REDACTED_STRICT_PRIVACY]` ở strict mode, cắt `<= 4096` ký tự — tự co xuống `512` nếu payload vượt `3.5 MB`)
+    - `langfuse.trace.metadata.{route,provider,cache,request_id,experiment}` & `langfuse.observation.metadata.{route,provider,cache,ttft_ms}`
 - **Xử lý lỗi & Tiết kiệm quota 50k units:**
   - Request `HIT-L1`/`HIT-L2` mặc định chỉ gửi metric về Grafana + D1 (không đốt `unit` Langfuse trừ khi bật `LANGFUSE_LOG_CACHE_HITS=true`).
-  - Xử lý đúng HTTP `207 Multi-Status`: ghi cảnh báo đếm phần tử lỗi mà không throw crash `waitUntil`.
+  - Lỗi HTTP non-2xx hoặc abort timeout `5s` chỉ log `[llmops] telemetry export failed: HTTP <status> on <pathname>`, tuyệt đối không làm sập request chính.
 
 ### 2.2 Grafana Cloud Free (OTLP/HTTP JSON — `14 ngày` retention)
 - **Endpoints:**
@@ -107,7 +84,7 @@ git push / PR
    ▼ [Nhánh `main` — sau khi Job 1..3 xanh]
    ├──► Job 4: Deploy Staging (`wrangler d1 migrations apply --env staging` + `wrangler deploy --env staging`)
    ├──► Job 5: Eval Regression, Burst, MCP & Load Gates
-   │      • Chạy `gw-cli eval --dataset eval/dev.jsonl --limit "$EVAL_LIMIT" --route auto:fastest --baseline eval/baseline.json --max-p95-multiplier 5.0 --stream` (`EVAL_LIMIT=20` khi push để bảo toàn free RPD; `64` mẫu khi `workflow_dispatch` `full_eval=true` hoặc promote production)
+   │      • Chạy `gw-cli eval --dataset eval/dev.jsonl --limit "$EVAL_LIMIT" --delay-ms "$EVAL_DELAY_MS" --max-retries "$EVAL_MAX_RETRIES" --route auto:fastest --baseline eval/baseline.json --max-p95-multiplier 5.0 --stream` (`EVAL_LIMIT=20, EVAL_DELAY_MS=0, EVAL_MAX_RETRIES=0` khi push; `64` mẫu, `--delay-ms 2500 --max-retries 2` khi `workflow_dispatch` `full_eval=true` hoặc promote production)
    │      • Chạy `gw-cli burst-test`, `gw-cli mcp-smoke`, và `gw-cli load-test --mode health-models` (bắt buộc qua bằng `STAGING_ADMIN_TOKEN` tạo key tạm + cleanup `if: always()`)
    │      ↳ CHẶN DEPLOY nếu `errors > 0`, `schema_pass_rate < 0.95`, `abstention_accuracy < 0.90`, `field_f1 < 0.90 * teacher_field_f1`, `p95_ttft_ms > 5.0 * baseline` (`6,000 ms`, tính cả RTT từ GitHub runner US + reasoning preamble), hoặc burst/mcp/load-test fail!
    └──► Job 6: Promote Production (`wrangler deploy --env production`) + tag release

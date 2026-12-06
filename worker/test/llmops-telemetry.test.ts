@@ -177,7 +177,7 @@ describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("1. sends Langfuse TRACE_CREATE + GENERATION_CREATE on MISS with Basic auth, sessionId, usage, redirect: error, PII scrubbing, and <= 4096 char truncation", async () => {
+  it("1. sends Langfuse v4 OTLP span on MISS with Basic auth, v4 header, sessionId, usage, redirect: error, PII scrubbing, and <= 4096 char truncation", async () => {
     const { rawKey } = await createVirtualKey();
     const captured: CapturedCall[] = [];
     const longFiller = "A".repeat(5000);
@@ -200,9 +200,7 @@ describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)
           bodyText,
           bodyJson: bodyText ? JSON.parse(bodyText) : null,
         });
-        return new Response(JSON.stringify({ successes: [{ id: "1" }], errors: [] }), {
-          status: 207,
-        });
+        return new Response("{}", { status: 200 });
       }
       return makeChatResponse(outputText, 42, 18);
     });
@@ -229,56 +227,50 @@ describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)
 
     expect(captured).toHaveLength(1);
     const call = captured[0];
-    expect(call.url).toBe("https://cloud.langfuse.com/api/public/ingestion");
+    expect(call.url).toBe("https://cloud.langfuse.com/api/public/otel/v1/traces");
     expect(call.method).toBe("POST");
     expect(call.redirect).toBe("error");
+    expect(call.headers["x-langfuse-ingestion-version"]).toBe("4");
     expect(call.headers.authorization).toBe(
       `Basic ${btoa(`${LANGFUSE_ENV.LANGFUSE_PUBLIC_KEY}:${LANGFUSE_ENV.LANGFUSE_SECRET_KEY}`)}`,
     );
     expect(new TextEncoder().encode(call.bodyText).byteLength).toBeLessThan(3_500_000);
 
     const payload = call.bodyJson as {
-      batch: Array<{
-        id: string;
-        type: string;
-        timestamp: string;
-        body: Record<string, unknown>;
+      resourceSpans: Array<{
+        scopeSpans: Array<{
+          spans: Array<{
+            traceId: string;
+            spanId: string;
+            name: string;
+            attributes: Array<{ key: string; value: { stringValue?: string; intValue?: string } }>;
+          }>;
+        }>;
       }>;
     };
-    expect(Array.isArray(payload.batch)).toBe(true);
-    expect(payload.batch).toHaveLength(2);
+    const span = payload.resourceSpans[0].scopeSpans[0].spans[0];
+    expect(span.traceId).toBe(requestId!.replace(/-/g, ""));
+    expect(span.name).toBe("groq:openai/gpt-oss-20b");
 
-    const traceEvt = payload.batch.find((e) => e.type === "TRACE_CREATE");
-    const genEvt = payload.batch.find((e) => e.type === "GENERATION_CREATE");
-    expect(traceEvt).toBeDefined();
-    expect(genEvt).toBeDefined();
+    const attrMap = new Map<string, string>();
+    for (const a of span.attributes) {
+      attrMap.set(a.key, a.value.stringValue ?? a.value.intValue ?? "");
+    }
+    expect(attrMap.get("langfuse.observation.type")).toBe("generation");
+    expect(attrMap.get("langfuse.trace.name")).toBe("gateway.chat.completions");
+    expect(attrMap.get("langfuse.user.id")).toBe("ten_default");
+    expect(attrMap.get("langfuse.session.id")).toBe("sess_langfuse_01");
+    expect(attrMap.get("langfuse.observation.model.name")).toBe("openai/gpt-oss-20b");
+    expect(attrMap.get("gen_ai.request.model")).toBe("openai/gpt-oss-20b");
+    expect(attrMap.get("gen_ai.usage.input_tokens")).toBe("42");
+    expect(attrMap.get("gen_ai.usage.output_tokens")).toBe("18");
+    expect(attrMap.get("langfuse.trace.metadata.route")).toBe("auto:fastest");
+    expect(attrMap.get("langfuse.trace.metadata.cache")).toBe("MISS");
+    expect(attrMap.get("langfuse.trace.metadata.provider")).toBe("groq");
+    expect(attrMap.get("langfuse.trace.metadata.request_id")).toBe(requestId);
 
-    expect(traceEvt!.body).toMatchObject({
-      id: requestId,
-      name: "gateway.chat.completions",
-      userId: "ten_default",
-      sessionId: "sess_langfuse_01",
-      metadata: {
-        route: "auto:fastest",
-        cache: "MISS",
-        experiment: null,
-        provider: "groq",
-      },
-    });
-
-    expect(genEvt!.body).toMatchObject({
-      traceId: requestId,
-      name: "groq:openai/gpt-oss-20b",
-      model: "openai/gpt-oss-20b",
-      usage: {
-        promptTokens: 42,
-        completionTokens: 18,
-        totalTokens: 60,
-      },
-    });
-
-    const genInput = String(genEvt!.body.input);
-    const genOutput = String(genEvt!.body.output);
+    const genInput = attrMap.get("langfuse.observation.input") ?? "";
+    const genOutput = attrMap.get("langfuse.observation.output") ?? "";
     expect(genInput.length).toBeLessThanOrEqual(4096);
     expect(genOutput.length).toBeLessThanOrEqual(4096);
     expect(genInput).not.toContain("alice@example.com");
@@ -293,7 +285,7 @@ describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)
     expect(genOutput).toContain("Bearer [REDACTED]");
   });
 
-  it("2. skips Langfuse on HIT-L1 by default, sends when LANGFUSE_LOG_CACHE_HITS='true', and handles HTTP 207 Multi-Status errors safely", async () => {
+  it("2. skips Langfuse on HIT-L1 by default, sends when LANGFUSE_LOG_CACHE_HITS='true', and handles HTTP 5xx telemetry errors safely", async () => {
     const { rawKey } = await createVirtualKey();
     const langfuseCalls: CapturedCall[] = [];
 
@@ -309,13 +301,7 @@ describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)
           bodyText,
           bodyJson: JSON.parse(bodyText),
         });
-        return new Response(
-          JSON.stringify({
-            successes: [],
-            errors: [{ id: "evt_1", status: 400, message: "partial failure" }],
-          }),
-          { status: 207, headers: { "Content-Type": "application/json" } },
-        );
+        return new Response("upstream busy", { status: 503 });
       }
       return makeChatResponse("cached answer");
     });
@@ -326,7 +312,7 @@ describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)
       messages: [{ role: "user", content: "cacheable prompt" }],
     });
 
-    // 1. MISS -> sends 1 Langfuse batch (receives 207 with partial error, does not throw)
+    // 1. MISS -> sends 1 Langfuse OTLP trace (receives 503, does not throw)
     const missRes = await callWorker(
       new Request("http://gateway.local/v1/chat/completions", {
         method: "POST",
@@ -352,7 +338,7 @@ describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)
     expect(hitSkipRes.res.headers.get("X-GW-Cache-Status")).toBe("HIT-L1");
     expect(langfuseCalls).toHaveLength(1);
 
-    // 3. HIT-L1 with LANGFUSE_LOG_CACHE_HITS="true" -> sends batch
+    // 3. HIT-L1 with LANGFUSE_LOG_CACHE_HITS="true" -> sends OTLP trace
     const hitSendRes = await callWorker(
       new Request("http://gateway.local/v1/chat/completions", {
         method: "POST",
@@ -366,10 +352,18 @@ describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)
     expect(langfuseCalls).toHaveLength(2);
 
     const hitPayload = langfuseCalls[1].bodyJson as {
-      batch: Array<{ type: string; body: Record<string, unknown> }>;
+      resourceSpans: Array<{
+        scopeSpans: Array<{
+          spans: Array<{
+            attributes: Array<{ key: string; value: { stringValue?: string } }>;
+          }>;
+        }>;
+      }>;
     };
-    const traceEvt = hitPayload.batch.find((e) => e.type === "TRACE_CREATE");
-    expect((traceEvt?.body.metadata as Record<string, unknown>)?.cache).toBe("HIT-L1");
+    const cacheAttr = hitPayload.resourceSpans[0].scopeSpans[0].spans[0].attributes.find(
+      (a) => a.key === "langfuse.trace.metadata.cache",
+    );
+    expect(cacheAttr?.value.stringValue).toBe("HIT-L1");
   });
 
   it("3. enforces strict privacy redaction ([REDACTED_STRICT_PRIVACY]) via header and tenant.privacy_mode, and blocks SSRF URLs safely", async () => {
@@ -441,10 +435,22 @@ describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)
       expect(lf.bodyText).not.toContain("Super secret medical diagnosis");
       expect(lf.bodyText).not.toContain("My secret SSN");
       expect(lf.bodyText).not.toContain("Tenant strict confidential input");
-      const batch = (lf.bodyJson as { batch: Array<{ type: string; body: Record<string, unknown> }> }).batch;
-      for (const evt of batch) {
-        expect(evt.body.input).toBe("[REDACTED_STRICT_PRIVACY]");
-        expect(evt.body.output).toBe("[REDACTED_STRICT_PRIVACY]");
+      const spans = (
+        lf.bodyJson as {
+          resourceSpans: Array<{
+            scopeSpans: Array<{
+              spans: Array<{
+                attributes: Array<{ key: string; value: { stringValue?: string } }>;
+              }>;
+            }>;
+          }>;
+        }
+      ).resourceSpans[0].scopeSpans[0].spans;
+      for (const span of spans) {
+        const inAttr = span.attributes.find((a) => a.key === "langfuse.observation.input");
+        const outAttr = span.attributes.find((a) => a.key === "langfuse.observation.output");
+        expect(inAttr?.value.stringValue).toBe("[REDACTED_STRICT_PRIVACY]");
+        expect(outAttr?.value.stringValue).toBe("[REDACTED_STRICT_PRIVACY]");
       }
     }
 
@@ -695,7 +701,7 @@ describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)
     );
   });
 
-  it("5. POST /admin/feedback emits async SCORE_CREATE to Langfuse via ctx.waitUntil with redacted comment <= 1000 chars", async () => {
+  it("5. POST /admin/feedback emits async score to Langfuse /api/public/scores via ctx.waitUntil with redacted comment <= 1000 chars", async () => {
     await env.DB.prepare(
       `INSERT INTO request_logs (
          id, tenant_id, api_key_id, route_mode, provider, model_used,
@@ -721,9 +727,7 @@ describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)
         bodyText,
         bodyJson: JSON.parse(bodyText),
       });
-      return new Response(JSON.stringify({ successes: [{ id: "1" }], errors: [] }), {
-        status: 207,
-      });
+      return new Response("{}", { status: 201 });
     });
 
     const longComment = `Good JSON for jane@example.com with sk-secret12345678 ${"x".repeat(1200)}`;
@@ -746,24 +750,21 @@ describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)
     expect(res.status).toBe(200);
     expect(langfuseCalls).toHaveLength(1);
     const call = langfuseCalls[0];
-    expect(call.url).toBe("https://cloud.langfuse.com/api/public/ingestion");
+    expect(call.url).toBe("https://cloud.langfuse.com/api/public/scores");
     expect(call.method).toBe("POST");
     expect(call.redirect).toBe("error");
     expect(call.headers.authorization).toBe(
       `Basic ${btoa(`${LANGFUSE_ENV.LANGFUSE_PUBLIC_KEY}:${LANGFUSE_ENV.LANGFUSE_SECRET_KEY}`)}`,
     );
 
-    const payload = call.bodyJson as {
-      batch: Array<{ type: string; body: Record<string, unknown> }>;
-    };
-    expect(payload.batch).toHaveLength(1);
-    expect(payload.batch[0].type).toBe("SCORE_CREATE");
-    expect(payload.batch[0].body).toMatchObject({
-      traceId: "req_fb_langfuse_1",
+    const scorePayload = call.bodyJson as Record<string, unknown>;
+    expect(typeof scorePayload.traceId).toBe("string");
+    expect(String(scorePayload.traceId)).toMatch(/^[0-9a-f]{32}$/);
+    expect(scorePayload).toMatchObject({
       name: "admin_feedback",
       value: 0.94,
     });
-    const sentComment = String(payload.batch[0].body.comment);
+    const sentComment = String(scorePayload.comment);
     expect(sentComment.length).toBeLessThanOrEqual(1000);
     expect(sentComment).not.toContain("jane@example.com");
     expect(sentComment).not.toContain("sk-secret12345678");
@@ -846,10 +847,18 @@ describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)
     expect(text).toContain("data: [DONE]");
     expect(langfuseCalls).toHaveLength(1);
     const payload = langfuseCalls[0].bodyJson as {
-      batch: Array<{ type: string; body: Record<string, unknown> }>;
+      resourceSpans: Array<{
+        scopeSpans: Array<{
+          spans: Array<{
+            attributes: Array<{ key: string; value: { stringValue?: string } }>;
+          }>;
+        }>;
+      }>;
     };
-    const genEvt = payload.batch.find((e) => e.type === "GENERATION_CREATE")!;
-    expect(String(genEvt.body.output).length).toBe(4096);
+    const outAttr = payload.resourceSpans[0].scopeSpans[0].spans[0].attributes.find(
+      (a) => a.key === "langfuse.observation.output",
+    );
+    expect(outAttr?.value.stringValue?.length).toBe(4096);
   });
 
   it("7. direct export helpers run cleanly under writeTelemetryNow Promise.allSettled without throwing on network errors", async () => {
@@ -1053,7 +1062,7 @@ describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)
 
     const strictLf = captured.find((c) => c.url.includes("langfuse.com"))!;
     expect(strictLf.bodyText).not.toContain("untrusted:route_pii");
-    expect(strictLf.bodyText).toContain('"route":"redacted"');
+    expect(strictLf.bodyText).toContain('"key":"langfuse.trace.metadata.route","value":{"stringValue":"redacted"}');
 
     const nanMetrics = captured.find((c) => c.url.endsWith("/v1/metrics"))!;
     expect(nanMetrics).toBeDefined();
@@ -1165,9 +1174,9 @@ describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)
       expect(c.bodyText).not.toContain("sess_");
     }
     const lfCall = captured.find((c) => c.url.includes("langfuse.com"))!;
-    expect(lfCall.bodyText).toContain('"sessionId":"redacted"');
-    expect(lfCall.bodyText).toContain('"model":"redacted"');
-    const traceCall = captured.find((c) => c.url.endsWith("/v1/traces"))!;
+    expect(lfCall.bodyText).toContain('"key":"langfuse.session.id","value":{"stringValue":"redacted"}');
+    expect(lfCall.bodyText).toContain('"key":"langfuse.observation.model.name","value":{"stringValue":"redacted"}');
+    const traceCall = captured.find((c) => c.url.includes("grafana.net") && c.url.endsWith("/v1/traces"))!;
     expect(traceCall.bodyText).toContain('"stringValue":"redacted"');
 
     // Emits gw_rate_limit_429_total on 429 in /v1/embeddings and /v1/models

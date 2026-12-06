@@ -47,9 +47,9 @@ flowchart LR
 
 ---
 
-## Cấu trúc Repository (M1–M6 Implemented)
+## Cấu trúc Repository (M1–M7 Implemented)
 
-> **Trạng thái hiện tại:** Các pha **M1–M6** (bao gồm M6: sinh `372` SFT / `372` DPO `0` leak, train `Qwen/Qwen3.5-4B` BF16 LoRA SFT + DPO `dpo_lr=2e-6` trên Modal L4, benchmark BF16 vs FP8 `delta_F1=0.0114`, deploy Modal `vLLM V1 + XGrammar` FP8, upload `Mistral-7B-v0.2` BYO-LoRA `6dbbf441-c2ac-476d-99e7-7ba0309bfaf7` lên Workers AI, và promote `mv-qwen35-4b-bf16-dpo-fp8-v1` lên **`active`** với `schema_pass_rate=95.5%`, `field_f1=0.863`, `tool_accuracy=100%`, `p95_ttft_ms=2338.82`) đã triển khai và kiểm chứng live trên Cloudflare Staging & Production; GitHub Environments sẵn sàng cho lần `git push` kích hoạt CI/CD.
+> **Trạng thái hiện tại:** Toàn bộ **M1–M7** đã hoàn thành và kiểm chứng live! Cụ thể: **M1–M5** CI/CD GitHub Actions push gate (`47669242616` PASS), `0` `exceededCpu`; **M6** chưng cất `372` SFT / `372` DPO `0` leak, Modal `L4` `Qwen/Qwen3.5-4B` BF16 LoRA SFT + DPO (`dpo_lr=2e-6`, `delta_F1=0.0114`), CF BYO-LoRA `6dbbf441-c2ac-476d-99e7-7ba0309bfaf7`, promote `mv-qwen35-4b-bf16-dpo-fp8-v1` lên **`active`** (`schema=95.5%`, `F1=0.863`, `p95_ttft_ms=2338.82`); và **M7** vá routing/schema + `--delay-ms`/`--max-retries` đạt **`64/64` (`schema=1.0`, `field_f1=0.9419`, `tool=1.0`, `abstain=1.0`, `errors=0`)** trên Staging, đồng thời kích hoạt live **Langfuse Cloud v4 OTLP + Scores API**, **Grafana Cloud Tempo/Loki/Mimir**, dashboard `15` panel (`edge-llm-gateway-llmops`) & `6` alert rules (`GW-01`..`GW-06`). *(Commit M7 đang giữ local chờ user xác nhận `git push` để kích hoạt lại `workflow_dispatch` `full_eval=true` trên GitHub).*
 
 ```text
 edge-llm-gateway/
@@ -58,7 +58,7 @@ edge-llm-gateway/
 ├── LESSONS.md
 ├── .env.example
 ├── .gitignore
-├── Cargo.toml                           # [M1-M6] Rust workspace (gw-core, gw-cli, gw-local)
+├── Cargo.toml                           # [M1-M7] Rust workspace (gw-core, gw-cli, gw-local)
 ├── docs/                                # Tài liệu chuẩn production & M5-M7 completion spec
 │   ├── 01-PRD-AND-SCOPE.md
 │   ├── 02-ARCHITECTURE.md
@@ -72,7 +72,7 @@ edge-llm-gateway/
 │   ├── 10-PRODUCTION-COMPLETION-SPEC.md # [M5-M7] Live CI/CD, Kaggle+Modal L4 Distillation, Langfuse/Grafana Spec
 │   └── adr/                             # Architecture Decision Records (ADR-001..006)
 ├── test-vectors/                        # [M1] Shared cross-language canonical SHA-256 vectors
-├── worker/                              # [M1-M6] Edge Hot Path (TypeScript / Cloudflare Workers + [assets])
+├── worker/                              # [M1-M7] Edge Hot Path (TypeScript / Cloudflare Workers + [assets])
 │   ├── migrations/                      #   D1 SQLite migrations (0001..0005)
 │   └── src/
 │       ├── index.ts                     #   Entrypoint, fail-closed auth gates, scheduled() cron, SPA asset routing
@@ -82,7 +82,7 @@ edge-llm-gateway/
 │       ├── circuit-breaker.ts           #   Atomic D1 provider_health & monotonic OPEN cooldowns
 │       ├── chat.ts / stream.ts          #   /v1/chat/completions, X-GW-Session, SSE + 401/402/403/408/429/5xx failover
 │       ├── canonical.ts / redact.ts     #   NFC/JSON canonical SHA-256 & unified PII/secret redaction
-│       ├── telemetry.ts / llmops.ts     #   ctx.waitUntil D1 rollups, Langfuse Batch Ingestion & Grafana OTLP HTTP/JSON
+│       ├── telemetry.ts / llmops.ts     #   ctx.waitUntil D1 rollups, Langfuse v4 OTLP & Scores API, and Grafana OTLP HTTP/JSON
 │       ├── schema-check.ts              #   [M2] JSON Schema draft validator for structured outputs
 │       ├── embeddings.ts                #   [M2] POST /v1/embeddings (@cf/qwen/qwen3-embedding-0.6b 1024d)
 │       ├── cache.ts / semantic-cache.ts #   [M2] L1 Exact Cache (D1/Upstash) + L2 Vectorize Semantic Cache
@@ -91,9 +91,9 @@ edge-llm-gateway/
 │       ├── admin-cache.ts               #   [M2] POST /admin/cache/purge & chunked Vectorize purge
 │       ├── admin-flywheel.ts            #   [M3] /admin/flywheel/*, /admin/feedback & /admin/models* promotion gate
 │       └── mcp.ts                       #   [M2] Stateless Streamable HTTP JSON-RPC 2.0 POST /mcp
-├── crates/                              # [M1-M6] Rust Workspace (pure rustls, zero openssl-sys)
+├── crates/                              # [M1-M7] Rust Workspace (pure rustls, zero openssl-sys)
 │   ├── gw-core/                         #   [M1] Canonical NFC/JSON hash, VN-safe PII scrub
-│   ├── gw-cli/                          #   [M1-M6] health, key, prompt, experiment, cache, mcp-smoke, burst-test, eval (--stream/--require-provider/no-store), flywheel, model, load-test
+│   ├── gw-cli/                          #   [M1-M7] health, key, prompt, experiment, cache, mcp-smoke, burst-test, eval (--stream/--require-provider/--delay-ms/--max-retries), flywheel, model, load-test
 │   └── gw-local/                        #   [M2] Local native Axum server (SQLite + Ollama/llama-server/mock)
 ├── eval/                                # [M3, M6] Frozen bilingual VN/EN datasets (`dev.jsonl`, `held_out.jsonl`, `baseline.json`, `SHA256SUMS`)
 ├── training/                            # [M3, M6] Python `gw_train` under `training/src/gw_train/` (`common.py`, `_seed_bank.py`, `synth_teacher.py`, `train_qlora_local.py`, `train_modal_bf16_dpo.py`, `quant_benchmark.py`) & `training/kaggle/` (`train_mistral_byo_lora.py`)
@@ -103,7 +103,7 @@ edge-llm-gateway/
 └── .github/workflows/                   # [M4-M5] CI/CD (`ci.yml`, `deploy.yml` with auto:fastest Streaming Eval & Burst Gate)
 ```
 
-### API Endpoints & `gw-cli` Commands (M1–M6)
+### API Endpoints & `gw-cli` Commands (M1–M7)
 
 - **Admin Console SPA (`/` & client routes):** Served từ `ui/dist` qua Cloudflare Wrangler `[assets]` (`not_found_handling: "single-page-application"`, `run_worker_first` cho `/v1`, `/v1/*`, `/mcp`, `/mcp/`, `/sse`, `/sse/`, `/admin`, `/admin/*`, `/health`, `/health/`).
 - **Data Plane (`/v1/*` & `/mcp`, yêu cầu Virtual Key + atomic rate limit):**
@@ -125,7 +125,7 @@ edge-llm-gateway/
   - Biến môi trường `gw-cli`: `GATEWAY_URL`, `GATEWAY_ADMIN_TOKEN`, `GATEWAY_API_KEY`.
   - Lệnh M1–M2: `health`, `key create`, `key revoke <ID>`, `prompt push`, `prompt list`, `cache purge`, `mcp-smoke`, `burst-test`.
   - Lệnh M3–M5 (`gw-cli`):
-    - `eval --dataset <PATH> [--limit N] [--route auto:quota] [--baseline eval/baseline.json] [--min-schema-pass 0.95] [--max-p95-multiplier 1.0] [--max-p95-ms MS] [--min-f1-ratio 0.90] [--stream] [--require-provider PROVIDER] [--out-metrics PATH]` — Dùng `--max-p95-ms 2500` (hoặc `--max-p95-multiplier 2.0834` với baseline `1200` ms) khi eval cross-region Modal `L4` khớp `PROMOTION_MAX_P95_TTFT_MS=2500` trên Staging/Production, hoặc `--max-p95-multiplier 5.0` cho reasoning models.
+    - `eval --dataset <PATH> [--limit N] [--route auto:quota] [--baseline eval/baseline.json] [--min-schema-pass 0.95] [--max-p95-multiplier 1.0] [--max-p95-ms MS] [--min-f1-ratio 0.90] [--stream] [--require-provider PROVIDER] [--out-metrics PATH] [--delay-ms MS] [--max-retries N]` — Dùng `--max-p95-ms 2500` khi eval cross-region Modal `L4` khớp `PROMOTION_MAX_P95_TTFT_MS=2500`, `--max-p95-multiplier 5.0` cho reasoning models, và `--delay-ms 2500 --max-retries 2` cho `full_eval` `64` mẫu trên free-tier teachers (`--max-retries` chỉ retry lỗi transport hoặc `429/502/503/504`, không bao giờ retry `400`).
     - `flywheel export --out <PATH> [--min-score 0.85] [--allow-unscored] [--task-type TYPE] [--split SPLIT] [--limit 500]`
     - `flywheel score --input <PATH> --out <PATH> [--teacher-url URL] [--teacher-api-key KEY] [--teacher-model MODEL] [--push-to-gateway]`
     - `model register --id ID --base-model MODEL --method METHOD --quantization QUANT --serving-target TARGET --artifact-uri URI --artifact-sha256 HEX --eval-dataset-sha256 HEX --schema-pass-rate F --field-f1 F --abstention-accuracy F --p95-ttft-ms MS [--teacher-field-f1 F]`
@@ -171,4 +171,67 @@ edge-llm-gateway/
 | **M4 — Production Hardening & CI/CD** | GitHub Actions Eval Regression Gate, k6 + Rust load test, Runbook drills, live verification trên Cloudflare | CI chặn tự động bản suy giảm chất lượng; `0` lỗi `Error 1102` dưới tải thử nghiệm; tài liệu & `STATUS.md` khớp thực tế |
 | **M5 — Live CI/CD, `ProxyLLM` & Production Telemetry** | `ProxyLLM` (`claude-sonnet-5-5` pinned), upstream `401/402/403/408` failover, `gw-cli eval --stream --require-provider`, GitHub Environments CI/CD, `wrangler tail` CPU & L2 probe | Live GitHub Actions `ci.yml` + `deploy.yml` xanh; `0` `exceededCpu`; `auto:fastest` `eval --stream` pass Gate 2 |
 | **M6 — Live Distillation, Quant Benchmark & Student Serving** *(Done 2026-12-06)* | Synth `372` SFT / `372` DPO (0 leak `held_out.jsonl`), Modal L4 (`Qwen/Qwen3.5-4B` BF16+DPO & `Mistral-7B-v0.2` BYO-LoRA + BF16 vs FP8 quant benchmark), `model promote` | Đạt chuẩn: BF16->FP8 `delta_F1=0.0114`, CF BYO-LoRA `6dbbf441...` live, `mv-qwen35-4b-bf16-dpo-fp8-v1` `active` (`schema=95.5%`, `F1=0.863`, `abstain=95.5%`, `P95 TTFT=2338.8 ms`) |
-| **M7 — Live Langfuse/Grafana Cloud & Sign-Off** | Nạp `LANGFUSE_*` / `GRAFANA_*` secrets, import dashboard & alert rules, final regression & `AI-Engineer-Roadmap` sync | Trace/log sạch trên Langfuse & Grafana Cloud; toàn bộ repo & docs đồng bộ 100% |
+| **M7 — Live Langfuse/Grafana Cloud & Sign-Off** *(Done 2026-12-06)* | Nạp `LANGFUSE_*` / `GRAFANA_*` secrets, migrate Langfuse v4 OTLP + Scores API, import dashboard (`edge-llm-gateway-llmops`) & 6 alert rules, pass `64/64` eval, sync `AI-Engineer-Roadmap` | Langfuse v4 (`f18ccda3a1f04a58`, `c113a190c7cf41cc`, scores `0.95`/`0.98`) + Tempo/Loki/Mimir sạch PII; `64/64` Staging `schema=1.0`, `F1=0.9419`, `errors=0`; Grafana `15` panels & `GW-01..06` live |
+
+---
+
+## Quick Start 5 Phút (Cho Ứng Dụng Ngoài & Dev Local)
+
+### 1. Gọi Gateway Live bằng OpenAI SDK hoặc `curl` (chỉ cần 1 Virtual Key)
+
+```bash
+export GW_URL="https://edge-llm-gateway.khackho01125.workers.dev"
+export GW_KEY="gw_live_..."   # Tạo bằng gw-cli key create hoặc Admin Console (/)
+
+# Chat / JSON Extraction / Failover tự động qua Smart Router
+curl -sS "$GW_URL/v1/chat/completions" \
+  -H "Authorization: Bearer $GW_KEY" \
+  -H "Content-Type: application/json" \
+  -H "X-GW-Session: my-app-session-01" \
+  -d '{
+    "model": "auto:fastest",
+    "messages": [{"role": "user", "content": "Tóm tắt lợi ích edge AI gateway trong 1 câu."}],
+    "temperature": 0.2
+  }'
+```
+
+- Tương thích drop-in với **OpenAI Python/TS SDK**: chỉ cần đổi `base_url="$GW_URL/v1"` và `api_key="$GW_KEY"`, dùng `model="auto:fastest"` (ưu tiên tốc độ), `"auto:smart"` (reasoning/context dài), `"auto:quota"` (chia tải quota), `"auto:distilled"` (Student SLM đã promote), hoặc chỉ định thẳng `"groq:openai/gpt-oss-20b"` / `"modal-vllm:qwen35-4b-bf16-dpo"`.
+- Kết nối **MCP Clients** (Claude Code / Cursor / Antigravity): trỏ Streamable HTTP endpoint tới `POST $GW_URL/mcp` kèm `Authorization: Bearer $GW_KEY`.
+
+### 2. Chạy Kiểm Chứng Offline 100% Trên Máy Local (Không Cần Cloud)
+
+```bash
+git clone https://github.com/nkthienai-lucky/edge-llm-gateway.git && cd edge-llm-gateway
+(cd ui && npm ci && npm test && npm run build)
+(cd worker && npm ci && npm test && npm run typecheck)
+cargo test --workspace && cargo build --release -p gw-cli
+PYTHONPATH=training/src python3 -B -m unittest discover -s training/tests -v
+PYTHONPATH=serving python3 -B -m unittest discover -s serving/tests -v
+REQUIRE_PYYAML=1 python3 -B -m unittest discover -s ops -v
+(cd eval && sha256sum -c SHA256SUMS)
+```
+
+### 3. Deploy Lên Cloudflare Free + Kết Nối Langfuse Cloud v4 & Grafana Cloud
+
+```bash
+# 1. Cấp phát D1 + Vectorize + apply migration từ .env.example
+./ops/provision-prod.sh --env staging --apply
+
+# 2. Nạp secrets tối thiểu + LLM free providers + LLMOps (tùy chọn)
+cd worker
+npx wrangler secret put ADMIN_TOKEN --env staging
+npx wrangler secret put KEY_PEPPER --env staging
+npx wrangler secret put GROQ_API_KEY --env staging
+npx wrangler secret put GEMINI_API_KEY --env staging
+# Optional LLMOps (0 ms overhead qua ctx.waitUntil):
+npx wrangler secret put LANGFUSE_PUBLIC_KEY --env staging
+npx wrangler secret put LANGFUSE_SECRET_KEY --env staging
+npx wrangler secret put GRAFANA_OTLP_ENDPOINT --env staging
+npx wrangler secret put GRAFANA_INSTANCE_ID --env staging
+npx wrangler secret put GRAFANA_API_TOKEN --env staging
+
+# 3. Deploy Worker + Admin Console SPA & chạy Eval Regression Gate
+npx wrangler deploy --env staging && cd ..
+./target/release/gw-cli health --url "https://<your-worker>.workers.dev"
+./target/release/gw-cli eval --dataset eval/dev.jsonl --limit 20 --route auto:fastest --stream --baseline eval/baseline.json --max-p95-multiplier 5.0
+```

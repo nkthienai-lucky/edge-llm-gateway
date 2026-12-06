@@ -1,6 +1,6 @@
 # 10 — Production Completion Spec (Phases M5–M7)
 
-> **Trạng thái:** Phases M5–M6 implemented, audited & deployed live (Production `2cbf2bd1` & Staging `ae855618`; Student `mv-qwen35-4b-bf16-dpo-fp8-v1` `active`; GitHub Environments configured, chờ user duyệt `git push` để chạy CI/CD thật); Phase M7 tiếp theo  
+> **Trạng thái:** **Phases M1–M7 hoàn tất, audited & deployed live** (`Production 31fa13f6-5bd1-47d2-847c-8e43d91400db` & `Staging 65397859-beac-4b86-a7ac-3403825e2275`; Student `mv-qwen35-4b-bf16-dpo-fp8-v1` `active`; `64/64` Staging Gate 2 PASS; live Langfuse Cloud v4 OTLP & Grafana Cloud Dashboard/Alerts verified; M7 commit chuẩn bị cục bộ, chờ user duyệt `git push` để kích hoạt lại `workflow_dispatch` `full_eval=true` trên GitHub Actions).
 > **Mục tiêu:** Đưa `edge-llm-gateway` từ trạng thái *đã deploy Edge Gateway & pass offline tests* sang **sản phẩm Production khép kín 100%** với CI/CD chạy xanh thật trên GitHub Actions, chứng minh Edge CPU `< 5 ms` & L2 Semantic Cache `HIT-L2` thực tế, có Student SLM tự chưng cất & lượng tử hóa chạy trên GPU thật (Kaggle + Modal L4 + Cloudflare BYO-LoRA), tích hợp thêm `ProxyLLM` và live Langfuse/Grafana Cloud, cùng bảng đo đối chiếu Teacher vs Student trên tập đóng băng `eval/held_out.jsonl`.
 
 ---
@@ -9,13 +9,13 @@
 
 | Tài nguyên | Trạng thái kiểm chứng trực tiếp | Chi tiết & Kết luận kỹ thuật |
 |---|---|---|
-| **Cloudflare Prod & Staging** | **LIVE (`2cbf2bd1` / `ae855618`)** | Prod `2cbf2bd1-5fb3-408c-9f8b-e2da90822ca2` (`gw-prod-db` + `gw-semantic-cache`), Staging `ae855618-e3e7-4b3f-a05f-5468a3dbc00f` (`gw-staging-db` + `gw-semantic-cache-staging`). Token CI `edge-llm-gateway-ci` (`verify=200`, `d1=200`, `vectorize=200`, `ai_finetunes=200`) đã nạp vào GitHub Environments `staging` & `production`. |
+| **Cloudflare Prod & Staging** | **LIVE (`31fa13f6` / `65397859`)** | Prod `31fa13f6-5bd1-47d2-847c-8e43d91400db` (`gw-prod-db` + `gw-semantic-cache`), Staging `65397859-beac-4b86-a7ac-3403825e2275` (`gw-staging-db` + `gw-semantic-cache-staging`). Cả hai đều đã nạp đủ 12 secrets (gồm Langfuse & Grafana Cloud) và token CI `edge-llm-gateway-ci` trên GitHub Environments `staging` & `production`. |
 | **GitHub (`gh`)** | **AUTH OK (`nkthienai-lucky`)** | `~/.local/bin/gh` đang đăng nhập sẵn (scopes `repo`, `admin:public_key`, `read:org`), sẵn sàng tạo Environments `staging`/`production` & chạy Actions. |
 | **Hugging Face (`HF_TOKEN`)** | **AUTH OK (`Thienpkae`, full write)** | Token full-permission hợp lệ (`whoami-v2 -> 200`). Đã kiểm chứng cả `Qwen/Qwen3.5-4B` lẫn `mistralai/Mistral-7B-Instruct-v0.2` đều **`gated=False`**. Thao tác trực tiếp bằng `uvx --from huggingface_hub hf` + `HF_TOKEN`. |
 | **Kaggle GPU (`kymthin`)** | **AUTH OK (`30h/tuần` free)** | Chạy thông qua `uvx --with six --from kaggle kaggle` (kèm `--with six` cho Python 3.13/3.14) kết hợp `KAGGLE_API_TOKEN` từ `secret.text`: đã list kernel của tác giả `kymthin` thành công (`rc=0`). |
 | **Modal (`nkthien-ai`)** | **AUTH OK (`$30/mo` free)** | `modal v1.6.4` đăng nhập sẵn profile `nkthien-ai`, sẵn sàng cho `L4 24GB` training BF16+DPO, `FP8`/`AWQ` quantization benchmark, và `vLLM V1 + XGrammar + GPU Snapshots`. |
 | **ProxyLLM (`api.proxyllm.eu`)** | **MODELS `200`, MODEL `claude-sonnet-5-5`** | `GET /v1/models` trả `200` (`18` model), ghim duy nhất `PROXYLLM_MODEL = "claude-sonnet-5-5"` theo yêu cầu user. Vì test `POST /v1/chat/completions` có thể chậm/timeout (`>12s`), tích hợp ở M5 làm OpenAI-compatible provider phụ có `TTFT_TIMEOUT_MS` + Circuit Breaker failover về `Groq`/`Gemini`/`Vilao`. |
-| **Langfuse & Grafana Cloud** | **AUTH OK (`HTTP 200`) + MCP Admin** | Đã verify live `Langfuse` (`/api/public/projects -> 200` trên `https://cloud.langfuse.com`) và `Grafana Cloud OTLP` (`/v1/traces -> 200`, stack `1951501`), lưu trong `secret.text`. Đồng thời đã kết nối **Grafana Cloud MCP** với user `nkthienai` (`Main Org.`, role **`Admin`**), xác nhận đúng các datasource UID: Prometheus `grafanacloud-prom` (default), Loki `grafanacloud-logs`, Tempo `grafanacloud-traces`. |
+| **Langfuse & Grafana Cloud** | **LIVE (M7 Verified)** | Đã kích hoạt & kiểm chứng live trong Phase M7: Langfuse Cloud v4 OTLP (`/api/public/otel/v1/traces` + `/api/public/scores`) và Grafana Cloud (`1951501`: Tempo, Loki, Mimir Gauge + 15-panel Dashboard `edge-llm-gateway-llmops` + 6 Alert Rules `GW-01..GW-06` trong folder `bg6gxwbyq6ebka`); chi tiết tại Mục 7 & 8. |
 
 ---
 
@@ -118,20 +118,26 @@ flowchart LR
 
 ---
 
-## 7. Phase M7 — Live External LLMOps (Langfuse + Grafana Cloud), Final Sign-Off & Roadmap Sync
+## 7. Phase M7 — Live External LLMOps (Langfuse v4 + Grafana Cloud), Final Sign-Off & Roadmap Sync
 
-### Deliverables kỹ thuật
-1. **Kết nối Live Langfuse Cloud Free & Grafana Cloud Free:**
-   - Sau khi user cung cấp `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` và `GRAFANA_OTLP_ENDPOINT` / `GRAFANA_INSTANCE_ID` / `GRAFANA_API_TOKEN`, nạp lên Staging & Production qua `wrangler secret put`.
-   - Kiểm chứng live **Langfuse** (`TRACE_CREATE`, `GENERATION_CREATE`, và feedback score qua `POST /admin/feedback`) và **Grafana Cloud** (Tempo `/v1/traces`, Loki `/v1/logs`; riêng Prometheus `/v1/metrics` nếu bắn thẳng Mimir sẽ kiểm tra thực tế `console.warn` `[llmops]` hoặc hướng dẫn chạy Grafana Alloy `deltatocumulative`), đồng thời import trực tiếp `ops/grafana-dashboard.json` (`15` panels) + `ops/grafana-alerts.yaml` (`6` rules) qua **Grafana Cloud MCP** với UID thật (`grafanacloud-prom` / `grafanacloud-logs`).
-2. **Final Regression & Documentation Closure:**
-   - Re-verify toàn bộ 5 offline test suites + Production live smoke sau mọi thay đổi của M5–M7.
-   - Điền bảng benchmark/eval thật vào [docs/06-DISTILLATION-LORA-QUANTIZATION.md](06-DISTILLATION-LORA-QUANTIZATION.md), [README.md](../README.md) (thêm mục Quick Start 5 phút để app ngoài nối vào dùng bằng 1 Virtual Key), [STATUS.md](../STATUS.md), [LESSONS.md](../LESSONS.md), và trang tương ứng trong `AI-Engineer-Roadmap`.
-   - Rà soát & nhắc user xoay (`rotate`) tất cả token từng chia sẻ trong phiên.
+### Deliverables kỹ thuật (Đã hoàn tất 2026-12-06)
+1. **CI/CD Gate & Khắc phục `full_eval=true` (`64/64` PASS):**
+   - Push CI/CD (`git push origin main` tại `8e1a400`, run `47669242616`): toàn bộ `CI Checks`, `Deploy Staging` và `Staging Eval & Burst Gate` (`20` mẫu) đạt **`success`**.
+   - `workflow_dispatch full_eval=true` (`47669531468`) phát hiện 2 bug thật trên hàng `21..64` của `eval/dev.jsonl` (`cf-byo-lora` bị chọn cho `auto:fastest` `json_extract` dù `invokeWorkersAi` bỏ `response_format`; và Groq `strict: true` từ chối schema abstention có field optional nullable `type: ["...", "null"]` ngoài `required`) kèm quá tải `8,000 TPM / 30 RPM` Groq khi bắn dồn 64 request không pacing.
+   - Đã vá trong `worker/src/router.ts`, `worker/src/providers.ts`, thêm `--delay-ms` & `--max-retries` (chỉ retry transport/`429`/`502`/`503`/`504`, giữ `400` fail-fast) trong `crates/gw-cli/src/eval.rs`, cấu hình `EVAL_DELAY_MS=2500` / `EVAL_MAX_RETRIES=2` cho `full_eval=true` trong `.github/workflows/deploy.yml`, deploy Staging (`65397859`) & Production (`31fa13f6`), và kiểm chứng trực tiếp `64/64` trên Staging: **`schema_pass_rate=1.0`, `field_f1=0.9419`, `tool_accuracy=1.0`, `abstention_accuracy=1.0`, `p50_ttft_ms=1714.83`, `p95_ttft_ms=2672.69`, `errors=0`, `passed=true`**.
+2. **Kết nối Live Langfuse Cloud v4 & Grafana Cloud Free (`ap-southeast-1`, stack `silverwalnut2083`):**
+   - Nạp đủ 5 secret (`LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `GRAFANA_OTLP_ENDPOINT`, `GRAFANA_INSTANCE_ID`, `GRAFANA_API_TOKEN`) lên `--env staging` & `--env production` (`wrangler secret list` xác nhận).
+   - Do Langfuse Cloud ngừng v3 `/api/public/ingestion` cho trace/observation từ `2026-11-16` (`410 LANGFUSE_V3_API_REMOVED`), đã nâng cấp `worker/src/llmops.ts` sang **Langfuse v4 OTLP** (`POST /api/public/otel/v1/traces` kèm `x-langfuse-ingestion-version: 4` + `POST /api/public/scores`) và kiểm chứng live: observations `f18ccda3a1f04a58` (`cf-byo-lora`, `62+18=80` tok), `a5f9c315e58f4c3a` (`groq`, `117+112=229` tok), `c113a190c7cf41cc` (`groq`, `sessionId: "sess-m7-v4-live"`, `115+104=219` tok), scores `60807d67-3213-4630-9b1b-92a8241ae11d` (`0.95`) & `af8ca871-7e73-4526-956d-7f0f5dcbd1c5` (`0.98`), cùng xác nhận số điện thoại `0912345678` và token giả `sk-test-fakekey...` đã bị scrub (`[REDACTED_PHONE]` / `[REDACTED_KEY]`).
+   - Xác minh trực tiếp qua **Grafana Cloud MCP**: Tempo (`grafanacloud-traces`) nhận trace (`c113a190c7cf41cca5e0ff8644b5ee8f`, `4c2a6f177c5148848c4411f87c802246`, `9b35f9c263e34e75a3b5bab42c593bc4`), Loki (`grafanacloud-logs`) nhận log JSON đã scrub PII, Prometheus/Mimir (`grafanacloud-prom`) nhận metric Gauge `gw_ttft_ms_milliseconds` (các counter `DELTA` `aggregationTemporality: 1` cần Grafana Alloy `deltatocumulative` trước Mimir đúng như ghi chú trong `ops/grafana-alerts.yaml`).
+   - Import thành công qua Grafana Cloud MCP vào thư mục `Edge LLM Gateway` (`uid: bg6gxwbyq6ebka`): Dashboard `edge-llm-gateway-llmops` (`15` panels, URL `https://silverwalnut2083.grafana.net/d/edge-llm-gateway-llmops`) và `6` alert rules (`gw-01-availability-5xx` .. `gw-06-rate-limit-429-burst`).
+3. **Final Regression, Dọn Dẹp & Đồng Bộ Tài Liệu:**
+   - Thu hồi ephemeral key (`401`), purge cache, xóa sạch smoke row ở `gw-prod-db` (giữ `mv-qwen35-4b-bf16-dpo-fp8-v1` `active`).
+   - Hoàn thiện Quick Start 5 phút trong [README.md](../README.md), cập nhật [STATUS.md](../STATUS.md), [LESSONS.md](../LESSONS.md), [docs/04](04-API-AND-MCP-SPEC.md), [docs/07](07-LLMOPS-MONITORING-AND-CICD.md), [ADR-005](adr/ADR-005-zero-overhead-waituntil-langfuse-grafana-otlp.md), và đồng bộ `AI-Engineer-Roadmap`.
+   - Rà soát & nhắc user xoay (`rotate`) toàn bộ token đã chia sẻ trong phiên sau khi hoàn tất.
 
-### Exit Gates (Phase M7)
-- Trace, log và dashboard live hiển thị sạch (đã scrub PII/API keys) trên Langfuse & Grafana Cloud.
-- 5 stack offline pass 100%, working tree sạch, đồng bộ `origin/main`.
+### Exit Gates (Phase M7 — Completed 2026-12-06)
+- [x] Trace, log, metric Gauge và dashboard `15` panels + `6` alert rules live trên Langfuse Cloud v4 & Grafana Cloud (`bg6gxwbyq6ebka`, `edge-llm-gateway-llmops`), sạch PII/API keys.
+- [x] `64/64` Staging Gate 2 PASS (`schema=1.0`, `field_f1=0.9419`, `tool=1.0`, `abstain=1.0`, `errors=0`), 5 stack offline pass 100%, working tree sạch sau commit local (chờ user duyệt `git push` để chạy lại `full_eval=true` trên GitHub Actions).
 
 ---
 
@@ -139,8 +145,8 @@ flowchart LR
 
 | Thứ tự dùng | Dịch vụ | Tình trạng hiện tại | Ghi chú vận hành |
 |---|---|---|---|
-| **M5** | **Cloudflare CI/CD Token (`edge-llm-gateway-ci`)** | **READY (`verify=200, d1=200, vectorize=200, ai_finetunes=200`)** | Lưu ngoài Git (`secret.text`); đã nạp GitHub Environments qua `gh`. |
-| **M6** | **Hugging Face (`Thienpkae`, full write)** | **DONE (`3` private repos pushed)** | Đã đẩy `Thienpkae/edge-gw-distill-v1`, `Thienpkae/edge-gw-qwen35-4b-dpo-v1`, và `Thienpkae/edge-gw-mistral7b-byo-lora-v1`. |
-| **M7** | **Langfuse Cloud Free (`cloud.langfuse.com`)** | **READY (`/api/public/projects -> 200`)** | Đã lưu ngoài Git; sẵn sàng nạp `wrangler secret put` cho Staging & Production. |
-| **M7** | **Grafana Cloud Free (`ap-southeast-1`, `1951501`)** | **READY (`/v1/traces -> 200`)** | Đã lưu ngoài Git; Tempo/Loki nhận trực tiếp, Prometheus OTLP `DELTA` sum đi kèm Alloy `deltatocumulative` hoặc documented setup. |
+| **M5** | **Cloudflare CI/CD Token (`edge-llm-gateway-ci`)** | **DONE (`verify=200, d1=200, vectorize=200, ai_finetunes=200`)** | Lưu ngoài Git (`secret.text`); đã nạp GitHub Environments qua `gh` (đề nghị rotate sau M7). |
+| **M6** | **Hugging Face (`Thienpkae`, full write)** | **DONE (`3` private repos pushed)** | Đã đẩy `Thienpkae/edge-gw-distill-v1`, `Thienpkae/edge-gw-qwen35-4b-dpo-v1`, và `Thienpkae/edge-gw-mistral7b-byo-lora-v1` (đề nghị rotate sau M7). |
+| **M7** | **Langfuse Cloud Free (`cloud.langfuse.com`)** | **DONE (v4 OTLP + Scores verified live)** | Đã nạp lên Staging & Production qua `wrangler secret put`; đề nghị rotate sau M7. |
+| **M7** | **Grafana Cloud Free (`ap-southeast-1`, `1951501`)** | **DONE (Tempo + Loki + Mimir Gauge + 15-panel Dashboard + 6 Alerts)** | Đã nạp lên Staging & Production + import qua Grafana Cloud MCP; `DELTA` counters cần Alloy `deltatocumulative`; đề nghị rotate sau M7. |
 | **Tùy chọn** | **Mistral Free** | Chưa cần ngay | Có thể bổ sung bất cứ lúc nào vào `MISTRAL_API_KEY` nếu muốn thêm fallback pool; hiện tại đã có `Groq`, `Gemini`, `Vilao`, `ProxyLLM (claude-sonnet-5-5)`, `Workers AI`. |

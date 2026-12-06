@@ -237,6 +237,87 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
       const sent = JSON.parse(String(init.body)) as Record<string, unknown>;
       expect(sent.model).toBe("claude-sonnet-5-5");
     });
+
+    it("downgrades Groq response_format.json_schema.strict to false when optional properties are omitted from required, without mutating caller body or non-Groq requests", () => {
+      const abstentionBody: ChatCompletionRequest = {
+        model: "auto:fastest",
+        messages: [{ role: "user", content: "extract invoice" }],
+        response_format: {
+          type: "json_schema",
+          json_schema: {
+            name: "extract",
+            strict: true,
+            schema: {
+              type: "object",
+              properties: {
+                order_id: { type: ["string", "null"] },
+                total_vnd: { type: ["integer", "null"] },
+                abstain: { type: "boolean" },
+                missing_fields: { type: "array", items: { type: "string" } },
+              },
+              required: ["abstain", "missing_fields"],
+              additionalProperties: false,
+            },
+          },
+        },
+      };
+
+      const groqReq = buildUpstreamRequest(
+        { provider: "groq", model: "openai/gpt-oss-20b", score: 0.3 },
+        abstentionBody,
+        { ...env, ...TEST_ENV_OVERRIDES },
+      );
+      const groqSent = JSON.parse(String(groqReq.init.body)) as {
+        response_format: { json_schema: { strict: boolean } };
+      };
+      expect(groqSent.response_format.json_schema.strict).toBe(false);
+      // Caller input remains unmutated
+      expect(
+        (abstentionBody.response_format as { json_schema: { strict: boolean } })
+          .json_schema.strict,
+      ).toBe(true);
+
+      // Non-Groq keeps strict: true untouched
+      const geminiReq = buildUpstreamRequest(
+        { provider: "gemini", model: "gemini-2.5-flash", score: 0.4 },
+        abstentionBody,
+        { ...env, ...TEST_ENV_OVERRIDES },
+      );
+      const geminiSent = JSON.parse(String(geminiReq.init.body)) as {
+        response_format: { json_schema: { strict: boolean } };
+      };
+      expect(geminiSent.response_format.json_schema.strict).toBe(true);
+
+      // Groq keeps strict: true when all properties are in required and additionalProperties: false
+      const fullyStrictBody: ChatCompletionRequest = {
+        model: "auto:fastest",
+        messages: [{ role: "user", content: "extract" }],
+        response_format: {
+          type: "json_schema",
+          json_schema: {
+            name: "extract",
+            strict: true,
+            schema: {
+              type: "object",
+              properties: {
+                abstain: { type: "boolean" },
+              },
+              required: ["abstain"],
+              additionalProperties: false,
+            },
+          },
+        },
+      };
+      const groqStrictReq = buildUpstreamRequest(
+        { provider: "groq", model: "openai/gpt-oss-20b", score: 0.3 },
+        fullyStrictBody,
+        { ...env, ...TEST_ENV_OVERRIDES },
+      );
+      const groqStrictSent = JSON.parse(String(groqStrictReq.init.body)) as {
+        response_format: { json_schema: { strict: boolean } };
+      };
+      expect(groqStrictSent.response_format.json_schema.strict).toBe(true);
+    });
   });
 
   describe("2. Non-streaming /v1/chat/completions, diagnostics, scopes & telemetry", () => {

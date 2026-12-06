@@ -139,7 +139,7 @@ Tuân thủ đặc tả **MCP Streamable HTTP (stateless JSON-RPC 2.0)** — kh�
 | `GET /admin/flywheel/samples` · `PATCH /admin/flywheel/samples/:id` · `GET /admin/flywheel/export` | Duyệt/chỉnh điểm hoặc xuất `flywheel_samples` (đã ẩn PII, có lọc `schema_valid=1` & `judge_score>=0.85`) dạng JSONL/NDJSON cho Rust CLI |
 | `POST /admin/models` · `GET /admin/models` · `PATCH /admin/models/:id` | Liệt kê (trả kèm `promotion_max_p95_ttft_ms` đang cấu hình), đăng ký version Student model (CF BYO-LoRA / Modal `vLLM`) và cập nhật trạng thái promotion. Khi `PATCH` chuyển lên `canary` hoặc `active` (và khi `POST` đăng ký thẳng `canary`/`active`), Promotion Gate ép đủ 4 ngưỡng: `schema_pass_rate >= 0.95`, `field_f1 >= 0.90 * teacher_field_f1`, `abstention_accuracy >= 0.90`, và `p95_ttft_ms <= PROMOTION_MAX_P95_TTFT_MS` (mặc định `1200` ms; cấu hình `2500` ms trên Staging & Production — xem [06 — Distillation, LoRA & Quantization](06-DISTILLATION-LORA-QUANTIZATION.md#5-cổng-thăng-hạng-tự-động-promotion-gate)) |
 | `POST /admin/cache/purge` | Xóa L1 (`exact_cache`) và gọi `VEC.deleteByIds` cho `vector_id` khi `purge_vectorize: true`; hoặc reset Circuit Breaker |
-| `POST /admin/feedback` | Ghi nhận feedback (`score: 0.0..1.0` + tùy chọn `expected_json`) cho `request_id` → cập nhật/tạo mẫu `flywheel_samples` (chỉ tạo mới khi có `expected_json` hợp lệ) & đẩy Langfuse `SCORE_CREATE` |
+| `POST /admin/feedback` | Ghi nhận feedback (`score: 0.0..1.0` + tùy chọn `expected_json`) cho `request_id` → cập nhật/tạo mẫu `flywheel_samples` (chỉ tạo mới khi có `expected_json` hợp lệ) & đẩy score bất đồng bộ tới Langfuse v4 `POST /api/public/scores` (mapping `traceId` chuẩn 32-hex OTLP) |
 
 ---
 

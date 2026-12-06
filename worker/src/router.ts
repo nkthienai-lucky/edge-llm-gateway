@@ -566,7 +566,12 @@ export function isProviderEligible(
   if (!hasExplicitModel && ctx.requiresStructuredOrTools && provider === "workers-ai") {
     return false;
   }
-  if (!hasExplicitModel && ctx.requiresTools && provider === "cf-byo-lora") {
+  if (
+    !hasExplicitModel &&
+    provider === "cf-byo-lora" &&
+    (ctx.requiresTools ||
+      (ctx.requiresStructuredOrTools && ctx.routeMode !== "auto:distilled"))
+  ) {
     return false;
   }
   if (

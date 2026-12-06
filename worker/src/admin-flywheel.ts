@@ -377,7 +377,7 @@ function extractPromptSlugFromRef(promptRef: string | null): string | null {
 }
 
 /**
- * Emits Langfuse `SCORE_CREATE` asynchronously via `ctx.waitUntil`.
+ * Emits Langfuse score (`POST /api/public/scores`) asynchronously via `ctx.waitUntil`.
  */
 export function enqueueFeedbackScoreWaitUntil(
   ctx: ExecutionContext,

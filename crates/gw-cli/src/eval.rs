@@ -83,6 +83,8 @@ pub struct EvalConfig {
     pub stream: bool,
     pub require_provider: Option<String>,
     pub out_metrics: Option<PathBuf>,
+    pub delay_ms: u64,
+    pub max_retries: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -1396,13 +1398,17 @@ async fn consume_sse_response(
     Ok((msg, acc.first_delta_ms))
 }
 
-async fn fetch_eval_row(
+fn is_transient_eval_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 502 | 503 | 504)
+}
+
+async fn fetch_eval_row_once(
     client: &Client,
     target: &str,
     api_key: &str,
     payload: &Value,
     stream: bool,
-) -> (Option<String>, f64, f64, Option<Map<String, Value>>) {
+) -> (Option<String>, f64, f64, Option<Map<String, Value>>, bool) {
     let started = Instant::now();
     let Ok(resp) = client
         .post(target)
@@ -1414,7 +1420,7 @@ async fn fetch_eval_row(
         .await
     else {
         let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
-        return (None, wall_ms, wall_ms, None);
+        return (None, wall_ms, wall_ms, None, true);
     };
 
     let status = resp.status();
@@ -1428,6 +1434,7 @@ async fn fetch_eval_row(
             wall_ms,
             server_ttft_ms.unwrap_or(wall_ms),
             None,
+            is_transient_eval_status(status),
         );
     }
 
@@ -1437,13 +1444,14 @@ async fn fetch_eval_row(
         return match sse_res {
             Ok((msg, first_delta_ms)) => {
                 let ttft_ms = first_delta_ms.unwrap_or_else(|| server_ttft_ms.unwrap_or(wall_ms));
-                (Some(provider), wall_ms, ttft_ms, Some(msg))
+                (Some(provider), wall_ms, ttft_ms, Some(msg), false)
             }
             Err(()) => (
                 Some(provider),
                 wall_ms,
                 server_ttft_ms.unwrap_or(wall_ms),
                 None,
+                false,
             ),
         };
     }
@@ -1455,13 +1463,14 @@ async fn fetch_eval_row(
             wall_ms,
             server_ttft_ms.unwrap_or(wall_ms),
             None,
+            false,
         );
     };
     let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
     let ttft_ms = server_ttft_ms.unwrap_or(wall_ms);
 
     let Ok(parsed_resp) = serde_json::from_str::<Value>(&body) else {
-        return (Some(provider), wall_ms, ttft_ms, None);
+        return (Some(provider), wall_ms, ttft_ms, None, false);
     };
     let msg = parsed_resp
         .get("choices")
@@ -1470,7 +1479,28 @@ async fn fetch_eval_row(
         .and_then(|c| c.get("message"))
         .and_then(Value::as_object)
         .cloned();
-    (Some(provider), wall_ms, ttft_ms, msg)
+    (Some(provider), wall_ms, ttft_ms, msg, false)
+}
+
+async fn fetch_eval_row_with_retries(
+    client: &Client,
+    target: &str,
+    api_key: &str,
+    payload: &Value,
+    stream: bool,
+    max_retries: u32,
+) -> (Option<String>, f64, f64, Option<Map<String, Value>>) {
+    let mut attempt = 0u32;
+    loop {
+        let (provider, wall_ms, ttft_ms, msg, retryable) =
+            fetch_eval_row_once(client, target, api_key, payload, stream).await;
+        if !retryable || attempt >= max_retries {
+            return (provider, wall_ms, ttft_ms, msg);
+        }
+        let backoff_ms = 2000_u64.saturating_mul(u64::from(attempt + 1));
+        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+        attempt += 1;
+    }
 }
 
 /// Executes `gw-cli eval`, measuring schema pass rate, Field F1, abstention accuracy,
@@ -1478,6 +1508,9 @@ async fn fetch_eval_row(
 pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
     if cfg.limit == Some(0) {
         bail!("--limit must be >= 1");
+    }
+    if cfg.max_retries > 5 {
+        bail!("--max-retries must be between 0 and 5");
     }
     if !cfg.min_schema_pass.is_finite() || !(0.0..=1.0).contains(&cfg.min_schema_pass) {
         bail!("--min-schema-pass must be a finite number between 0.0 and 1.0");
@@ -1551,10 +1584,20 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
     let mut tool_matches = 0usize;
     let mut errors = 0usize;
 
-    for row in &rows {
+    for (idx, row) in rows.iter().enumerate() {
+        if idx > 0 && cfg.delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(cfg.delay_ms)).await;
+        }
         let payload = build_eval_request_payload(row, &cfg.route, cfg.stream);
-        let (maybe_provider, wall_ms, ttft_ms, maybe_msg) =
-            fetch_eval_row(&client, &target, &cfg.api_key, &payload, cfg.stream).await;
+        let (maybe_provider, wall_ms, ttft_ms, maybe_msg) = fetch_eval_row_with_retries(
+            &client,
+            &target,
+            &cfg.api_key,
+            &payload,
+            cfg.stream,
+            cfg.max_retries,
+        )
+        .await;
 
         wall_latencies_ms.push(wall_ms);
         ttft_latencies_ms.push(ttft_ms);

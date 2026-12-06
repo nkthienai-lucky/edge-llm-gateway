@@ -258,15 +258,113 @@ export function isWorkersAiProvider(provider: ProviderId): boolean {
   return provider === "workers-ai" || provider === "cf-byo-lora";
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * OpenAI/Groq `json_schema` strict mode rejects object schemas where
+ * `additionalProperties !== false` or any key in `properties` is omitted from
+ * `required` (e.g. optional nullable abstention fields).
+ */
+export function isStrictJsonSchemaCompatible(
+  node: unknown,
+  seen = new Set<unknown>(),
+): boolean {
+  if (!isPlainObject(node)) {
+    return true;
+  }
+  if (seen.has(node)) {
+    return true;
+  }
+  seen.add(node);
+
+  if (isPlainObject(node.properties)) {
+    if (node.additionalProperties !== false) {
+      return false;
+    }
+    const requiredSet = Array.isArray(node.required)
+      ? new Set(
+          node.required.filter((item): item is string => typeof item === "string"),
+        )
+      : new Set<string>();
+    for (const [key, propSchema] of Object.entries(node.properties)) {
+      if (!requiredSet.has(key)) {
+        return false;
+      }
+      if (!isStrictJsonSchemaCompatible(propSchema, seen)) {
+        return false;
+      }
+    }
+  }
+
+  for (const key of ["items", "additionalProperties", "not"] as const) {
+    const child = node[key];
+    if (Array.isArray(child)) {
+      for (const item of child) {
+        if (!isStrictJsonSchemaCompatible(item, seen)) {
+          return false;
+        }
+      }
+    } else if (isPlainObject(child) && !isStrictJsonSchemaCompatible(child, seen)) {
+      return false;
+    }
+  }
+
+  for (const listKey of ["prefixItems", "anyOf", "oneOf", "allOf"] as const) {
+    const list = node[listKey];
+    if (Array.isArray(list)) {
+      for (const item of list) {
+        if (!isStrictJsonSchemaCompatible(item, seen)) {
+          return false;
+        }
+      }
+    }
+  }
+
+  for (const defsKey of ["$defs", "definitions"] as const) {
+    const defs = node[defsKey];
+    if (isPlainObject(defs)) {
+      for (const defSchema of Object.values(defs)) {
+        if (!isStrictJsonSchemaCompatible(defSchema, seen)) {
+          return false;
+        }
+      }
+    }
+  }
+
+  return true;
+}
+
 function sanitizeUpstreamBody(
   body: ChatCompletionRequest,
   model: string,
+  provider?: ProviderId,
 ): Record<string, unknown> {
   const payload: Record<string, unknown> = { model };
   for (const field of OPENAI_CHAT_FIELDS) {
     const val = body[field];
     if (val !== undefined) {
       payload[field] = val;
+    }
+  }
+  if (provider === "groq" && isPlainObject(payload.response_format)) {
+    const rf = payload.response_format;
+    if (rf.type === "json_schema" && isPlainObject(rf.json_schema)) {
+      const js = rf.json_schema;
+      if (
+        js.strict === true &&
+        js.schema !== undefined &&
+        !isStrictJsonSchemaCompatible(js.schema)
+      ) {
+        payload.response_format = {
+          ...rf,
+          json_schema: {
+            ...js,
+            strict: false,
+          },
+        };
+      }
     }
   }
   if (body.stream === true && body.stream_options === undefined) {
@@ -389,7 +487,7 @@ export function buildUpstreamRequest(
     );
   }
 
-  const payload = sanitizeUpstreamBody(body, candidate.model);
+  const payload = sanitizeUpstreamBody(body, candidate.model, candidate.provider);
 
   return {
     url: validatedUrl,

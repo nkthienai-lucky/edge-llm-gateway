@@ -1006,6 +1006,8 @@ fn parses_m3_subcommands_and_env_fallbacks() {
             stream,
             require_provider,
             out_metrics,
+            delay_ms,
+            max_retries,
         } => {
             assert_eq!(dataset.to_string_lossy(), "eval/dev.jsonl");
             assert_eq!(limit, Some(10));
@@ -1028,6 +1030,8 @@ fn parses_m3_subcommands_and_env_fallbacks() {
                     .map(|p| p.to_string_lossy().to_string()),
                 Some("/tmp/metrics.json".to_string())
             );
+            assert_eq!(delay_ms, 0);
+            assert_eq!(max_retries, 0);
         }
         other => panic!("unexpected command: {other:?}"),
     }

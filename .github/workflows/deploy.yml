@@ -74,6 +74,8 @@ jobs:
     env:
       GATEWAY_URL: ${{ vars.STAGING_GATEWAY_URL }}
       EVAL_LIMIT: ${{ github.event_name == 'workflow_dispatch' && (inputs.full_eval || inputs.deploy_production) && '64' || '20' }}
+      EVAL_DELAY_MS: ${{ github.event_name == 'workflow_dispatch' && (inputs.full_eval || inputs.deploy_production) && '2500' || '0' }}
+      EVAL_MAX_RETRIES: ${{ github.event_name == 'workflow_dispatch' && (inputs.full_eval || inputs.deploy_production) && '2' || '0' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -136,7 +138,7 @@ jobs:
         env:
           GATEWAY_API_KEY: ${{ steps.ci_keys.outputs.eval_raw_key }}
         # Streaming SSE eval measures client first-delta TTFT on auto:fastest (includes US runner -> SG RTT + reasoning model preamble + occasional 429->gemini failover).
-        run: ./target/release/gw-cli eval --dataset eval/dev.jsonl --limit "$EVAL_LIMIT" --route auto:fastest --baseline eval/baseline.json --max-p95-multiplier 5.0 --stream
+        run: ./target/release/gw-cli eval --dataset eval/dev.jsonl --limit "$EVAL_LIMIT" --delay-ms "$EVAL_DELAY_MS" --max-retries "$EVAL_MAX_RETRIES" --route auto:fastest --baseline eval/baseline.json --max-p95-multiplier 5.0 --stream
 
       - name: Gate 3 — Concurrent burst rate-limit check
         env:

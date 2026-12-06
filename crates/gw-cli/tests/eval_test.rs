@@ -592,6 +592,8 @@ async fn eval_passes_on_compliant_mock_server_and_writes_metrics() {
         stream: false,
         require_provider: None,
         out_metrics: Some(out_metrics.clone()),
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await
     .expect("run_eval compliant");
@@ -633,6 +635,8 @@ async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_n
         stream: false,
         require_provider: None,
         out_metrics: None,
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await
     .unwrap();
@@ -697,6 +701,8 @@ async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_n
         stream: false,
         require_provider: None,
         out_metrics: None,
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await
     .unwrap();
@@ -719,6 +725,8 @@ async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_n
         stream: false,
         require_provider: None,
         out_metrics: None,
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await
     .unwrap();
@@ -741,6 +749,8 @@ async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_n
         stream: false,
         require_provider: None,
         out_metrics: None,
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await
     .unwrap();
@@ -763,6 +773,8 @@ async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_n
         stream: false,
         require_provider: None,
         out_metrics: None,
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await
     .unwrap();
@@ -940,6 +952,8 @@ async fn eval_rejects_limit_zero_and_enforces_1200ms_p95_cap_without_baseline() 
         stream: false,
         require_provider: None,
         out_metrics: None,
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await;
     assert!(limit_zero.is_err());
@@ -961,6 +975,8 @@ async fn eval_rejects_limit_zero_and_enforces_1200ms_p95_cap_without_baseline() 
         stream: false,
         require_provider: None,
         out_metrics: None,
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await
     .unwrap();
@@ -994,6 +1010,8 @@ async fn eval_rejects_limit_zero_and_enforces_1200ms_p95_cap_without_baseline() 
         stream: false,
         require_provider: None,
         out_metrics: None,
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await
     .unwrap();
@@ -1269,6 +1287,8 @@ async fn eval_stream_sse_reassembles_split_chunks_tool_calls_and_measures_first_
         stream: true,
         require_provider: Some("modal-vllm".to_string()),
         out_metrics: None,
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await
     .expect("run_eval streaming SSE");
@@ -1331,6 +1351,8 @@ async fn eval_require_provider_enforces_header_match_and_rejects_empty() {
         stream: false,
         require_provider: Some("   ".to_string()),
         out_metrics: None,
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await;
     assert!(empty_err.is_err());
@@ -1393,6 +1415,8 @@ async fn eval_require_provider_enforces_header_match_and_rejects_empty() {
         stream: false,
         require_provider: Some(" Modal-VLLM ".to_string()),
         out_metrics: None,
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await
     .unwrap();
@@ -1418,6 +1442,8 @@ async fn eval_require_provider_enforces_header_match_and_rejects_empty() {
         stream: false,
         require_provider: Some("modal-vllm".to_string()),
         out_metrics: None,
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await
     .unwrap();
@@ -1451,6 +1477,8 @@ async fn eval_require_provider_enforces_header_match_and_rejects_empty() {
         stream: false,
         require_provider: Some("modal-vllm".to_string()),
         out_metrics: None,
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await
     .unwrap();
@@ -1526,6 +1554,8 @@ async fn eval_non_streaming_uses_server_ttft_header_while_preserving_wall_ms() {
         stream: false,
         require_provider: None,
         out_metrics: None,
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await
     .unwrap();
@@ -1663,6 +1693,8 @@ async fn eval_stream_sse_error_framing_truncation_ttft_tool_calls_and_transport_
         stream: true,
         require_provider: None,
         out_metrics: None,
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await
     .unwrap();
@@ -1719,6 +1751,8 @@ async fn eval_stream_sse_error_framing_truncation_ttft_tool_calls_and_transport_
         stream: true,
         require_provider: None,
         out_metrics: None,
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await
     .unwrap();
@@ -1757,6 +1791,8 @@ async fn eval_stream_sse_error_framing_truncation_ttft_tool_calls_and_transport_
         stream: true,
         require_provider: None,
         out_metrics: None,
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await
     .unwrap();
@@ -1790,6 +1826,8 @@ async fn eval_stream_sse_error_framing_truncation_ttft_tool_calls_and_transport_
         stream: true,
         require_provider: None,
         out_metrics: None,
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await
     .unwrap();
@@ -1836,6 +1874,8 @@ async fn eval_stream_sse_error_framing_truncation_ttft_tool_calls_and_transport_
         stream: true,
         require_provider: None,
         out_metrics: None,
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await
     .unwrap();
@@ -1887,6 +1927,8 @@ async fn eval_stream_sse_error_framing_truncation_ttft_tool_calls_and_transport_
         stream: true,
         require_provider: None,
         out_metrics: None,
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await
     .unwrap();
@@ -1933,6 +1975,8 @@ async fn eval_stream_sse_error_framing_truncation_ttft_tool_calls_and_transport_
         stream: false,
         require_provider: Some("modal-vllm".to_string()),
         out_metrics: None,
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await
     .unwrap();
@@ -2010,6 +2054,8 @@ async fn eval_sends_cache_bypass_and_no_store_headers() {
         stream: false,
         require_provider: Some("modal-vllm".to_string()),
         out_metrics: None,
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await
     .unwrap();
@@ -2089,6 +2135,8 @@ async fn eval_max_p95_ms_flag_and_env_allow_2339ms_with_and_without_baseline() {
         stream: false,
         require_provider: None,
         out_metrics: None,
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await
     .unwrap();
@@ -2115,6 +2163,8 @@ async fn eval_max_p95_ms_flag_and_env_allow_2339ms_with_and_without_baseline() {
             stream: false,
             require_provider: None,
             out_metrics: None,
+            delay_ms: 0,
+            max_retries: 0,
         })
         .await
         .unwrap();
@@ -2143,6 +2193,8 @@ async fn eval_max_p95_ms_flag_and_env_allow_2339ms_with_and_without_baseline() {
         stream: false,
         require_provider: None,
         out_metrics: None,
+        delay_ms: 0,
+        max_retries: 0,
     })
     .await
     .unwrap();
@@ -2275,6 +2327,8 @@ async fn eval_rejects_invalid_max_p95_ms_before_sending_http_requests() {
             stream: false,
             require_provider: None,
             out_metrics: None,
+            delay_ms: 0,
+            max_retries: 0,
         })
         .await
         .expect_err("invalid max_p95_ms must fail");
@@ -2338,4 +2392,246 @@ async fn eval_rejects_invalid_max_p95_ms_before_sending_http_requests() {
         "invalid --max-p95-ms must fail before sending HTTP requests"
     );
     let _ = std::fs::remove_file(&ds_path);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eval_delay_ms_parses_default_zero_and_paces_rows() {
+    let cli_default = Cli::try_parse_from([
+        "gw-cli",
+        "eval",
+        "--dataset",
+        "eval/dev.jsonl",
+        "--url",
+        "http://127.0.0.1:8787",
+        "--api-key",
+        "gw_live_test",
+    ])
+    .expect("parse eval default delay_ms");
+    match cli_default.command {
+        Commands::Eval { delay_ms, .. } => assert_eq!(delay_ms, 0),
+        _ => panic!("expected Eval command"),
+    }
+
+    let cli_custom = Cli::try_parse_from([
+        "gw-cli",
+        "eval",
+        "--dataset",
+        "eval/dev.jsonl",
+        "--url",
+        "http://127.0.0.1:8787",
+        "--api-key",
+        "gw_live_test",
+        "--delay-ms",
+        "1200",
+    ])
+    .expect("parse eval custom delay_ms");
+    match cli_custom.command {
+        Commands::Eval { delay_ms, .. } => assert_eq!(delay_ms, 1200),
+        _ => panic!("expected Eval command"),
+    }
+
+    let ds_path = temp_path("eval-delay-ms", "jsonl");
+    let row = serde_json::json!({
+        "id": "delay-test-row",
+        "task_type": "json_extract",
+        "messages": [{"role": "user", "content": "hi"}],
+        "json_schema": {
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"],
+            "additionalProperties": false
+        },
+        "expected_json": {"ok": true},
+        "should_abstain": false
+    });
+    std::fs::write(&ds_path, format!("{row}\n{row}\n")).unwrap();
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            (
+                StatusCode::OK,
+                [(
+                    axum::http::header::HeaderName::from_static("x-gw-provider"),
+                    "groq",
+                )],
+                axum::Json(json!({
+                    "choices": [{"message": {"role": "assistant", "content": "{\"ok\":true}"}}]
+                })),
+            )
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let started = std::time::Instant::now();
+    let outcome = run_eval(&EvalConfig {
+        dataset: ds_path.clone(),
+        limit: Some(2),
+        route: "auto:fastest".to_string(),
+        url: format!("http://{addr}"),
+        api_key: "gw_live_test".to_string(),
+        baseline: None,
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.0,
+        max_p95_ms: None,
+        min_f1_ratio: 0.90,
+        stream: false,
+        require_provider: None,
+        out_metrics: None,
+        delay_ms: 25,
+        max_retries: 0,
+    })
+    .await
+    .expect("run_eval with delay_ms");
+    let elapsed = started.elapsed();
+    let _ = std::fs::remove_file(&ds_path);
+
+    assert!(outcome.success, "eval failed: {}", outcome.stderr);
+    assert!(
+        elapsed >= std::time::Duration::from_millis(20),
+        "expected >= 20ms sleep between 2 rows, got {elapsed:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eval_max_retries_retries_transient_502_but_never_400_and_validates_bounds() {
+    let ds_path = temp_path("eval-max-retries", "jsonl");
+    let row = serde_json::json!({
+        "id": "retry-test-row",
+        "task_type": "json_extract",
+        "messages": [{"role": "user", "content": "hi"}],
+        "json_schema": {
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"],
+            "additionalProperties": false
+        },
+        "expected_json": {"ok": true},
+        "should_abstain": false
+    });
+    std::fs::write(&ds_path, format!("{row}\n")).unwrap();
+
+    // Rejects > 5 before sending HTTP requests
+    let bad_err = run_eval(&EvalConfig {
+        dataset: ds_path.clone(),
+        limit: Some(1),
+        route: "auto:fastest".to_string(),
+        url: "http://127.0.0.1:9".to_string(),
+        api_key: "gw_live_test".to_string(),
+        baseline: None,
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.0,
+        max_p95_ms: None,
+        min_f1_ratio: 0.90,
+        stream: false,
+        require_provider: None,
+        out_metrics: None,
+        delay_ms: 0,
+        max_retries: 6,
+    })
+    .await
+    .expect_err("max_retries > 5 must fail");
+    assert!(bad_err.to_string().contains("--max-retries"));
+
+    // Retries transient 502 once and succeeds on attempt 2
+    let hits_502 = Arc::new(AtomicUsize::new(0));
+    let hits_502_srv = Arc::clone(&hits_502);
+    let app_502 = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let cnt = Arc::clone(&hits_502_srv);
+            async move {
+                let n = cnt.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    (StatusCode::BAD_GATEWAY, axum::Json(json!({"error": "transient"})))
+                } else {
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "choices": [{"message": {"role": "assistant", "content": "{\"ok\":true}"}}]
+                        })),
+                    )
+                }
+            }
+        }),
+    );
+    let listener_502 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_502 = listener_502.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener_502, app_502).await.unwrap() });
+
+    let ok_outcome = run_eval(&EvalConfig {
+        dataset: ds_path.clone(),
+        limit: Some(1),
+        route: "auto:fastest".to_string(),
+        url: format!("http://{addr_502}"),
+        api_key: "gw_live_test".to_string(),
+        baseline: None,
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.0,
+        max_p95_ms: None,
+        min_f1_ratio: 0.90,
+        stream: false,
+        require_provider: None,
+        out_metrics: None,
+        delay_ms: 0,
+        max_retries: 1,
+    })
+    .await
+    .expect("run_eval 502 retry");
+    assert!(
+        ok_outcome.success,
+        "expected retry recovery, got: {}",
+        ok_outcome.stderr
+    );
+    assert_eq!(hits_502.load(Ordering::SeqCst), 2);
+
+    // Never retries HTTP 400
+    let hits_400 = Arc::new(AtomicUsize::new(0));
+    let hits_400_srv = Arc::clone(&hits_400);
+    let app_400 = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let cnt = Arc::clone(&hits_400_srv);
+            async move {
+                cnt.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(json!({"error": "invalid_request"})),
+                )
+            }
+        }),
+    );
+    let listener_400 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_400 = listener_400.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener_400, app_400).await.unwrap() });
+
+    let fail_outcome = run_eval(&EvalConfig {
+        dataset: ds_path.clone(),
+        limit: Some(1),
+        route: "auto:fastest".to_string(),
+        url: format!("http://{addr_400}"),
+        api_key: "gw_live_test".to_string(),
+        baseline: None,
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.0,
+        max_p95_ms: None,
+        min_f1_ratio: 0.90,
+        stream: false,
+        require_provider: None,
+        out_metrics: None,
+        delay_ms: 0,
+        max_retries: 2,
+    })
+    .await
+    .expect("run_eval 400 fail-fast");
+    let _ = std::fs::remove_file(&ds_path);
+
+    assert!(!fail_outcome.success);
+    assert_eq!(
+        hits_400.load(Ordering::SeqCst),
+        1,
+        "400 must not be retried"
+    );
 }

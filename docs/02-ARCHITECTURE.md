@@ -102,7 +102,7 @@ sequenceDiagram
         U-->>W: SSE stream chunks
         W-->>C: Pass-through SSE chunks (0-buffer) + X-GW-* headers
         W-)D1: [waitUntil] Insert request_log + update provider_health EWMA + flywheel_sample
-        W-)O: [waitUntil] Batch Langfuse ingestion + Grafana OTLP HTTP/JSON
+        W-)O: [waitUntil] Langfuse v4 OTLP & Scores API + Grafana OTLP HTTP/JSON
     end
 ```
 

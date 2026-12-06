@@ -1324,6 +1324,31 @@ describe("Task 4: Smart Router, Precedence Matrix, Filters & Circuit Breaker", (
         nowSec,
       ).map((c) => c.provider);
       expect(jsonDistilledProviders[0]).toBe("cf-byo-lora");
+
+      // Teacher routes (auto:fastest, auto:quota, auto:smart) must NOT route json_schema
+      // requests to cf-byo-lora because invokeWorkersAi strips response_format.
+      for (const teacherMode of ["auto:fastest", "auto:quota", "auto:smart"] as const) {
+        const jsonTeacherCtx = resolveRoutingContext(
+          new Request("https://gw.test/v1/chat/completions", { method: "POST" }),
+          makeBody({
+            model: teacherMode,
+            response_format: {
+              type: "json_schema",
+              json_schema: { name: "extract", schema: { type: "object" } },
+            },
+          }),
+          makeAuth(),
+          loraEnv,
+        );
+        const jsonTeacherProviders = selectCandidates(
+          jsonTeacherCtx,
+          makeHealthMap({}, nowSec),
+          loraEnv,
+          nowSec,
+        ).map((c) => c.provider);
+        expect(jsonTeacherProviders).not.toContain("cf-byo-lora");
+        expect(jsonTeacherProviders).not.toContain("workers-ai");
+      }
     });
   });
 });

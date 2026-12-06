@@ -9,9 +9,11 @@ third-party dependencies.
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import inspect
 import json
+import logging
 import math
 import os
 import re
@@ -55,6 +57,7 @@ HF_CACHE_VOLUME_NAME = "gw-hf-cache"
 ARTIFACTS_VOLUME_NAME = "gw-train-artifacts"
 _OUTPUT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _HF_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?$")
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -173,11 +176,15 @@ def validate_modal_config(cfg: ModalTrainingConfig) -> None:
     if not (0.0 < sim_thresh <= 1.0):
         raise ValueError(f"similarity_threshold ({sim_thresh}) must be in (0, 1]")
     if cfg.hf_repo is not None:
-        cleaned_repo = cfg.hf_repo.strip() if isinstance(cfg.hf_repo, str) else ""
+        if not isinstance(cfg.hf_repo, str) or any(ch.isspace() for ch in cfg.hf_repo):
+            raise ValueError(
+                f"hf_repo must be a valid Hugging Face repo id (e.g. 'org/model'), got {cfg.hf_repo!r}"
+            )
+        segments = cfg.hf_repo.split("/")
         if (
-            not cleaned_repo
-            or ".." in cleaned_repo.split("/")
-            or not _HF_REPO_RE.fullmatch(cleaned_repo)
+            not cfg.hf_repo
+            or any(seg in {"", ".", ".."} or ".." in seg for seg in segments)
+            or not _HF_REPO_RE.fullmatch(cfg.hf_repo)
         ):
             raise ValueError(
                 f"hf_repo must be a valid Hugging Face repo id (e.g. 'org/model'), got {cfg.hf_repo!r}"
@@ -203,6 +210,90 @@ def _extract_assistant_body_from_template(
     return suffix or fallback
 
 
+def _extract_dpo_turn(value: Any) -> tuple[str, Mapping[str, Any] | None]:
+    """Safely extract display text and optional message mapping from a DPO turn."""
+    if value is None:
+        return "", None
+    if isinstance(value, str):
+        return value, None
+    if isinstance(value, Mapping):
+        msg: Mapping[str, Any] = value
+    elif isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+        if not value:
+            return "", None
+        first = value[0]
+        if not isinstance(first, Mapping):
+            return (str(first) if first is not None else ""), None
+        msg = first
+    else:
+        return str(value), None
+
+    raw_content = msg.get("content")
+    if isinstance(raw_content, str):
+        text = raw_content
+    elif raw_content is None:
+        text = ""
+    elif isinstance(raw_content, (Mapping, list)):
+        text = json.dumps(raw_content, ensure_ascii=False)
+    else:
+        text = str(raw_content)
+
+    if not text and isinstance(msg.get("tool_calls"), list) and msg["tool_calls"]:
+        text = json.dumps({"tool_calls": msg["tool_calls"]}, ensure_ascii=False)
+    return text, msg
+
+
+def _build_tool_call_assistant_msg(
+    raw_text: str,
+    turn_msg: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Build an assistant message with normalized ``tool_calls`` if valid non-empty tool calls exist."""
+    raw_tcs: Any = None
+    if turn_msg is not None and isinstance(turn_msg.get("tool_calls"), list) and turn_msg["tool_calls"]:
+        raw_tcs = turn_msg["tool_calls"]
+    elif raw_text:
+        try:
+            parsed = json.loads(raw_text)
+        except (json.JSONDecodeError, TypeError):
+            parsed = None
+        if isinstance(parsed, Mapping):
+            raw_tcs = parsed.get("tool_calls")
+
+    if not isinstance(raw_tcs, list) or not raw_tcs:
+        return None
+
+    formatted_tcs: list[dict[str, Any]] = []
+    for i, tc in enumerate(raw_tcs):
+        if not isinstance(tc, Mapping):
+            continue
+        fn_obj = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
+        tc_name = tc.get("name") or fn_obj.get("name")
+        if not isinstance(tc_name, str) or not tc_name.strip():
+            continue
+        tc_args = (
+            tc.get("arguments")
+            if "arguments" in tc and tc.get("arguments") is not None
+            else fn_obj.get("arguments", {})
+        )
+        formatted_tcs.append(
+            {
+                "id": str(tc.get("id") or f"call_{i}"),
+                "type": "function",
+                "function": {
+                    "name": tc_name,
+                    "arguments": tc_args,
+                },
+            }
+        )
+    if not formatted_tcs:
+        return None
+    return {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": formatted_tcs,
+    }
+
+
 def format_dpo_examples(
     tokenizer: Any,
     sft_rows: Sequence[Mapping[str, Any]],
@@ -217,7 +308,7 @@ def format_dpo_examples(
 
     formatted: list[dict[str, str]] = []
     for row in dpo_rows:
-        raw_prompt = row["prompt"]
+        raw_prompt = row.get("prompt", "")
         row_id = str(row.get("id") or "")
         sft_key = row_id[:-4] if row_id.endswith("-dpo") else row_id
         matched_sft = sft_by_id.get(sft_key)
@@ -233,15 +324,13 @@ def format_dpo_examples(
                 tools=tools,
             )
             if isinstance(raw_prompt, list)
-            else str(raw_prompt)
+            else ("" if raw_prompt is None else str(raw_prompt))
         )
-        chosen_str = row["chosen"][0]["content"] if isinstance(row["chosen"], list) else str(row["chosen"])
-        rejected_str = (
-            row["rejected"][0]["content"] if isinstance(row["rejected"], list) else str(row["rejected"])
-        )
+        chosen_str, chosen_turn_msg = _extract_dpo_turn(row.get("chosen"))
+        rejected_str, rejected_turn_msg = _extract_dpo_turn(row.get("rejected"))
 
-        # Render chosen tool_call responses via the model chat template so DPO
-        # reinforces native tool_call formatting (e.g. Qwen3.5 <tool_call> XML).
+        # Render tool_call responses via the model chat template so DPO contrasts
+        # native tool_call formatting (e.g. Qwen3.5 <tool_call> XML) cleanly.
         if row.get("task_type") == "tool_call" and isinstance(raw_prompt, list):
             chosen_msg: dict[str, Any] | None = None
             if matched_sft and isinstance(matched_sft.get("messages"), list):
@@ -250,39 +339,7 @@ def format_dpo_examples(
                         chosen_msg = dict(msg)
                         break
             if chosen_msg is None:
-                try:
-                    parsed_chosen = json.loads(chosen_str)
-                except json.JSONDecodeError:
-                    parsed_chosen = None
-                raw_tcs = parsed_chosen.get("tool_calls") if isinstance(parsed_chosen, Mapping) else None
-                if isinstance(raw_tcs, list) and raw_tcs:
-                    formatted_tcs: list[dict[str, Any]] = []
-                    for i, tc in enumerate(raw_tcs):
-                        if not isinstance(tc, Mapping):
-                            continue
-                        fn_obj = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
-                        tc_name = tc.get("name") or fn_obj.get("name") or ""
-                        tc_args = (
-                            tc.get("arguments")
-                            if "arguments" in tc and tc.get("arguments") is not None
-                            else fn_obj.get("arguments", {})
-                        )
-                        formatted_tcs.append(
-                            {
-                                "id": str(tc.get("id") or f"call_{i}"),
-                                "type": "function",
-                                "function": {
-                                    "name": str(tc_name),
-                                    "arguments": tc_args,
-                                },
-                            }
-                        )
-                    if formatted_tcs:
-                        chosen_msg = {
-                            "role": "assistant",
-                            "content": "",
-                            "tool_calls": formatted_tcs,
-                        }
+                chosen_msg = _build_tool_call_assistant_msg(chosen_str, chosen_turn_msg)
             if chosen_msg and chosen_msg.get("tool_calls"):
                 full_chosen = apply_chat_template_no_thinking(
                     tokenizer,
@@ -292,6 +349,19 @@ def format_dpo_examples(
                     tools=tools,
                 )
                 chosen_str = _extract_assistant_body_from_template(full_chosen, prompt_str, chosen_str)
+
+            rejected_msg = _build_tool_call_assistant_msg(rejected_str, rejected_turn_msg)
+            if rejected_msg and rejected_msg.get("tool_calls"):
+                full_rejected = apply_chat_template_no_thinking(
+                    tokenizer,
+                    [*raw_prompt, rejected_msg],
+                    tokenize=False,
+                    add_generation_prompt=False,
+                    tools=tools,
+                )
+                rejected_str = _extract_assistant_body_from_template(
+                    full_rejected, prompt_str, rejected_str
+                )
 
         formatted.append(
             {"prompt": prompt_str, "chosen": chosen_str, "rejected": rejected_str}
@@ -334,6 +404,15 @@ def _train_bf16_sft_and_dpo_remote(
     from trl import DPOConfig, DPOTrainer, SFTConfig, SFTTrainer
 
     base_model = cfg_dict["base_model"]
+    track = cfg_dict["track"]
+    effective_sft_rows = (
+        [r for r in sft_rows if r.get("task_type") in (None, "json_extract")]
+        if track == "track_c"
+        else list(sft_rows)
+    )
+    if not effective_sft_rows:
+        raise ValueError("SFT dataset has 0 eligible rows for training")
+
     out_dir = Path("/artifacts") / cfg_dict["output_name"]
     sft_dir = out_dir / "sft"
     final_dir = out_dir / "final"
@@ -384,10 +463,14 @@ def _train_bf16_sft_and_dpo_remote(
                     extract_sft_messages(row, require_assistant=True),
                     tokenize=False,
                     add_generation_prompt=False,
-                    tools=row.get("tools") if isinstance(row.get("tools"), list) and row.get("tools") else None,
+                    tools=(
+                        None
+                        if track == "track_c"
+                        else (row.get("tools") if isinstance(row.get("tools"), list) and row.get("tools") else None)
+                    ),
                 )
             }
-            for row in sft_rows
+            for row in effective_sft_rows
         ]
         sft_ds = Dataset.from_list(sft_texts)
         sft_args = build_sft_config(
@@ -415,8 +498,9 @@ def _train_bf16_sft_and_dpo_remote(
         if on_sft_saved is not None:
             on_sft_saved()
 
-    if dpo_rows and cfg_dict["track"] == "track_b" and not cfg_dict.get("no_dpo"):
-        dpo_formatted = format_dpo_examples(tokenizer, sft_rows, dpo_rows)
+    ran_dpo = bool(dpo_rows and track == "track_b" and not cfg_dict.get("no_dpo"))
+    if ran_dpo:
+        dpo_formatted = format_dpo_examples(tokenizer, effective_sft_rows, dpo_rows)
         dpo_ds = Dataset.from_list(dpo_formatted)
 
         dpo_params = inspect.signature(DPOConfig).parameters
@@ -450,6 +534,7 @@ def _train_bf16_sft_and_dpo_remote(
             del sft_trainer
         if model is not None:
             del model
+        gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -483,22 +568,30 @@ def _train_bf16_sft_and_dpo_remote(
         elif "ref" in getattr(dpo_trainer.model, "peft_config", {}):
             dpo_trainer.model.delete_adapter("ref")
         dpo_trainer.model.save_pretrained(str(final_dir))
+        del dpo_trainer, policy_model, dpo_base_model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
     else:
-        final_dir.mkdir(parents=True, exist_ok=True)
-        if sft_trainer is not None:
+        if sft_ready:
+            if final_dir.exists():
+                shutil.rmtree(final_dir)
+            shutil.copytree(sft_dir, final_dir)
+        elif sft_trainer is not None:
+            final_dir.mkdir(parents=True, exist_ok=True)
             sft_trainer.model.save_pretrained(str(final_dir))
-        elif sft_ready:
-            shutil.copytree(sft_dir, final_dir, dirs_exist_ok=True)
 
     tokenizer.save_pretrained(str(final_dir))
 
     # Ensure unquantized CF BYO-LoRA metadata on Track C export.
     adapter_cfg_path = final_dir / "adapter_config.json"
-    if cfg_dict["track"] == "track_c" and adapter_cfg_path.is_file():
+    if track == "track_c" and adapter_cfg_path.is_file():
         adapter_cfg = json.loads(adapter_cfg_path.read_text(encoding="utf-8"))
         adapter_cfg["model_type"] = "mistral"
         adapter_cfg["quantization"] = "none"
         adapter_cfg.pop("quantization_config", None)
+        adapter_cfg.pop("load_in_4bit", None)
+        adapter_cfg.pop("load_in_8bit", None)
         adapter_cfg_path.write_text(json.dumps(adapter_cfg, indent=2) + "\n", encoding="utf-8")
         cf_validation = validate_cf_byo_lora_adapter(final_dir)
     else:
@@ -506,8 +599,8 @@ def _train_bf16_sft_and_dpo_remote(
 
     return {
         "output_dir": str(final_dir),
-        "sft_samples": len(sft_rows),
-        "dpo_samples": len(dpo_rows),
+        "sft_samples": len(effective_sft_rows),
+        "dpo_samples": len(dpo_rows) if ran_dpo else 0,
         "cf_validation": cf_validation,
     }
 
@@ -540,6 +633,15 @@ def _maybe_upload_to_hf_hub(
     return {"uploaded": True, "repo_id": repo_id}
 
 
+def _warn_if_missing_modal_hf_secret(cfg: ModalTrainingConfig) -> None:
+    if cfg.hf_repo and not os.environ.get("MODAL_HF_SECRET_NAME", "").strip():
+        _LOGGER.warning(
+            "hf_repo=%r is set while MODAL_HF_SECRET_NAME is unset; "
+            "Modal remote job will not mount an HF_TOKEN secret.",
+            cfg.hf_repo,
+        )
+
+
 def _prepare_clean_datasets(
     cfg: ModalTrainingConfig,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int], dict[str, int], str | None]:
@@ -554,9 +656,18 @@ def _prepare_clean_datasets(
         similarity_threshold=cfg.similarity_threshold,
         stats_out=sft_stats,
     )
+    if cfg.track == "track_c":
+        filtered_c: list[dict[str, Any]] = []
+        for row in clean_sft:
+            if row.get("task_type") not in (None, "json_extract"):
+                continue
+            row_copy = dict(row)
+            row_copy.pop("tools", None)
+            filtered_c.append(row_copy)
+        clean_sft = filtered_c
     if not clean_sft:
         raise ValueError(
-            f"SFT dataset {cfg.sft_dataset_path} has 0 remaining samples after held_out filtering"
+            f"SFT dataset {cfg.sft_dataset_path} has 0 remaining samples after filtering"
         )
 
     clean_dpo: list[dict[str, Any]] = []
@@ -716,6 +827,7 @@ if _modal is not None:
                 no_dpo=no_dpo,
             )
             clean_sft, clean_dpo, sft_stats, dpo_stats, _ = _prepare_clean_datasets(cfg)
+            _warn_if_missing_modal_hf_secret(cfg)
             remote_result = run_bf16_dpo_job.remote(asdict(cfg), clean_sft, clean_dpo)
             print(
                 json.dumps(
@@ -799,6 +911,7 @@ def run_modal_pipeline(
         target.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     if not dry_run:
+        _warn_if_missing_modal_hf_secret(cfg)
         app, run_bf16_dpo_job, _, _ = create_modal_app()
         with app.run():
             summary["remote_result"] = run_bf16_dpo_job.remote(

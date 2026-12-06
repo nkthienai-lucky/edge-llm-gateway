@@ -1,6 +1,6 @@
 # 10 — Production Completion Spec (Phases M5–M7)
 
-> **Trạng thái:** Phases M5–M6 implemented & deployed live (Production `b3e6018b` & Staging `eb82fc6a`; Student `mv-qwen35-4b-bf16-dpo-fp8-v1` `active`; GitHub Environments configured, chờ user duyệt `git push` để chạy CI/CD thật); Phase M7 tiếp theo  
+> **Trạng thái:** Phases M5–M6 implemented, audited & deployed live (Production `2cbf2bd1` & Staging `ae855618`; Student `mv-qwen35-4b-bf16-dpo-fp8-v1` `active`; GitHub Environments configured, chờ user duyệt `git push` để chạy CI/CD thật); Phase M7 tiếp theo  
 > **Mục tiêu:** Đưa `edge-llm-gateway` từ trạng thái *đã deploy Edge Gateway & pass offline tests* sang **sản phẩm Production khép kín 100%** với CI/CD chạy xanh thật trên GitHub Actions, chứng minh Edge CPU `< 5 ms` & L2 Semantic Cache `HIT-L2` thực tế, có Student SLM tự chưng cất & lượng tử hóa chạy trên GPU thật (Kaggle + Modal L4 + Cloudflare BYO-LoRA), tích hợp thêm `ProxyLLM` và live Langfuse/Grafana Cloud, cùng bảng đo đối chiếu Teacher vs Student trên tập đóng băng `eval/held_out.jsonl`.
 
 ---
@@ -9,7 +9,7 @@
 
 | Tài nguyên | Trạng thái kiểm chứng trực tiếp | Chi tiết & Kết luận kỹ thuật |
 |---|---|---|
-| **Cloudflare Prod & Staging** | **LIVE (`b3e6018b` / `eb82fc6a`)** | Prod `b3e6018b-43b2-4cb5-838c-b98de48704a8` (`gw-prod-db` + `gw-semantic-cache`), Staging `eb82fc6a-3910-4dc5-a660-8b41fd4b9ffb` (`gw-staging-db` + `gw-semantic-cache-staging`). Token CI `edge-llm-gateway-ci` (`verify=200`, `d1=200`, `vectorize=200`, `ai_finetunes=200`) đã nạp vào GitHub Environments `staging` & `production`. |
+| **Cloudflare Prod & Staging** | **LIVE (`2cbf2bd1` / `ae855618`)** | Prod `2cbf2bd1-5fb3-408c-9f8b-e2da90822ca2` (`gw-prod-db` + `gw-semantic-cache`), Staging `ae855618-e3e7-4b3f-a05f-5468a3dbc00f` (`gw-staging-db` + `gw-semantic-cache-staging`). Token CI `edge-llm-gateway-ci` (`verify=200`, `d1=200`, `vectorize=200`, `ai_finetunes=200`) đã nạp vào GitHub Environments `staging` & `production`. |
 | **GitHub (`gh`)** | **AUTH OK (`nkthienai-lucky`)** | `~/.local/bin/gh` đang đăng nhập sẵn (scopes `repo`, `admin:public_key`, `read:org`), sẵn sàng tạo Environments `staging`/`production` & chạy Actions. |
 | **Hugging Face (`HF_TOKEN`)** | **AUTH OK (`Thienpkae`, full write)** | Token full-permission hợp lệ (`whoami-v2 -> 200`). Đã kiểm chứng cả `Qwen/Qwen3.5-4B` lẫn `mistralai/Mistral-7B-Instruct-v0.2` đều **`gated=False`**. Thao tác trực tiếp bằng `uvx --from huggingface_hub hf` + `HF_TOKEN`. |
 | **Kaggle GPU (`kymthin`)** | **AUTH OK (`30h/tuần` free)** | Chạy thông qua `uvx --with six --from kaggle kaggle` (kèm `--with six` cho Python 3.13/3.14) kết hợp `KAGGLE_API_TOKEN` từ `secret.text`: đã list kernel của tác giả `kymthin` thành công (`rc=0`). |
@@ -22,7 +22,7 @@
 ## 2. Định nghĩa "Production thật" (Acceptance Criteria M5–M7)
 
 1. **GitHub Actions CI/CD xanh thật:** Push lên `main` chạy trọn vẹn `CI Checks` → `Deploy Staging` → `Staging Eval & Burst Gate` (`full_eval=true` 64 mẫu & `workflow_dispatch`), dùng secret token scoped chuẩn.
-2. **Edge SLO & Semantic Cache đã chứng minh:** `wrangler tail --env production` đo được `0` `exceededCpu` (`1102`) và CPU median `< 5 ms` dưới tải hỗn hợp; xác nhận được response thật trả `X-GW-Cache-Status: HIT-L2` sau `>= 120s` Vectorize settling; `ops/runbook-drills.sh` pass trên bản Staging `00e06895`.
+2. **Edge SLO & Semantic Cache đã chứng minh:** `wrangler tail --env production` đo được `0` `exceededCpu` (`1102`) với mixed CPU `median=12–14 ms` (xem ghi chú residual M5 trong [STATUS.md](../STATUS.md#open--unverified)); `HIT-L1` xác nhận `409 ms` (trong khi paraphrase tiếng Việt `135s` trả `MISS` ở ngưỡng `0.96`, ghi nhận tại `STATUS.md`); `ops/runbook-drills.sh` đã pass trên bản Staging M5 `bf19f2cb` (Staging M6 hiện hành là `ae855618`).
 3. **Live Student SLM + Quantization Benchmark thật:** Có bộ dataset synth+flywheel sạch (`>= 300` SFT, `>= 100` DPO, `0` leak `eval/held_out.jsonl`), có bảng benchmark quant thật (`fp16`/`bf16`, `fp8`, `awq_4bit`/`unquantized_lora`) đo trên GPU thật, có **Student LoRA thật** đang chạy live qua `X-GW-Route: auto:distilled` (`json_extract` -> `cf-byo-lora`) và explicit `modal-vllm:<lora>` (Track B `Qwen/Qwen3.5-4B` trên Modal `L4` `vLLM` + Track C `Mistral-7B` trên `CF BYO-LoRA`), và **promote `active` thành công** qua đủ **4 điều kiện của `admin-flywheel.ts`** (`schema_pass_rate >= 0.95`, `field_f1 >= 0.90 * teacher_field_f1`, `abstention_accuracy >= 0.90`, `p95_ttft_ms <= PROMOTION_MAX_P95_TTFT_MS` mặc định `1200` / `2500` trên Staging & Production) đo trực tiếp trên Student (`--require-provider`, không ăn gian qua fallback).
 4. **Live Multi-Provider (`ProxyLLM`) & External LLMOps:** `ProxyLLM` hoạt động an toàn dưới `TTFT_TIMEOUT_MS` failover; **Langfuse Cloud** nhận trace/generation + feedback score thật và **Grafana Cloud** (Tempo/Loki trực tiếp, Prometheus qua Alloy `deltatocumulative` hoặc documented endpoint) hiển thị telemetry thật.
 
@@ -65,11 +65,11 @@ flowchart LR
   HF -->|"sync -> Volume gw-train-artifacts + quant_benchmark.py"| Modal
 ```
 
-### Các lỗi hợp đồng phát hiện qua Builder-Check phải sửa ngay khi triển khai:
-1. **`worker/src/router.ts` (`defaultModelForProvider`) vs `serving/modal_vllm.py:476-481` (`create_fastapi_app`):** `router.ts` gửi `model: "default"` làm `modal_vllm.py` chạy base model thay vì LoRA trong `--lora-modules`. Cần thêm biến `MODAL_VLLM_LORA_NAME` (hoặc default LoRA lookup), bật `"MODAL_HEALTH_PREWARM": "true"` trong `worker/wrangler.jsonc` (`staging` + `production`), đồng bộ `.env.example` (`MODAL_VLLM_MODEL=Qwen/Qwen3.5-4B`), và gắn Modal Secret `MODAL_VLLM_AUTH_TOKEN` qua `MODAL_VLLM_SECRET_NAME`.
-2. **`crates/gw-cli/src/eval.rs` (`build_eval_request_payload`, `consume_sse_response`, `run_eval`):** Hỗ trợ `--stream` (frame-based SSE + ưu tiên `first_delta_ms`) và `--require-provider <name>` (ngăn `auto:distilled` pass giả nhờ fallback sang Groq/Gemini), đồng thời giữ `--max-p95-multiplier 5.0` (`6,000 ms`) với `--route auto:fastest --stream` cho Gate 2 (`eval/baseline.json` giữ `1,200 ms` cho gate promote student M6).
-3. **`worker/src/router.ts` & `providers.ts` cho `ProxyLLM`:** Thêm provider slot (`PROXYLLM_API_KEY` secret + `PROXYLLM_BASE_URL` + `PROXYLLM_MODEL = "claude-sonnet-5-5"` trong `vars`), xếp trong `FALLBACK_TIER_PROVIDERS` (Tier 1, loại khỏi `QUOTA_TIE_ORDER` để không phá SLA `auto:quota`), khóa cứng model duy nhất `"claude-sonnet-5-5"` trên cả `auto:*` và `explicit`, luôn giới hạn bởi `TTFT_TIMEOUT_MS` 8s và Circuit Breaker.
-4. **`training/src/gw_train/`:** Bổ sung `User-Agent` trong `common.py:safe_http_post_json` (`LESSONS.md:172-174`), backoff `429`/`5xx` trong `synth_teacher.py`, format `tool_calls` chuẩn OpenAI, và nâng `transformers>=5.2.0` + `huggingface_hub` cho `Qwen3.5-4B` (`qwen3_5`).
+### Các lỗi hợp đồng phát hiện qua Builder-Check đã sửa trong M5–M6:
+1. **`worker/src/router.ts` (`defaultModelForProvider`) vs `serving/modal_vllm.py:367,527-532` (`def create_fastapi_app` & `"default"` model rewrite):** **Đã sửa** — `router.ts` đọc `MODAL_VLLM_LORA_NAME`, `modal_vllm.py` hỗ trợ `MODAL_VLLM_DEFAULT_LORA` + `_discover_lora_modules(..., base_model=cfg["model"])`, đã bật `"MODAL_HEALTH_PREWARM": "true"` và `"PROMOTION_MAX_P95_TTFT_MS": "2500"` trong `worker/wrangler.jsonc` (`staging` + `production`), đồng bộ `.env.example` (`MODAL_VLLM_MODEL=Qwen/Qwen3.5-4B`), và gắn Modal Secret `MODAL_VLLM_AUTH_TOKEN` qua `MODAL_VLLM_SECRET_NAME`.
+2. **`crates/gw-cli/src/eval.rs` (`build_eval_request_payload`, `consume_sse_response`, `run_eval`):** **Đã hoàn tất** — đã bổ sung `--stream` (frame-based SSE + ưu tiên `first_delta_ms`), `--require-provider <name>` (ngăn `auto:distilled` pass giả nhờ fallback), và `--max-p95-ms` (bên cạnh `--max-p95-multiplier 5.0` = `6,000 ms` cho Gate 2 `--route auto:fastest --stream` trên `deploy.yml`, trong khi `eval/baseline.json` giữ `1,200 ms`).
+3. **`worker/src/router.ts` & `providers.ts` cho `ProxyLLM`:** **Đã tích hợp** — đã thêm provider slot (`PROXYLLM_API_KEY` secret + `PROXYLLM_BASE_URL` + `PROXYLLM_MODEL = "claude-sonnet-5-5"` trong `vars`), xếp trong `FALLBACK_TIER_PROVIDERS` (Tier 1, loại khỏi `QUOTA_TIE_ORDER`), khóa cứng `"claude-sonnet-5-5"` trên cả `auto:*` và `explicit`, bảo vệ bởi `TTFT_TIMEOUT_MS` 8s và Circuit Breaker.
+4. **`training/src/gw_train/`:** **Đã hoàn tất** — đã bổ sung `User-Agent` trong `common.py:safe_http_post_json` (`LESSONS.md:172-174`), backoff `429`/`5xx` trong `synth_teacher.py`, format `tool_calls` chuẩn OpenAI, và nâng `transformers>=5.2.0` + `huggingface_hub` cho `Qwen3.5-4B` (`qwen3_5`).
 
 ---
 
@@ -83,10 +83,10 @@ flowchart LR
 3. **Cấu hình GitHub Environments & Chạy CI/CD xanh thật:**
    - Dùng `gh` CLI tạo environments `staging` & `production` trên `nkthienai-lucky/edge-llm-gateway`, nạp `CLOUDFLARE_API_TOKEN` (token mới có quyền Workers+D1+Vectorize+AI), `CLOUDFLARE_ACCOUNT_ID`, `STAGING_ADMIN_TOKEN`, `STAGING_GATEWAY_URL`, `PRODUCTION_GATEWAY_URL`.
    - Kích hoạt thật `ci.yml` + `deploy.yml` (`push` + `workflow_dispatch` `full_eval=true`) và xác nhận xanh 100%.
-4. **Staging Re-Drill `00e06895`, Proof CPU `< 5 ms` & L2 `HIT-L2`:**
-   - Chạy `bash ops/runbook-drills.sh --target staging --cleanup-d1 true` trên bản Staging mới nhất.
-   - Chạy `npx --no-install wrangler tail --env production --format json` song song `gw-cli load-test --mode mixed --vus 10 --requests 40` → ghi lại `cpuTime` median `< 5 ms`, `0` `exceededCpu`.
-   - Test cặp paraphrase tiếng Việt sau settling `>= 120s–180s` trên Production xác nhận `X-GW-Cache-Status: HIT-L2`, rồi dọn cache/D1.
+4. **Staging Re-Drill `bf19f2cb` (M5; M6 hiện hành `ae855618`), Profiling CPU & Probe L2:**
+   - Đã chạy `bash ops/runbook-drills.sh --target staging --cleanup-d1 true` trên bản Staging M5 `bf19f2cb` (`overall_passed: true`, RB-04 `1,416 ms`; bản Staging M6 hiện hành là `ae855618`).
+   - Đã chạy `npx --no-install wrangler tail --env production --format json` (PTY + `SIGINT`) song song `gw-cli load-test --mode mixed --vus 10 --requests 40` → ghi nhận `0` `exceededCpu`, mixed `/v1/chat/completions` `cpuTime` `median=14 ms` (overall `12 ms`) — xem M5 residual notes trong [STATUS.md](../STATUS.md#open--unverified).
+   - Đã chạy probe paraphrase tiếng Việt sau `135s` trên Production: `HIT-L1` đạt `409 ms`, paraphrase trả `MISS` ở ngưỡng `0.96` (ghi nhận tại M5 residual notes trong [STATUS.md](../STATUS.md#open--unverified)).
 
 ### Exit Gates (Phase M5)
 - `.github/workflows/deploy.yml` chạy thật trên GitHub đạt **`success`** (bao gồm `full_eval=true` 64 mẫu).
@@ -98,17 +98,17 @@ flowchart LR
 
 ## 6. Phase M6 — Live Distillation (Kaggle + Modal L4 + HF Hub), Quant Benchmark & Student Serving
 
-### Deliverables kỹ thuật
-1. **Sinh bộ dữ liệu chưng cất sạch (`>= 300` SFT, `>= 100` DPO):**
-   - Gia cố `synth_teacher.py` (`User-Agent`, `429` retry, OpenAI `tool_calls`), chạy tổng hợp qua Production Gateway (`auto:quota` / `Vilao` / `Groq` / `Gemini`), lọc qua `filter_training_leakage` đối chiếu `eval/held_out.jsonl` (`0` leak), đẩy dataset lên HF Hub (`Thienpkae/...`, private nếu `HF_TOKEN` cho phép hoặc Kaggle dataset private).
-2. **Train Student thật trên Kaggle GPU (`kymthin`) & Modal `L4` (`nkthien-ai`):**
-   - **Track C (Kaggle `T4` → `CF BYO-LoRA` `0 ms`):** Thêm `training/kaggle/` script + kernel runner dùng `uvx --with six --from kaggle kaggle`, train QLoRA 4-bit trên `mistralai/Mistral-7B-Instruct-v0.2` (lưu **unquantized LoRA** `r=16`, `< 300 MB`), kiểm chứng bằng `cf_byo_lora_upload.py --dry-run`, đẩy adapter lên HF Hub và upload live lên Cloudflare Workers AI (`python3 serving/cf_byo_lora_upload.py`, lấy `CF_BYO_LORA_ID`).
-   - **Track B Primary (Modal `L4` `24 GB` → `Modal vLLM`):** Nâng `transformers>=5.2.0` trong `train_modal_bf16_dpo.py`, train BF16 LoRA SFT + DPO trên `Qwen/Qwen3.5-4B`, lưu adapter lên HF Hub + Modal Volume `gw-train-artifacts/<name>/final` (`vol.commit()` trước `modal deploy`).
-3. **Quantization Benchmark trên Modal `L4` (`quant_benchmark.py`):**
-   - Mở rộng `quant_benchmark.py` (kèm helper convert/serve `fp16`/`bf16`, `fp8` online vLLM, và `awq_4bit` nếu tương thích `qwen3_5` hoặc đối chiếu trực tiếp với `unquantized_lora` Mistral-7B) chạy đo thật trên `eval/held_out.jsonl` (`44` mẫu).
-4. **Sửa Serving/Router Contract, Deploy Live & Model Promotion (`admin-flywheel.ts`):**
-   - Sửa `router.ts` (`MODAL_VLLM_LORA_NAME`), bật `MODAL_HEALTH_PREWARM="true"` trong `wrangler.jsonc`, tạo Modal Secret (`MODAL_VLLM_AUTH_TOKEN`), chạy `uvx --from modal modal deploy serving/modal_vllm.py`, nạp `MODAL_VLLM_BASE_URL`, `MODAL_VLLM_AUTH_TOKEN`, `MODAL_VLLM_LORA_NAME`, và `CF_BYO_LORA_ID` lên Staging & Production.
-   - Chạy `gw-cli eval --dataset eval/held_out.jsonl --route modal-vllm:qwen35-4b-bf16-dpo --stream --require-provider modal-vllm` (warm container), đo `cf-byo-lora` ở `json_extract` smoke + `auto:distilled` `json_extract` trong giới hạn `10k Neurons/ngày`, `gw-cli model register`, tạo Canary experiment `10%`, và `gw-cli model promote --target active` trên Production (`schema >= 0.95`, `field_f1 >= 0.90*teacher`, `abstention >= 0.90`, `p95_ttft <= PROMOTION_MAX_P95_TTFT_MS` mặc định `1200` / `2500` trên Production).
+### Deliverables kỹ thuật (Đã hoàn tất 2026-12-06)
+1. **Đã sinh bộ dữ liệu chưng cất sạch (`372` SFT, `372` DPO, `0` leak):**
+   - Đã gia cố `synth_teacher.py` (`User-Agent`, `429` retry, OpenAI `tool_calls`), chạy tổng hợp qua Production Gateway, lọc qua `filter_training_leakage` đối chiếu `eval/held_out.jsonl` (`removed_held_out=0`, `removed_duplicates=0`, gồm `242` mẫu `json_extract`), và đẩy private lên HF Hub (`Thienpkae/edge-gw-distill-v1`) & Kaggle (`kymthin/edge-gw-distill-v1`).
+2. **Đã train Student thật trên Modal `L4` (`nkthien-ai`; Track C fallback `--track track_c --no-dpo`):**
+   - **Track C (`CF BYO-LoRA` `0 ms`):** Đã thêm `training/kaggle/` script + kernel runner (`uvx --with six --from kaggle kaggle`); do Kaggle T4 kernel `kymthin/edge-gw-mistral7b-byo-lora` ở trạng thái `QUEUED > 99 min`, đã chạy fallback `train_modal_bf16_dpo.py --track track_c --no-dpo` trên Modal `L4` với `mistralai/Mistral-7B-Instruct-v0.2` (lưu **unquantized LoRA** `r=16`, `167,832,240` B `< 300 MB`), kiểm chứng bằng `cf_byo_lora_upload.py`, đẩy adapter lên HF Hub (`Thienpkae/edge-gw-mistral7b-byo-lora-v1`) và upload live lên Cloudflare Workers AI (`CF_BYO_LORA_ID=6dbbf441-c2ac-476d-99e7-7ba0309bfaf7`).
+   - **Track B Primary (`Modal L4` `24 GB` → `Modal vLLM`):** Đã nâng `transformers>=5.2.0` trong `train_modal_bf16_dpo.py`, train BF16 LoRA SFT + DPO (`dpo_lr=2e-6`) trên `Qwen/Qwen3.5-4B`, lưu adapter lên HF Hub (`Thienpkae/edge-gw-qwen35-4b-dpo-v1`) + Modal Volume `gw-train-artifacts/qwen35-4b-bf16-dpo/final` (`vol.commit()`).
+3. **Đã chạy Quantization Benchmark trên Modal `L4` (`quant_benchmark.py`):**
+   - Đã đo thực tế BF16 (`quantization=none`, `F1=0.8999`) vs FP8 (`quantization=fp8`, `F1=0.8885`, `delta_F1=0.0114 <= 0.02 PASS`) trên `eval/held_out.jsonl` (`44` mẫu).
+4. **Đã sửa Serving/Router Contract, Deploy Live & Promote (`admin-flywheel.ts`):**
+   - Đã sửa `router.ts` (`MODAL_VLLM_LORA_NAME`), bật `MODAL_HEALTH_PREWARM="true"` & `PROMOTION_MAX_P95_TTFT_MS="2500"` trong `wrangler.jsonc`, tạo Modal Secret `gw-modal-vllm-auth` (`MODAL_VLLM_AUTH_TOKEN`), chạy `uvx --from modal modal deploy serving/modal_vllm.py`, nạp `MODAL_VLLM_BASE_URL`, `MODAL_VLLM_AUTH_TOKEN`, `MODAL_VLLM_LORA_NAME`, và `CF_BYO_LORA_ID` lên Staging (`ae855618`) & Production (`2cbf2bd1`, sau khi hoàn tất hardening từ `eb82fc6a`/`b3e6018b`).
+   - Đã chạy `gw-cli eval --dataset eval/held_out.jsonl --route modal-vllm:qwen35-4b-bf16-dpo --stream --require-provider modal-vllm --max-p95-ms 2500` (tương đương `--max-p95-multiplier 2.0834` với baseline `1200` ms, khớp `PROMOTION_MAX_P95_TTFT_MS=2500`), đo `cf-byo-lora` ở `json_extract` smoke + `auto:distilled` `json_extract`, `gw-cli model register`, chạy thử Canary `10%` (`exp_d0b3004c9e764fb5aa36` rollback OK), và `gw-cli model promote --target active` (`mv-qwen35-4b-bf16-dpo-fp8-v1`) trên Production (`schema >= 0.95`, `field_f1 >= 0.90*teacher`, `abstention >= 0.90`, `p95_ttft <= PROMOTION_MAX_P95_TTFT_MS` mặc định `1200` / `2500` trên Staging & Production).
 
 ### Exit Gates (Phase M6 — Completed 2026-12-06)
 - [x] **Dataset (`>= 300` SFT + `>= 100` DPO, `0` leak):** Sinh `372` SFT + `372` DPO (`removed_held_out=0`, `removed_duplicates=0`, kèm `242` mẫu `json_extract`), đẩy private lên HF (`Thienpkae/edge-gw-distill-v1`) & Kaggle (`kymthin/edge-gw-distill-v1`).

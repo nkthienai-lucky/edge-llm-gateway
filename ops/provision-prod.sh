@@ -82,6 +82,7 @@ OPTIONAL_SECRETS=(
   "INTERNAL_TOKEN"
   "CEREBRAS_API_KEY"
   "CUSTOM_OPENAI_API_KEY"
+  "PROXYLLM_API_KEY"
   "UPSTASH_REDIS_REST_URL"
   "UPSTASH_REDIS_REST_TOKEN"
   "LANGFUSE_PUBLIC_KEY"
@@ -89,8 +90,6 @@ OPTIONAL_SECRETS=(
   "GRAFANA_OTLP_ENDPOINT"
   "GRAFANA_INSTANCE_ID"
   "GRAFANA_API_TOKEN"
-  "CF_BYO_LORA_ID"
-  "MODAL_VLLM_BASE_URL"
   "MODAL_VLLM_AUTH_TOKEN"
 )
 
@@ -112,7 +111,8 @@ print_secret_checklist() {
     echo "npx --no-install wrangler secret put ${name} --env production"
   done
   echo "# Note: paired non-secret vars live in worker/wrangler.jsonc [env.production.vars]:"
-  echo "#   CUSTOM_OPENAI_BASE_URL, CUSTOM_OPENAI_MODEL, MODAL_HEALTH_PREWARM"
+  echo "#   CUSTOM_OPENAI_BASE_URL, CUSTOM_OPENAI_MODEL, PROXYLLM_BASE_URL, PROXYLLM_MODEL,"
+  echo "#   MODAL_VLLM_BASE_URL, MODAL_VLLM_LORA_NAME, CF_BYO_LORA_ID, MODAL_HEALTH_PREWARM, PROMOTION_MAX_P95_TTFT_MS"
 }
 
 if [[ "$MODE" == "dry-run" ]]; then

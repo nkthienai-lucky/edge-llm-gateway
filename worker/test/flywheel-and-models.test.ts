@@ -1320,6 +1320,34 @@ describe("M3 Task 1: Flywheel, Feedback, Model Registry, Prompt Toggle, X-GW-Ses
     );
     expect(regCustomOk.status).toBe(201);
 
+    const listDefaultRes = await callWorker(
+      new Request("http://gateway.local/admin/models", {
+        method: "GET",
+        headers: { Authorization: `Bearer ${env.ADMIN_TOKEN}` },
+      }),
+    );
+    expect(listDefaultRes.status).toBe(200);
+    const listDefaultBody = (await listDefaultRes.json()) as {
+      models: Array<{ id: string }>;
+      promotion_max_p95_ttft_ms: number;
+    };
+    expect(listDefaultBody.promotion_max_p95_ttft_ms).toBe(1200);
+    expect(listDefaultBody.models.map((m) => m.id)).toContain("mv_custom_ttft_ok");
+
+    const listCustomRes = await callWorker(
+      new Request("http://gateway.local/admin/models", {
+        method: "GET",
+        headers: { Authorization: `Bearer ${env.ADMIN_TOKEN}` },
+      }),
+      { PROMOTION_MAX_P95_TTFT_MS: "2500" },
+    );
+    expect(listCustomRes.status).toBe(200);
+    const listCustomBody = (await listCustomRes.json()) as {
+      models: Array<{ id: string }>;
+      promotion_max_p95_ttft_ms: number;
+    };
+    expect(listCustomBody.promotion_max_p95_ttft_ms).toBe(2500);
+
     const defaultLimitFail = await callWorker(
       new Request("http://gateway.local/admin/models/mv_custom_ttft_ok", {
         method: "PATCH",

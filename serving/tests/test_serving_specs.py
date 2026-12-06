@@ -952,19 +952,23 @@ class ServingSpecTests(unittest.TestCase):
             # is_alive() checks proc is not None and poll() is None
             routes: dict[str, Any] = {}
             event_handlers: dict[str, list[Any]] = {}
-            client_state: dict[str, int] = {
+            client_state: dict[str, Any] = {
                 "inits": 0,
                 "aclose_calls": 0,
                 "post_calls": 0,
                 "stream_calls": 0,
                 "stream_exits": 0,
+                "limits": None,
+                "exited_while_shielded": [],
+                "scope_events": [],
             }
+            shield_state = {"active": False}
             fake_fastapi_mod = types.ModuleType("fastapi")
             fake_fastapi_resp = types.ModuleType("fastapi.responses")
 
             class FakeFastAPI:
                 def __init__(self, **kw: Any) -> None:
-                    pass
+                    self.lifespan = kw.get("lifespan")
 
                 def get(self, path: str):
                     return lambda fn: routes.setdefault(f"GET {path}", fn)
@@ -1015,6 +1019,22 @@ class ServingSpecTests(unittest.TestCase):
 
             upstream_mode = {"kind": "ok"}
 
+            class FakeCancelScope:
+                def __init__(self, *, shield: bool = False) -> None:
+                    self.shield = shield
+
+                def __enter__(self) -> FakeCancelScope:
+                    client_state["scope_events"].append(("enter", self.shield))
+                    shield_state["active"] = self.shield
+                    return self
+
+                def __exit__(self, *args: Any) -> None:
+                    client_state["scope_events"].append(("exit", self.shield))
+                    shield_state["active"] = False
+
+            fake_anyio = types.ModuleType("anyio")
+            fake_anyio.CancelScope = FakeCancelScope  # type: ignore[attr-defined]
+
             class FakeUpstreamResp:
                 def __init__(self, status_code: int = 200, content: bytes = b'{"ok":true}') -> None:
                     self.status_code = status_code
@@ -1022,6 +1042,9 @@ class ServingSpecTests(unittest.TestCase):
                     self.headers = {"content-type": "application/json"}
 
                 async def aiter_raw(self):
+                    if upstream_mode["kind"] == "stream_cancel":
+                        yield b"data: chunk1\n\n"
+                        raise asyncio.CancelledError()
                     yield b"data: {}\n\n"
 
             class FakeStreamCtx:
@@ -1033,12 +1056,15 @@ class ServingSpecTests(unittest.TestCase):
                     return FakeUpstreamResp()
 
                 async def __aexit__(self, *args: Any) -> None:
+                    client_state["exited_while_shielded"].append(shield_state["active"])
+                    await asyncio.sleep(0)
                     client_state["stream_exits"] += 1
                     return None
 
             class FakeAsyncClient:
                 def __init__(self, **kw: Any) -> None:
                     client_state["inits"] += 1
+                    client_state["limits"] = kw.get("limits")
 
                 async def __aenter__(self):
                     return self
@@ -1065,19 +1091,29 @@ class ServingSpecTests(unittest.TestCase):
             fake_httpx = types.ModuleType("httpx")
             fake_httpx.AsyncClient = FakeAsyncClient  # type: ignore[attr-defined]
             fake_httpx.Timeout = lambda *a, **kw: kw  # type: ignore[attr-defined]
+            fake_httpx.Limits = lambda *a, **kw: kw  # type: ignore[attr-defined]
             fake_httpx.HTTPError = FakeHTTPError  # type: ignore[attr-defined]
             fake_httpx.TimeoutException = FakeTimeoutException  # type: ignore[attr-defined]
 
             with patch.dict(
                 sys.modules,
                 {
+                    "anyio": fake_anyio,
                     "fastapi": fake_fastapi_mod,
                     "fastapi.responses": fake_fastapi_resp,
                     "httpx": fake_httpx,
                 },
             ):
                 srv._vllm_proc = None
-                _ = srv.serve()
+                asgi_app = srv.serve()
+                self.assertEqual(
+                    client_state["limits"],
+                    {
+                        "keepalive_expiry": 4.0,
+                        "max_connections": 100,
+                        "max_keepalive_connections": 20,
+                    },
+                )
                 health_none = asyncio.run(routes["GET /health"]())
                 self.assertEqual(health_none.status_code, 503)
 
@@ -1142,7 +1178,13 @@ class ServingSpecTests(unittest.TestCase):
                     r_sse_early_disc = asyncio.run(chat_fn(make_req(b'{"messages":[],"stream":true}')))
                     self.assertEqual(r_sse_early_disc.status_code, 200)
                     self.assertIsNotNone(r_sse_early_disc.background)
-                    asyncio.run(r_sse_early_disc.background())
+                    async def _concurrent_early_close() -> None:
+                        await asyncio.gather(
+                            r_sse_early_disc.background(),
+                            r_sse_early_disc.background(),
+                        )
+
+                    asyncio.run(_concurrent_early_close())
                     self.assertEqual(client_state["stream_exits"], 1)
 
                     # Streaming: normal iteration + background task closes stream idempotently (once)
@@ -1156,11 +1198,82 @@ class ServingSpecTests(unittest.TestCase):
                     self.assertEqual(client_state["stream_exits"], 2)
                     self.assertEqual(client_state["inits"], 1)
 
-                    # FastAPI shutdown event closes pooled client
+                    # Streaming: mid-stream cancellation shields stream_ctx.__aexit__ via anyio.CancelScope(shield=True)
+                    client_state["stream_exits"] = 0
+                    client_state["exited_while_shielded"].clear()
+                    client_state["scope_events"].clear()
+                    upstream_mode["kind"] = "stream_cancel"
+                    r_sse_cancel = asyncio.run(chat_fn(make_req(b'{"messages":[],"stream":true}')))
+
+                    async def _cancel_mid_stream_and_bg() -> list[bytes]:
+                        collected: list[bytes] = []
+                        try:
+                            async for chunk in r_sse_cancel.content:
+                                collected.append(chunk)
+                        except asyncio.CancelledError:
+                            await asyncio.gather(
+                                r_sse_cancel.background(),
+                                r_sse_cancel.background(),
+                            )
+                            return collected
+                        self.fail("Expected asyncio.CancelledError from aborted stream")
+
+                    cancel_chunks = asyncio.run(_cancel_mid_stream_and_bg())
+                    self.assertEqual(cancel_chunks, [b"data: chunk1\n\n"])
+                    self.assertEqual(client_state["stream_exits"], 1)
+                    self.assertEqual(client_state["exited_while_shielded"], [True])
+                    self.assertEqual(
+                        client_state["scope_events"],
+                        [("enter", True), ("exit", True)],
+                    )
+
+                    # Streaming fallback: works cleanly when anyio is unavailable
+                    with patch.dict(sys.modules, {"anyio": None}):
+                        r_sse_no_anyio = asyncio.run(chat_fn(make_req(b'{"messages":[],"stream":true}')))
+
+                        async def _cancel_without_anyio() -> None:
+                            try:
+                                async for _chunk in r_sse_no_anyio.content:
+                                    pass
+                            except asyncio.CancelledError:
+                                await r_sse_no_anyio.background()
+
+                        asyncio.run(_cancel_without_anyio())
+                    self.assertEqual(client_state["stream_exits"], 2)
+                    upstream_mode["kind"] = "ok"
+
+                    # FastAPI lifespan closes pooled client without calling deprecated add_event_handler
+                    self.assertEqual(event_handlers, {})
+                    self.assertIsNotNone(asgi_app.lifespan)
+
+                    async def _run_lifespan() -> None:
+                        async with asgi_app.lifespan(asgi_app):
+                            self.assertEqual(client_state["aclose_calls"], 0)
+
+                    asyncio.run(_run_lifespan())
+                    self.assertEqual(client_state["aclose_calls"], 1)
+
+                    # Minimal FastAPI constructor without lifespan falls back to shutdown event handler
+                    class MinimalFastAPI:
+                        def __init__(self, title: str = "", version: str = "") -> None:
+                            self.title = title
+                            self.version = version
+
+                        def get(self, path: str):
+                            return lambda fn: fn
+
+                        def post(self, path: str):
+                            return lambda fn: fn
+
+                        def add_event_handler(self, event: str, fn: Any) -> None:
+                            event_handlers.setdefault(event, []).append(fn)
+
+                    fake_fastapi_mod.FastAPI = MinimalFastAPI  # type: ignore[attr-defined]
+                    _ = srv.serve()
                     self.assertEqual(len(event_handlers.get("shutdown", [])), 1)
                     for shutdown_fn in event_handlers["shutdown"]:
                         asyncio.run(shutdown_fn())
-                    self.assertEqual(client_state["aclose_calls"], 1)
+                    self.assertEqual(client_state["aclose_calls"], 2)
         finally:
             if prev_modal is None:
                 sys.modules.pop("modal", None)
@@ -1349,7 +1462,9 @@ class ServingSpecTests(unittest.TestCase):
         import modal_vllm
 
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            base_tmp = Path(tmp)
+            root = base_tmp / "artifacts"
+            root.mkdir()
             for name, base in (
                 ("mistral-7b-cf-byo-lora", "mistralai/Mistral-7B-Instruct-v0.2"),
                 ("qwen35-4b-bf16-dpo", "Qwen/Qwen3.5-4B"),
@@ -1372,14 +1487,53 @@ class ServingSpecTests(unittest.TestCase):
             missing_base_dir.mkdir(parents=True, exist_ok=True)
             (missing_base_dir / "adapter_config.json").write_text('{"r": 16}', encoding="utf-8")
 
+            # Invalid adapter directory names (=, whitespace, dot-prefix) & directory config
+            for bad_name in ("bad=name", "bad space", "bad\ttab", ".hidden-lora"):
+                d = root / bad_name / "final"
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "adapter_config.json").write_text(
+                    json.dumps({"base_model_name_or_path": "Qwen/Qwen3.5-4B"}),
+                    encoding="utf-8",
+                )
+            cfg_is_dir = root / "dir-config-lora" / "final" / "adapter_config.json"
+            cfg_is_dir.mkdir(parents=True, exist_ok=True)
+
+            # Symlink escape outside artifacts_dir (directory symlink and config file symlink)
+            outside_adapter = base_tmp / "outside-lora"
+            outside_final = outside_adapter / "final"
+            outside_final.mkdir(parents=True, exist_ok=True)
+            (outside_final / "adapter_config.json").write_text(
+                json.dumps({"base_model_name_or_path": "Qwen/Qwen3.5-4B"}),
+                encoding="utf-8",
+            )
+            (root / "symlink-dir-escape").symlink_to(outside_adapter)
+            cfg_escape_dir = root / "symlink-cfg-escape" / "final"
+            cfg_escape_dir.mkdir(parents=True, exist_ok=True)
+            (cfg_escape_dir / "adapter_config.json").symlink_to(outside_final / "adapter_config.json")
+
             discovered = modal_vllm._discover_lora_modules(
                 artifacts_dir=root,
-                max_loras=4,
+                max_loras=10,
                 base_model="Qwen/Qwen3.5-4B",
             )
             self.assertEqual(
                 discovered,
                 [f"qwen35-4b-bf16-dpo={root / 'qwen35-4b-bf16-dpo' / 'final'}"],
+            )
+
+            # With base_model=None, valid dict JSON still passes while non-dict/corrupt/invalid names/symlinks are rejected
+            discovered_any_base = modal_vllm._discover_lora_modules(
+                artifacts_dir=root,
+                max_loras=10,
+                base_model=None,
+            )
+            self.assertEqual(
+                discovered_any_base,
+                [
+                    f"missing-base-lora={root / 'missing-base-lora' / 'final'}",
+                    f"mistral-7b-cf-byo-lora={root / 'mistral-7b-cf-byo-lora' / 'final'}",
+                    f"qwen35-4b-bf16-dpo={root / 'qwen35-4b-bf16-dpo' / 'final'}",
+                ],
             )
 
 

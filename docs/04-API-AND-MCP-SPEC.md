@@ -17,6 +17,7 @@
 | `X-GW-Route` | `auto:fastest` \| `auto:smart` \| `auto:quota` \| `auto:distilled` \| `explicit` | *(suy ra theo bảng ưu tiên)* | Chiến lược chọn model |
 | `X-GW-No-Fallback` | `false` \| `true` | `false` | `true` = tắt failover tự động sang provider khác khi gọi `explicit` |
 | `X-GW-Cache` | `default` \| `bypass` \| `exact-only` | `default` | Điều khiển L1/L2 cache |
+| `Cache-Control` | `no-store` *(exact comma-separated directive token)* | *(none)* | Nếu chứa directive token `no-store` (tách bởi dấu `,`, trim, không phân biệt hoa/thường), bỏ qua cả đọc & ghi L1/L2 cache (`X-GW-Cache-Status: BYPASS`) |
 | `X-GW-Prompt` | `<slug>` \| `<slug>@v<N>` | *(none)* | Nạp system prompt (+ schema nếu có) từ Prompt Registry; bỏ `@v<N>` sẽ áp dụng A/B experiment nếu đang bật |
 | `X-GW-Prompt-Mode` | `prepend` \| `override` | `prepend` | Nếu caller đã gửi `system` message: chèn prompt registry lên trước hoặc ghi đè |
 | `X-GW-Session` | string (`1–128` printable ASCII chars, no whitespace) | *(none)* | Nhóm các lượt gọi vào cùng trace session trên Langfuse |
@@ -136,7 +137,7 @@ Tuân thủ đặc tả **MCP Streamable HTTP (stateless JSON-RPC 2.0)** — kh�
 | `POST /admin/prompts` · `GET /admin/prompts` · `PATCH /admin/prompts/:id` | Tạo version prompt mới (hỗ trợ GitOps sync từ `gw-cli`), liệt kê hoặc bật/tắt `is_active` |
 | `POST /admin/experiments` · `GET /admin/experiments` · `PATCH /admin/experiments/:id` | Liệt kê, tạo hoặc đổi trạng thái (`active`, `paused`, `promoted`, `rolled_back`) cho A/B & Canary |
 | `GET /admin/flywheel/samples` · `PATCH /admin/flywheel/samples/:id` · `GET /admin/flywheel/export` | Duyệt/chỉnh điểm hoặc xuất `flywheel_samples` (đã ẩn PII, có lọc `schema_valid=1` & `judge_score>=0.85`) dạng JSONL/NDJSON cho Rust CLI |
-| `POST /admin/models` · `GET /admin/models` · `PATCH /admin/models/:id` | Liệt kê, đăng ký version Student model (CF BYO-LoRA / Modal `vLLM`) và cập nhật trạng thái promotion |
+| `POST /admin/models` · `GET /admin/models` · `PATCH /admin/models/:id` | Liệt kê (trả kèm `promotion_max_p95_ttft_ms` đang cấu hình), đăng ký version Student model (CF BYO-LoRA / Modal `vLLM`) và cập nhật trạng thái promotion. Khi `PATCH` chuyển lên `canary` hoặc `active` (và khi `POST` đăng ký thẳng `canary`/`active`), Promotion Gate ép đủ 4 ngưỡng: `schema_pass_rate >= 0.95`, `field_f1 >= 0.90 * teacher_field_f1`, `abstention_accuracy >= 0.90`, và `p95_ttft_ms <= PROMOTION_MAX_P95_TTFT_MS` (mặc định `1200` ms; cấu hình `2500` ms trên Staging & Production — xem [06 — Distillation, LoRA & Quantization](06-DISTILLATION-LORA-QUANTIZATION.md#5-cổng-thăng-hạng-tự-động-promotion-gate)) |
 | `POST /admin/cache/purge` | Xóa L1 (`exact_cache`) và gọi `VEC.deleteByIds` cho `vector_id` khi `purge_vectorize: true`; hoặc reset Circuit Breaker |
 | `POST /admin/feedback` | Ghi nhận feedback (`score: 0.0..1.0` + tùy chọn `expected_json`) cho `request_id` → cập nhật/tạo mẫu `flywheel_samples` (chỉ tạo mới khi có `expected_json` hợp lệ) & đẩy Langfuse `SCORE_CREATE` |
 

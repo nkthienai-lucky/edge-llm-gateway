@@ -342,6 +342,15 @@ export interface ModelVersionRecord {
   created_at: number;
 }
 
+export interface ListModelsResponse {
+  models: ModelVersionRecord[];
+  promotion_max_p95_ttft_ms?: number;
+}
+
+export async function listModels(): Promise<ListModelsResponse> {
+  return adminFetch<ListModelsResponse>("/admin/models");
+}
+
 export interface PlaygroundInput {
   virtualKey: string;
   routeMode: RouteMode;
@@ -497,7 +506,15 @@ export function evaluatePromotionGate(
     | "teacher_field_f1"
     | "p95_ttft_ms"
   >,
+  maxP95TtftMs = 1200,
 ): PromotionGateResult {
+  const limit =
+    typeof maxP95TtftMs === "number" &&
+    Number.isFinite(maxP95TtftMs) &&
+    maxP95TtftMs >= 1
+      ? Math.trunc(maxP95TtftMs)
+      : 1200;
+
   const nextStatus: "canary" | "active" | null =
     model.status === "candidate"
       ? "canary"
@@ -522,7 +539,7 @@ export function evaluatePromotionGate(
     Number.isFinite(model.abstention_accuracy) && model.abstention_accuracy >= 0.9;
 
   const latencyPassed =
-    Number.isFinite(model.p95_ttft_ms) && model.p95_ttft_ms <= 1200;
+    Number.isFinite(model.p95_ttft_ms) && model.p95_ttft_ms <= limit;
 
   const failures: string[] = [];
   if (!schemaPassed) {
@@ -543,7 +560,7 @@ export function evaluatePromotionGate(
     );
   }
   if (!latencyPassed) {
-    failures.push(`P95 TTFT ${model.p95_ttft_ms} ms > 1200 ms`);
+    failures.push(`P95 TTFT ${model.p95_ttft_ms} ms > ${limit} ms`);
   }
 
   const checks: GateCheck[] = [
@@ -569,7 +586,7 @@ export function evaluatePromotionGate(
     {
       label: "P95 TTFT",
       actual: `${model.p95_ttft_ms} ms`,
-      target: "<= 1200 ms",
+      target: `<= ${limit} ms`,
       passed: latencyPassed,
     },
   ];

@@ -8,12 +8,14 @@ local packages.
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import inspect
 import json
 import math
 import os
 import re
+import shutil
 import struct
 import sys
 from collections.abc import Mapping, Sequence
@@ -84,12 +86,23 @@ def validate_config(cfg: KaggleByoLoraConfig) -> None:
         raise ValueError(
             f"CF BYO-LoRA base_model must be {DEFAULT_BASE_MODEL!r}, got {cfg.base_model!r}"
         )
+    if not isinstance(cfg.sft_dataset_path, str) or not cfg.sft_dataset_path.strip():
+        raise ValueError("sft_dataset_path must not be empty")
+    if not isinstance(cfg.output_dir, str) or not cfg.output_dir.strip():
+        raise ValueError("output_dir must not be empty")
+    resolved_out = Path(cfg.output_dir).resolve()
+    if resolved_out == resolved_out.parent:
+        raise ValueError(f"output_dir must not be filesystem root: {cfg.output_dir!r}")
     if isinstance(cfg.lora_r, bool) or not isinstance(cfg.lora_r, int) or not (1 <= cfg.lora_r <= CF_BYO_LORA_MAX_RANK):
         raise ValueError(f"lora_r must be in 1..{CF_BYO_LORA_MAX_RANK}, got {cfg.lora_r!r}")
     if isinstance(cfg.lora_alpha, bool) or not isinstance(cfg.lora_alpha, int) or cfg.lora_alpha < 1:
         raise ValueError(f"lora_alpha must be >= 1, got {cfg.lora_alpha!r}")
+    if not isinstance(cfg.fp16, bool) or not isinstance(cfg.bf16, bool):
+        raise ValueError("fp16 and bf16 must be booleans")
     if not cfg.fp16 or cfg.bf16:
         raise ValueError("Kaggle T4/P100 config requires fp16=True and bf16=False")
+    if not isinstance(cfg.gradient_checkpointing, bool):
+        raise ValueError("gradient_checkpointing must be a boolean")
     if isinstance(cfg.max_seq_length, bool) or not isinstance(cfg.max_seq_length, int) or cfg.max_seq_length < 1:
         raise ValueError(f"max_seq_length must be >= 1, got {cfg.max_seq_length!r}")
     if isinstance(cfg.per_device_train_batch_size, bool) or cfg.per_device_train_batch_size != 1:
@@ -113,14 +126,17 @@ def validate_config(cfg: KaggleByoLoraConfig) -> None:
     ):
         raise ValueError(f"lora_dropout must be finite and in [0, 1), got {cfg.lora_dropout!r}")
     if cfg.hf_repo is not None:
+        if not isinstance(cfg.hf_repo, str) or any(ch.isspace() for ch in cfg.hf_repo):
+            raise ValueError(
+                f"hf_repo must be 'owner/repo' without whitespace, got {cfg.hf_repo!r}"
+            )
+        segments = cfg.hf_repo.split("/")
         if (
-            not isinstance(cfg.hf_repo, str)
-            or any(ch.isspace() for ch in cfg.hf_repo)
-            or ".." in cfg.hf_repo
+            any(seg in {"", ".", ".."} or ".." in seg for seg in segments)
             or not _HF_REPO_RE.fullmatch(cfg.hf_repo)
         ):
             raise ValueError(
-                f"hf_repo must be 'owner/repo' without whitespace or '..', got {cfg.hf_repo!r}"
+                f"hf_repo must be 'owner/repo' without '.', '..', or empty segments, got {cfg.hf_repo!r}"
             )
 
 
@@ -277,10 +293,12 @@ def validate_cf_adapter_dir(adapter_dir: Path | str) -> dict[str, Any]:
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     if not isinstance(cfg, Mapping):
         raise ValueError("adapter_config.json must be a JSON object")
-    if str(cfg.get("model_type", "")).strip().lower() != "mistral":
-        raise ValueError(f"Expected model_type='mistral', got {cfg.get('model_type')!r}")
-    if str(cfg.get("quantization", "")).strip().lower() != "none":
-        raise ValueError(f"Expected quantization='none', got {cfg.get('quantization')!r}")
+    model_type = cfg.get("model_type")
+    if not isinstance(model_type, str) or model_type.strip().lower() != "mistral":
+        raise ValueError(f"Expected model_type='mistral', got {model_type!r}")
+    quantization = cfg.get("quantization")
+    if not isinstance(quantization, str) or quantization.strip().lower() != "none":
+        raise ValueError(f"Expected quantization='none', got {quantization!r}")
     if cfg.get("quantization_config") is not None or cfg.get("load_in_4bit") or cfg.get("load_in_8bit"):
         raise ValueError("Quantization metadata must be absent from CF BYO-LoRA adapter_config.json")
 
@@ -314,7 +332,11 @@ def validate_cf_adapter_dir(adapter_dir: Path | str) -> dict[str, Any]:
             f"Adapter total size {total_bytes} bytes exceeds CF BYO-LoRA limit (< {CF_BYO_LORA_MAX_BYTES})"
         )
 
-    sha256 = hashlib.sha256(weights_path.read_bytes()).hexdigest()
+    digest = hashlib.sha256()
+    with weights_path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    sha256 = digest.hexdigest()
     return {
         "valid": True,
         "adapter_dir": str(resolved_root),
@@ -374,8 +396,15 @@ def _run_kaggle_qlora_training(
     from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
     from trl import SFTConfig, SFTTrainer
 
-    out_dir = Path(cfg.output_dir)
+    out_dir = Path(cfg.output_dir).resolve()
+    if out_dir == out_dir.parent:
+        raise ValueError(f"output_dir must not be filesystem root: {cfg.output_dir!r}")
     out_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint_dir = out_dir.parent / f".{out_dir.name}-checkpoints"
+    if checkpoint_dir.resolve().is_relative_to(out_dir):
+        raise ValueError(
+            f"checkpoint_dir {checkpoint_dir} must not be inside output_dir {out_dir}"
+        )
 
     bnb_config = BitsAndBytesConfig(
         load_in_4bit=True,
@@ -384,67 +413,79 @@ def _run_kaggle_qlora_training(
         bnb_4bit_compute_dtype=torch.float16,
     )
 
-    tokenizer = AutoTokenizer.from_pretrained(cfg.base_model, trust_remote_code=False)
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
+    model: Any = None
+    trainer: Any = None
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(cfg.base_model, trust_remote_code=False)
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
 
-    model = AutoModelForCausalLM.from_pretrained(
-        cfg.base_model,
-        quantization_config=bnb_config,
-        torch_dtype=torch.float16,
-        device_map="auto",
-        trust_remote_code=False,
-    )
-    model.config.use_cache = False
-    model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=cfg.gradient_checkpointing)
+        model = AutoModelForCausalLM.from_pretrained(
+            cfg.base_model,
+            quantization_config=bnb_config,
+            torch_dtype=torch.float16,
+            device_map="auto",
+            trust_remote_code=False,
+        )
+        model.config.use_cache = False
+        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=cfg.gradient_checkpointing)
 
-    lora_cfg = LoraConfig(
-        r=cfg.lora_r,
-        lora_alpha=cfg.lora_alpha,
-        lora_dropout=cfg.lora_dropout,
-        bias="none",
-        task_type="CAUSAL_LM",
-        target_modules=list(TARGET_MODULES),
-    )
+        lora_cfg = LoraConfig(
+            r=cfg.lora_r,
+            lora_alpha=cfg.lora_alpha,
+            lora_dropout=cfg.lora_dropout,
+            bias="none",
+            task_type="CAUSAL_LM",
+            target_modules=list(TARGET_MODULES),
+        )
 
-    texts = [
-        {
-            "text": tokenizer.apply_chat_template(
-                row["messages"],
-                tokenize=False,
-                add_generation_prompt=False,
-            )
-        }
-        for row in rows
-    ]
-    dataset = Dataset.from_list(texts)
+        texts = [
+            {
+                "text": tokenizer.apply_chat_template(
+                    row["messages"],
+                    tokenize=False,
+                    add_generation_prompt=False,
+                )
+            }
+            for row in rows
+        ]
+        dataset = Dataset.from_list(texts)
 
-    sft_args = _build_sft_config(
-        SFTConfig,
-        max_seq_length=cfg.max_seq_length,
-        output_dir=str(out_dir.parent / f".{out_dir.name}-checkpoints"),
-        per_device_train_batch_size=cfg.per_device_train_batch_size,
-        gradient_accumulation_steps=cfg.gradient_accumulation_steps,
-        learning_rate=cfg.learning_rate,
-        num_train_epochs=cfg.num_train_epochs,
-        fp16=cfg.fp16,
-        bf16=cfg.bf16,
-        gradient_checkpointing=cfg.gradient_checkpointing,
-        optim="paged_adamw_8bit",
-        save_strategy="no",
-        report_to="none",
-    )
+        sft_args = _build_sft_config(
+            SFTConfig,
+            max_seq_length=cfg.max_seq_length,
+            output_dir=str(checkpoint_dir),
+            per_device_train_batch_size=cfg.per_device_train_batch_size,
+            gradient_accumulation_steps=cfg.gradient_accumulation_steps,
+            learning_rate=cfg.learning_rate,
+            num_train_epochs=cfg.num_train_epochs,
+            fp16=cfg.fp16,
+            bf16=cfg.bf16,
+            gradient_checkpointing=cfg.gradient_checkpointing,
+            optim="paged_adamw_8bit",
+            save_strategy="no",
+            report_to="none",
+        )
 
-    trainer = SFTTrainer(
-        model=model,
-        processing_class=tokenizer,
-        train_dataset=dataset,
-        peft_config=lora_cfg,
-        args=sft_args,
-    )
-    trainer.train()
-    trainer.model.save_pretrained(str(out_dir))
-    tokenizer.save_pretrained(str(out_dir))
+        trainer = SFTTrainer(
+            model=model,
+            processing_class=tokenizer,
+            train_dataset=dataset,
+            peft_config=lora_cfg,
+            args=sft_args,
+        )
+        trainer.train()
+        trainer.model.save_pretrained(str(out_dir))
+        tokenizer.save_pretrained(str(out_dir))
+    finally:
+        if trainer is not None:
+            del trainer
+        if model is not None:
+            del model
+        gc.collect()
+        if hasattr(torch, "cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        shutil.rmtree(checkpoint_dir, ignore_errors=True)
 
     sanitize_cf_adapter_config(out_dir)
     cf_validation = validate_cf_adapter_dir(out_dir)

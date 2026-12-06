@@ -70,7 +70,7 @@ Tham khảo thông số thực nghiệm từ Unsloth (2026):
 ### 5.1 Quantization theo đúng phần cứng đích
 1. **Blackwell `RTX 5060` (`sm_120`):** ưu tiên **`Dynamic NVFP4`** (W4A4 dùng nhân FP4 phần cứng của Blackwell, giữ lớp nhạy cảm ở FP8/BF16 → tăng tốc tới `~2.5x`) hoặc **`Unsloth Dynamic 2.0 GGUF`** (giữ attention/output head ở bit cao) cho `Qwen3.5-4B/9B`.
 2. **Mixed-Precision `GSQ-RCO` (`Inkling-2-Mini-GSQ-RCO`):** `IQ3_S` (`3.50 bpw`) đạt `99.2%` điểm gốc với `10.50 GB` trọng số GPU + `0.93 GB` bảng `token_embd.weight` BF16 nằm ở RAM hệ thống.
-3. **`Modal L4` (`vLLM V1`):** dùng **`AWQ 4-bit` hoặc `FP8`** kết hợp **`--enable-lora`** và **`--guided-decoding-backend xgrammar`**. **XGrammar** mask token logits ngay trong lúc decode để ép **100% đầu ra đúng cú pháp JSON Schema / Tool-Call** với độ trễ chỉ `< 5–10%` — kết hợp hoàn hảo với QLoRA+DPO (lo ngữ nghĩa tiếng Việt & abstention).
+3. **`Modal L4` (`vLLM V1`):** dùng **`AWQ 4-bit` hoặc `FP8`** kết hợp **`--enable-lora`** và **`--structured-outputs-config.backend xgrammar`**. **XGrammar** mask token logits ngay trong lúc decode để ép **100% đầu ra đúng cú pháp JSON Schema / Tool-Call** với độ trễ chỉ `< 5–10%` — kết hợp hoàn hảo với QLoRA+DPO (lo ngữ nghĩa tiếng Việt & abstention).
 
 ### 5.2 Lệnh `llama-server` (`>= b12611`) chuẩn cho `RTX 5060 8 GB + i7-10700 (8 cores)`
 ```bash
@@ -91,8 +91,8 @@ llama-server \
 > **Lưu ý flag:** `--n-cpu-moe 4` đẩy `4` lớp MoE expert sang `23 GiB` RAM hệ thống để trunk + attention + KV cache (`q4_0` + FlashAttention `-fa on`) nằm gọn trong `8,151 MiB` VRAM của RTX 5060; `-t 8` dùng đúng 8 nhân vật lý của i7-10700; `--spec-draft-n-max 5` đúng giới hạn clamp của DSpark.
 
 ### 5.3 Modal GPU Memory Snapshots (`vLLM V1`) — Rút Cold Start ~10x trong `$30/tháng` Free
-Sử dụng cơ chế GPU Memory Snapshots chính thức của Modal để cắt cold start từ `~118s` xuống còn **`~12s`** (hoặc `~5s` với model nhỏ):
+Sử dụng cơ chế GPU Memory Snapshots chính thức của Modal để cắt cold start từ `~118s` xuống còn **`~12s`** (đã đo thực tế **`15.88s`** GPU snapshot wake trên Modal `L4` với `Qwen/Qwen3.5-4B` `FP8` ở Phase M6):
 - Khai báo trên `@app.cls`: `enable_memory_snapshot=True`, `experimental_options={"enable_gpu_snapshot": True}`, `scaledown_window=120`, `volumes={"/root/.cache/huggingface": hf_cache_vol}`.
-- Trong `@modal.enter(snap=True)`: chạy `vllm serve ... --enable-sleep-mode --enable-lora --guided-decoding-backend xgrammar`, chờ `/health` ready, chạy 1 warmup request để compile CUDA graph, rồi gọi `POST http://localhost:8000/sleep` trước khi đóng băng snapshot.
+- Trong `@modal.enter(snap=True)`: chạy `vllm serve ... --enable-sleep-mode --enable-lora --structured-outputs-config.backend xgrammar`, chờ `/health` ready, chạy 1 warmup request để compile CUDA graph, rồi gọi `POST http://localhost:8000/sleep?level=1` trước khi đóng băng snapshot.
 - Trong `@modal.enter()`: khi container phục hồi từ snapshot, gọi ngay `POST http://localhost:8000/wake_up` → phục vụ tức thì mà không phải tải lại weights hay build CUDA graph.
 - **Kế toán `$30/tháng` credit:** với giá L4 `~$0.80/giờ` (~`$0.000222/giây`), nếu dùng `scaledown_window=120`, mỗi phiên burst 3 phút tốn `~$0.04` → `$30` đủ cho **~750 phiên burst/tháng** hoặc **~37.5 giờ chạy liên tục**.

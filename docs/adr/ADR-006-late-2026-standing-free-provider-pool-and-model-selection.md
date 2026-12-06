@@ -19,10 +19,13 @@ Trong quá trình kiểm chứng lại từng nhà cung cấp API free và danh 
    - **Embeddings mặc định:** `@cf/qwen/qwen3-embedding-0.6b` (`1024d`), fallback `@cf/baai/bge-m3`.
 2. **Chốt 3 Track Model Open-Weights Tối ưu:**
    - **Track A (Local `RTX 5060 8 GB`):** `Qwen/Qwen3.5-4B` (QLoRA SFT), `Qwen/Qwen3.5-9B` (`NVFP4` / `Dynamic 2.0 GGUF`), và Private MoE Teachers (`Inkling-2-Mini-GSQ-RCO-IQ3_S` + `dspark`, `Qwen/Qwen3.6-35B-A3B`) qua `llama-server b12611+`.
-   - **Track B (`Modal L4 24 GB`, `$30/mo` free):** `Qwen/Qwen3.5-4B/9B` (BF16 LoRA + DPO/GRPO + `FP8`/`AWQ`) phục vụ qua `vLLM V1 --enable-lora --enable-sleep-mode --guided-decoding-backend xgrammar` + **Modal GPU Memory Snapshots** (`~12s` cold start).
+   - **Track B (`Modal L4 24 GB`, `$30/mo` free):** `Qwen/Qwen3.5-4B/9B` (BF16 LoRA + DPO/GRPO + `FP8`/`AWQ`) phục vụ qua `vLLM V1 --enable-lora --enable-sleep-mode --structured-outputs-config.backend xgrammar` + **Modal GPU Memory Snapshots** (mục tiêu `~12s`; M6 đo thực tế **`15.88s`** GPU snapshot wake trên `L4`).
    - **Track C (`Cloudflare BYO-LoRA`, `0 ms` cold start):** `mistralai/Mistral-7B-Instruct-v0.2` (unquantized LoRA `r=16`, `< 300 MB`, `"model_type": "mistral"`).
 3. **Loại bỏ cứng tên model khỏi logic code:** Mọi ID model đều cấu hình qua biến môi trường (`GROQ_MODEL`, `GEMINI_MODEL`, `CF_EMBEDDING_MODEL`,...) để thay thế không cần sửa mã nguồn khi hãng xoay vòng model.
 
 ## Consequences (Hệ quả)
 - **Tích cực:** Toàn bộ kiến trúc bám sát thực tế tháng 12/2026, không bị dead-on-arrival do model deprecated hay free tier đóng cửa; khai thác trọn vẹn Blackwell `NVFP4`, `GSQ-RCO`, `XGrammar` và `Modal GPU Memory Snapshots`.
 - **Đánh đổi:** Cần truyền tham số `--n-cpu-moe` khi chạy MoE Teacher `26B–35B` trên `RTX 5060 8 GB`, và cần tách riêng luồng train `BF16 LoRA` trên Modal L4 cho `Qwen3.5` để tránh sai số quant 4-bit khi training.
+
+## M6 Verification Notes (2026-12-06)
+- Đã kiểm chứng live trên Production: Track B `Qwen/Qwen3.5-4B` (`FP8`, `--structured-outputs-config.backend xgrammar`, GPU snapshot wake **`15.88s`**) đạt `active` (`mv-qwen35-4b-bf16-dpo-fp8-v1`) và Track C `mistralai/Mistral-7B-Instruct-v0.2` (train bằng `--track track_c --no-dpo` trên Modal L4 do Kaggle queue `>99 min`) chạy live trên CF BYO-LoRA ID `6dbbf441-c2ac-476d-99e7-7ba0309bfaf7`.

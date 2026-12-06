@@ -587,6 +587,7 @@ async fn eval_passes_on_compliant_mock_server_and_writes_metrics() {
         baseline: Some(root.join("eval/baseline.json")),
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.0,
+        max_p95_ms: None,
         min_f1_ratio: 0.90,
         stream: false,
         require_provider: None,
@@ -627,6 +628,7 @@ async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_n
         baseline: None,
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.2,
+        max_p95_ms: None,
         min_f1_ratio: 0.90,
         stream: false,
         require_provider: None,
@@ -640,6 +642,7 @@ async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_n
     // Verify actual CLI binary exits with non-zero status code
     let bin = env!("CARGO_BIN_EXE_gw-cli");
     let output = Command::new(bin)
+        .env_remove("PROMOTION_MAX_P95_TTFT_MS")
         .args([
             "eval",
             "--dataset",
@@ -689,6 +692,7 @@ async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_n
         baseline: Some(tight_baseline.clone()),
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.2,
+        max_p95_ms: None,
         min_f1_ratio: 0.90,
         stream: false,
         require_provider: None,
@@ -710,6 +714,7 @@ async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_n
         baseline: Some(root.join("eval/baseline.json")),
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.0,
+        max_p95_ms: None,
         min_f1_ratio: 0.90,
         stream: false,
         require_provider: None,
@@ -731,6 +736,7 @@ async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_n
         baseline: None,
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.2,
+        max_p95_ms: None,
         min_f1_ratio: 0.90,
         stream: false,
         require_provider: None,
@@ -752,6 +758,7 @@ async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_n
         baseline: None,
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.2,
+        max_p95_ms: None,
         min_f1_ratio: 0.90,
         stream: false,
         require_provider: None,
@@ -928,6 +935,7 @@ async fn eval_rejects_limit_zero_and_enforces_1200ms_p95_cap_without_baseline() 
         baseline: None,
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.0,
+        max_p95_ms: None,
         min_f1_ratio: 0.90,
         stream: false,
         require_provider: None,
@@ -948,6 +956,7 @@ async fn eval_rejects_limit_zero_and_enforces_1200ms_p95_cap_without_baseline() 
         baseline: None,
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.0,
+        max_p95_ms: None,
         min_f1_ratio: 0.90,
         stream: false,
         require_provider: None,
@@ -980,6 +989,7 @@ async fn eval_rejects_limit_zero_and_enforces_1200ms_p95_cap_without_baseline() 
         baseline: Some(relaxed_baseline.clone()),
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.0,
+        max_p95_ms: None,
         min_f1_ratio: 0.90,
         stream: false,
         require_provider: None,
@@ -1254,6 +1264,7 @@ async fn eval_stream_sse_reassembles_split_chunks_tool_calls_and_measures_first_
         baseline: None,
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.0,
+        max_p95_ms: None,
         min_f1_ratio: 0.90,
         stream: true,
         require_provider: Some("modal-vllm".to_string()),
@@ -1315,6 +1326,7 @@ async fn eval_require_provider_enforces_header_match_and_rejects_empty() {
         baseline: None,
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.0,
+        max_p95_ms: None,
         min_f1_ratio: 0.90,
         stream: false,
         require_provider: Some("   ".to_string()),
@@ -1376,6 +1388,7 @@ async fn eval_require_provider_enforces_header_match_and_rejects_empty() {
         baseline: None,
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.0,
+        max_p95_ms: None,
         min_f1_ratio: 0.90,
         stream: false,
         require_provider: Some(" Modal-VLLM ".to_string()),
@@ -1400,6 +1413,7 @@ async fn eval_require_provider_enforces_header_match_and_rejects_empty() {
         baseline: None,
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.0,
+        max_p95_ms: None,
         min_f1_ratio: 0.90,
         stream: false,
         require_provider: Some("modal-vllm".to_string()),
@@ -1432,6 +1446,7 @@ async fn eval_require_provider_enforces_header_match_and_rejects_empty() {
         baseline: None,
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.0,
+        max_p95_ms: None,
         min_f1_ratio: 0.90,
         stream: false,
         require_provider: Some("modal-vllm".to_string()),
@@ -1506,6 +1521,7 @@ async fn eval_non_streaming_uses_server_ttft_header_while_preserving_wall_ms() {
         baseline: None,
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.0,
+        max_p95_ms: None,
         min_f1_ratio: 0.90,
         stream: false,
         require_provider: None,
@@ -1642,6 +1658,7 @@ async fn eval_stream_sse_error_framing_truncation_ttft_tool_calls_and_transport_
         baseline: None,
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.0,
+        max_p95_ms: None,
         min_f1_ratio: 0.90,
         stream: true,
         require_provider: None,
@@ -1697,6 +1714,7 @@ async fn eval_stream_sse_error_framing_truncation_ttft_tool_calls_and_transport_
         baseline: None,
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.0,
+        max_p95_ms: None,
         min_f1_ratio: 0.90,
         stream: true,
         require_provider: None,
@@ -1734,6 +1752,7 @@ async fn eval_stream_sse_error_framing_truncation_ttft_tool_calls_and_transport_
         baseline: None,
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.0,
+        max_p95_ms: None,
         min_f1_ratio: 0.90,
         stream: true,
         require_provider: None,
@@ -1766,6 +1785,7 @@ async fn eval_stream_sse_error_framing_truncation_ttft_tool_calls_and_transport_
         baseline: None,
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.0,
+        max_p95_ms: None,
         min_f1_ratio: 0.90,
         stream: true,
         require_provider: None,
@@ -1811,6 +1831,7 @@ async fn eval_stream_sse_error_framing_truncation_ttft_tool_calls_and_transport_
         baseline: Some(tight_baseline.clone()),
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.0,
+        max_p95_ms: None,
         min_f1_ratio: 0.90,
         stream: true,
         require_provider: None,
@@ -1861,6 +1882,7 @@ async fn eval_stream_sse_error_framing_truncation_ttft_tool_calls_and_transport_
         baseline: None,
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.0,
+        max_p95_ms: None,
         min_f1_ratio: 0.90,
         stream: true,
         require_provider: None,
@@ -1906,6 +1928,7 @@ async fn eval_stream_sse_error_framing_truncation_ttft_tool_calls_and_transport_
         baseline: None,
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.0,
+        max_p95_ms: None,
         min_f1_ratio: 0.90,
         stream: false,
         require_provider: Some("modal-vllm".to_string()),
@@ -1982,6 +2005,7 @@ async fn eval_sends_cache_bypass_and_no_store_headers() {
         baseline: None,
         min_schema_pass: 0.95,
         max_p95_multiplier: 1.0,
+        max_p95_ms: None,
         min_f1_ratio: 0.90,
         stream: false,
         require_provider: Some("modal-vllm".to_string()),
@@ -2003,6 +2027,315 @@ async fn eval_sends_cache_bypass_and_no_store_headers() {
     assert_eq!(
         captured.get("cache-control").and_then(|v| v.to_str().ok()),
         Some("no-store")
+    );
+    let _ = std::fs::remove_file(&ds_path);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eval_max_p95_ms_flag_and_env_allow_2339ms_with_and_without_baseline() {
+    let root = repo_root();
+    let ds_path = temp_path("max_p95_2339", "jsonl");
+    let row = json!({
+        "id": "p95_2339_1",
+        "task_type": "json_extract",
+        "messages": [{"role": "user", "content": "Extract ok"}],
+        "json_schema": {
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" }, "abstain": { "type": "boolean" } },
+            "required": ["ok", "abstain"],
+            "additionalProperties": false
+        },
+        "expected_json": { "ok": true, "abstain": false },
+        "should_abstain": false
+    });
+    std::fs::write(&ds_path, format!("{row}\n")).unwrap();
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            (
+                StatusCode::OK,
+                [("x-gw-provider", "modal-vllm"), ("x-gw-ttft-ms", "2339")],
+                axum::Json(json!({
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "{\"ok\":true,\"abstain\":false}"
+                        }
+                    }]
+                })),
+            )
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base_url = format!("http://{addr}");
+
+    // 1. Without --max-p95-ms, baseline (1200 ms) rejects 2339 ms.
+    let default_fail = run_eval(&EvalConfig {
+        dataset: ds_path.clone(),
+        limit: None,
+        route: "auto:quota".to_string(),
+        url: base_url.clone(),
+        api_key: "gw_live_test_12345".to_string(),
+        baseline: Some(root.join("eval/baseline.json")),
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.0,
+        max_p95_ms: None,
+        min_f1_ratio: 0.90,
+        stream: false,
+        require_provider: None,
+        out_metrics: None,
+    })
+    .await
+    .unwrap();
+    assert!(!default_fail.success);
+    assert!(
+        default_fail
+            .stderr
+            .contains("p95_ttft_ms (2339.00) > max (1200.00)")
+    );
+
+    // 2. With max_p95_ms: Some(2500.0), 2339 ms passes without baseline and with baseline.
+    for baseline in [None, Some(root.join("eval/baseline.json"))] {
+        let pass_out = run_eval(&EvalConfig {
+            dataset: ds_path.clone(),
+            limit: None,
+            route: "auto:quota".to_string(),
+            url: base_url.clone(),
+            api_key: "gw_live_test_12345".to_string(),
+            baseline,
+            min_schema_pass: 0.95,
+            max_p95_multiplier: 1.0,
+            max_p95_ms: Some(2500.0),
+            min_f1_ratio: 0.90,
+            stream: false,
+            require_provider: None,
+            out_metrics: None,
+        })
+        .await
+        .unwrap();
+        assert!(
+            pass_out.success,
+            "expected pass with 2500 ms cap: {}",
+            pass_out.stderr
+        );
+        let summary: Value = serde_json::from_str(&pass_out.stdout).unwrap();
+        assert_eq!(summary["passed"], true);
+        assert_eq!(summary["p95_ttft_ms"], 2339.0);
+    }
+
+    // 3. max_p95_multiplier still scales max_p95_ms (2500 * 0.5 = 1250 < 2339).
+    let scaled_fail = run_eval(&EvalConfig {
+        dataset: ds_path.clone(),
+        limit: None,
+        route: "auto:quota".to_string(),
+        url: base_url.clone(),
+        api_key: "gw_live_test_12345".to_string(),
+        baseline: Some(root.join("eval/baseline.json")),
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 0.5,
+        max_p95_ms: Some(2500.0),
+        min_f1_ratio: 0.90,
+        stream: false,
+        require_provider: None,
+        out_metrics: None,
+    })
+    .await
+    .unwrap();
+    assert!(!scaled_fail.success);
+    assert!(
+        scaled_fail
+            .stderr
+            .contains("p95_ttft_ms (2339.00) > max (1250.00)")
+    );
+
+    // 4. Binary CLI subprocess checks (--max-p95-ms 2500 and PROMOTION_MAX_P95_TTFT_MS=2500).
+    let bin = env!("CARGO_BIN_EXE_gw-cli");
+    let baseline_path = root.join("eval/baseline.json");
+
+    let default_bin = Command::new(bin)
+        .env_remove("PROMOTION_MAX_P95_TTFT_MS")
+        .args([
+            "eval",
+            "--dataset",
+            ds_path.to_str().unwrap(),
+            "--url",
+            &base_url,
+            "--api-key",
+            "gw_live_test_12345",
+            "--baseline",
+            baseline_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn gw-cli default");
+    assert!(!default_bin.status.success());
+    assert!(String::from_utf8_lossy(&default_bin.stderr).contains("1200.00"));
+
+    for with_baseline in [false, true] {
+        let mut flag_cmd = Command::new(bin);
+        flag_cmd.env_remove("PROMOTION_MAX_P95_TTFT_MS").args([
+            "eval",
+            "--dataset",
+            ds_path.to_str().unwrap(),
+            "--url",
+            &base_url,
+            "--api-key",
+            "gw_live_test_12345",
+            "--max-p95-ms",
+            "2500",
+        ]);
+        if with_baseline {
+            flag_cmd.args(["--baseline", baseline_path.to_str().unwrap()]);
+        }
+        let flag_out = flag_cmd.output().expect("spawn gw-cli --max-p95-ms 2500");
+        assert!(
+            flag_out.status.success(),
+            "--max-p95-ms 2500 (baseline={with_baseline}) failed: {}",
+            String::from_utf8_lossy(&flag_out.stderr)
+        );
+
+        let mut env_cmd = Command::new(bin);
+        env_cmd.env("PROMOTION_MAX_P95_TTFT_MS", "2500").args([
+            "eval",
+            "--dataset",
+            ds_path.to_str().unwrap(),
+            "--url",
+            &base_url,
+            "--api-key",
+            "gw_live_test_12345",
+        ]);
+        if with_baseline {
+            env_cmd.args(["--baseline", baseline_path.to_str().unwrap()]);
+        }
+        let env_out = env_cmd
+            .output()
+            .expect("spawn gw-cli PROMOTION_MAX_P95_TTFT_MS=2500");
+        assert!(
+            env_out.status.success(),
+            "PROMOTION_MAX_P95_TTFT_MS=2500 (baseline={with_baseline}) failed: {}",
+            String::from_utf8_lossy(&env_out.stderr)
+        );
+    }
+
+    let _ = std::fs::remove_file(&ds_path);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eval_rejects_invalid_max_p95_ms_before_sending_http_requests() {
+    let ds_path = temp_path("invalid_max_p95", "jsonl");
+    let row = json!({
+        "id": "inv_p95_1",
+        "task_type": "json_extract",
+        "messages": [{"role": "user", "content": "ok"}],
+        "json_schema": {
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"],
+            "additionalProperties": false
+        },
+        "expected_json": { "ok": true },
+        "should_abstain": false
+    });
+    std::fs::write(&ds_path, format!("{row}\n")).unwrap();
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let cnt = Arc::clone(&hits_srv);
+            async move {
+                cnt.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base_url = format!("http://{addr}");
+
+    for invalid in [0.0, -1.0, 60_001.0, f64::NAN, f64::INFINITY] {
+        let err = run_eval(&EvalConfig {
+            dataset: ds_path.clone(),
+            limit: None,
+            route: "auto:quota".to_string(),
+            url: base_url.clone(),
+            api_key: "gw_live_test_12345".to_string(),
+            baseline: None,
+            min_schema_pass: 0.95,
+            max_p95_multiplier: 1.0,
+            max_p95_ms: Some(invalid),
+            min_f1_ratio: 0.90,
+            stream: false,
+            require_provider: None,
+            out_metrics: None,
+        })
+        .await
+        .expect_err("invalid max_p95_ms must fail");
+        assert!(
+            err.to_string().contains("--max-p95-ms"),
+            "unexpected error for {invalid}: {err}"
+        );
+    }
+
+    let bin = env!("CARGO_BIN_EXE_gw-cli");
+    for raw in ["0", "-1", "60001", "NaN"] {
+        let flag_out = Command::new(bin)
+            .env_remove("PROMOTION_MAX_P95_TTFT_MS")
+            .args([
+                "eval",
+                "--dataset",
+                ds_path.to_str().unwrap(),
+                "--url",
+                &base_url,
+                "--api-key",
+                "gw_live_test_12345",
+                "--max-p95-ms",
+                raw,
+            ])
+            .output()
+            .expect("spawn gw-cli invalid --max-p95-ms");
+        assert!(!flag_out.status.success(), "--max-p95-ms {raw} must fail");
+        assert!(
+            String::from_utf8_lossy(&flag_out.stderr).contains("--max-p95-ms"),
+            "stderr for --max-p95-ms {raw}: {}",
+            String::from_utf8_lossy(&flag_out.stderr)
+        );
+
+        let env_out = Command::new(bin)
+            .env("PROMOTION_MAX_P95_TTFT_MS", raw)
+            .args([
+                "eval",
+                "--dataset",
+                ds_path.to_str().unwrap(),
+                "--url",
+                &base_url,
+                "--api-key",
+                "gw_live_test_12345",
+            ])
+            .output()
+            .expect("spawn gw-cli invalid PROMOTION_MAX_P95_TTFT_MS");
+        assert!(
+            !env_out.status.success(),
+            "PROMOTION_MAX_P95_TTFT_MS={raw} must fail"
+        );
+        assert!(
+            String::from_utf8_lossy(&env_out.stderr).contains("--max-p95-ms"),
+            "stderr for PROMOTION_MAX_P95_TTFT_MS={raw}: {}",
+            String::from_utf8_lossy(&env_out.stderr)
+        );
+    }
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "invalid --max-p95-ms must fail before sending HTTP requests"
     );
     let _ = std::fs::remove_file(&ds_path);
 }

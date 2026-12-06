@@ -106,6 +106,8 @@ pub enum Commands {
         min_schema_pass: f64,
         #[arg(long, default_value_t = 1.0)]
         max_p95_multiplier: f64,
+        #[arg(long, env = "PROMOTION_MAX_P95_TTFT_MS", allow_negative_numbers = true)]
+        max_p95_ms: Option<f64>,
         #[arg(long, default_value_t = 0.90)]
         min_f1_ratio: f64,
         #[arg(long, default_value_t = false)]
@@ -1706,6 +1708,7 @@ pub async fn execute_command(command: Commands) -> Result<CommandOutcome> {
             baseline,
             min_schema_pass,
             max_p95_multiplier,
+            max_p95_ms,
             min_f1_ratio,
             stream,
             require_provider,
@@ -1720,6 +1723,7 @@ pub async fn execute_command(command: Commands) -> Result<CommandOutcome> {
                 baseline,
                 min_schema_pass,
                 max_p95_multiplier,
+                max_p95_ms,
                 min_f1_ratio,
                 stream,
                 require_provider,

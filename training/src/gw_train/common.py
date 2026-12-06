@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import http.client
 import inspect
@@ -999,6 +1000,8 @@ def _parse_tool_arguments_dict(raw_args: Any) -> dict[str, Any]:
         except json.JSONDecodeError:
             pass
         return {"_raw": raw_args}
+    if raw_args is not None:
+        return {"_raw": raw_args}
     return {}
 
 
@@ -1015,9 +1018,9 @@ def _normalize_messages_for_chat_template(messages: Any) -> Any:
     normalized: list[Any] = []
     for msg in messages:
         if not isinstance(msg, Mapping):
-            normalized.append(msg)
+            normalized.append(copy.deepcopy(msg))
             continue
-        msg_copy = dict(msg)
+        msg_copy = copy.deepcopy(dict(msg))
         raw_tcs = msg_copy.get("tool_calls")
         if isinstance(raw_tcs, Sequence) and not isinstance(raw_tcs, (str, bytes)):
             tcs_copy: list[Any] = []
@@ -1066,7 +1069,7 @@ def apply_chat_template_no_thinking(
         accepts_tools = bool(tools)
 
     if tools and accepts_tools:
-        kwargs["tools"] = [dict(t) for t in tools]
+        kwargs["tools"] = [copy.deepcopy(dict(t)) for t in tools]
     if accepts_thinking:
         kwargs["enable_thinking"] = False
 
@@ -1078,19 +1081,21 @@ def apply_chat_template_no_thinking(
             or "multiple values" in msg
         )
 
-    try:
-        return tokenizer.apply_chat_template(normalized_messages, **kwargs)
-    except TypeError as exc:
-        if not _is_kwarg_type_error(exc) or "enable_thinking" not in kwargs:
-            raise
-        kwargs.pop("enable_thinking", None)
+    while True:
         try:
             return tokenizer.apply_chat_template(normalized_messages, **kwargs)
-        except TypeError as exc2:
-            if not _is_kwarg_type_error(exc2) or "tools" not in kwargs:
+        except TypeError as exc:
+            if not _is_kwarg_type_error(exc):
                 raise
-            kwargs.pop("tools", None)
-            return tokenizer.apply_chat_template(normalized_messages, **kwargs)
+            msg_lower = str(exc).lower()
+            if "tools" in kwargs and ("tools" in msg_lower or "enable_thinking" not in kwargs):
+                kwargs.pop("tools", None)
+            elif "enable_thinking" in kwargs:
+                kwargs.pop("enable_thinking", None)
+            elif "tools" in kwargs:
+                kwargs.pop("tools", None)
+            else:
+                raise
 
 
 def build_sft_config(sft_config_cls: Any, *, max_seq_length: int, **kwargs: Any) -> Any:

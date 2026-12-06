@@ -952,6 +952,7 @@ async function handleFeedback(
 }
 
 async function listModelVersions(env: Env, url: URL): Promise<Response> {
+  const promotionMaxP95TtftMs = resolvePromotionMaxP95TtftMs(env);
   const status = parseEnumFilter(
     url.searchParams.get("status"),
     VALID_MODEL_STATUSES,
@@ -1001,6 +1002,7 @@ async function listModelVersions(env: Env, url: URL): Promise<Response> {
   return jsonResponse(
     {
       models: (result.results ?? []).map(formatModelVersion),
+      promotion_max_p95_ttft_ms: promotionMaxP95TtftMs,
     },
     200,
   );

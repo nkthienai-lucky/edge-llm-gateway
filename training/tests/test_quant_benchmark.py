@@ -897,14 +897,95 @@ class QuantBenchmarkTests(unittest.TestCase):
                 self.assertEqual(rc2, 0)
                 self.assertEqual(seen_bodies[0]["chat_template_kwargs"], {"enable_thinking": False})
 
-            # Rejects malformed or non-object --extra-body-json
-            for bad_extra in ('["not-an-object"]', "{not-json"):
+            # Rejects malformed, non-object, or protected-key --extra-body-json
+            for bad_extra in (
+                '["not-an-object"]',
+                "{not-json",
+                '{"model":"override"}',
+                '{"messages":[]}',
+                '{"stream":true}',
+                '{"response_format":{"type":"text"}}',
+                '{"tools":[]}',
+            ):
                 with self.assertRaises(ValueError):
                     qb_main(["--dry-run", "--held-out", str(HELD_OUT_PATH), "--extra-body-json", bad_extra])
         finally:
             srv.shutdown()
             srv.server_close()
             t.join(timeout=2)
+
+    def test_protected_extra_body_targets_empty_and_unrounded_delta_f1_gate(self) -> None:
+        from gw_train.quant_benchmark import (
+            BenchmarkVariantTarget,
+            _PROTECTED_EVAL_PAYLOAD_KEYS,
+            _build_eval_payload,
+            _load_targets_from_json,
+            _parse_extra_body_json,
+            eval_variant_http,
+            run_quantization_benchmark,
+        )
+
+        rows = load_jsonl(HELD_OUT_PATH)[:1]
+        self.assertEqual(
+            _PROTECTED_EVAL_PAYLOAD_KEYS,
+            frozenset({"model", "messages", "stream", "response_format", "tools"}),
+        )
+
+        for key in sorted(_PROTECTED_EVAL_PAYLOAD_KEYS):
+            bad_obj = {key: "hijack"}
+            with self.assertRaises(ValueError):
+                _parse_extra_body_json(json.dumps(bad_obj))
+            with self.assertRaises(ValueError):
+                _build_eval_payload(rows[0], "m", extra_body=bad_obj)
+            with self.assertRaises(ValueError):
+                eval_variant_http(rows, "http://127.0.0.1:1/v1", model="m", extra_body=bad_obj)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                cfg_path = Path(tmpdir) / "bad_targets.json"
+                cfg_path.write_text(
+                    json.dumps([{"variant": "fp16", "extra_body": bad_obj}]),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValueError):
+                    _load_targets_from_json(cfg_path)
+
+        with self.assertRaises(ValueError):
+            _build_eval_payload(rows[0], "m", extra_body=["not-a-mapping"])  # type: ignore[arg-type]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "bad_type_targets.json"
+            cfg_path.write_text(
+                json.dumps([{"variant": "fp16", "extra_body": "not-a-mapping"}]),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                _load_targets_from_json(cfg_path)
+
+        # targets=[] must raise ValueError instead of silently falling back to defaults
+        with self.assertRaises(ValueError):
+            run_quantization_benchmark(held_out_path=HELD_OUT_PATH, targets=[], dry_run=True)
+
+        # Unrounded delta_f1 > 0.02 (0.02004 rounds to 0.0200) must fail the hard gate
+        # On 44 rows with all exact dry-run predictions except 0 perturbations, fp16_field_f1_override=1.02004
+        # isn't valid (<=1.0), so perturb 1 row on 5-field ho-vn-json-01? Even simpler:
+        # Use limit=5 where 1 perturbed 5-field row yields field_f1 = (4 + 0.8) / 5 = 0.9600,
+        # and set fp16_field_f1_override = 0.98004 -> raw delta = 0.02004 (rounds to 0.0200).
+        all_rows = load_jsonl(HELD_OUT_PATH)
+        srv, th, url = _start_mock_variant_server(all_rows[:5], perturb_ids={"ho-vn-json-01"})
+        try:
+            gate_report = run_quantization_benchmark(
+                held_out_path=HELD_OUT_PATH,
+                targets=[BenchmarkVariantTarget(variant="nvfp4", endpoint_url=url, model="nvfp4")],
+                fp16_field_f1_override=0.98004,
+                limit=5,
+            )
+            self.assertFalse(gate_report["gate_passed"])
+            self.assertEqual(gate_report["failed_variants"], ["nvfp4"])
+            self.assertEqual(gate_report["variants"][0]["field_f1"], 0.96)
+            self.assertEqual(gate_report["variants"][0]["delta_f1_vs_fp16"], 0.02)
+            self.assertTrue(any("delta_f1_vs_fp16" in r for r in gate_report["variants"][0]["gate_reasons"]))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2)
 
 
 

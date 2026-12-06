@@ -16,6 +16,7 @@ and offline unit tests run with standard library Python only.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hmac
 import inspect
 import json
@@ -290,21 +291,33 @@ def _discover_lora_modules(
     """Discover final PEFT LoRA adapters matching ``base_model`` (when given)."""
     if not artifacts_dir.is_dir() or max_loras < 1:
         return []
+    artifacts_root = artifacts_dir.resolve()
     expected_base = (base_model or "").strip()
     modules: list[str] = []
     for cfg_path in sorted(artifacts_dir.glob("*/final/adapter_config.json")):
+        if not cfg_path.is_file():
+            continue
+        adapter_dir = cfg_path.parent
+        name = adapter_dir.parent.name
+        if not name or name.startswith(".") or "=" in name or any(ch.isspace() for ch in name):
+            continue
+        try:
+            resolved_dir = adapter_dir.resolve(strict=True)
+            resolved_cfg = cfg_path.resolve(strict=True)
+        except OSError:
+            continue
+        if not resolved_dir.is_relative_to(artifacts_root) or not resolved_cfg.is_relative_to(resolved_dir):
+            continue
+        try:
+            cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(cfg_data, dict):
+            continue
         if expected_base:
-            try:
-                cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            if not isinstance(cfg_data, dict):
-                continue
             adapter_base = str(cfg_data.get("base_model_name_or_path") or "").strip()
             if adapter_base != expected_base:
                 continue
-        adapter_dir = cfg_path.parent
-        name = adapter_dir.parent.name
         modules.append(f"{name}={adapter_dir}")
     return modules[:max_loras]
 
@@ -372,12 +385,38 @@ def create_fastapi_app(
         except ImportError:
             background_task_cls = None
 
-    fastapi_app = FastAPI(title="gw-modal-vllm", version="0.1.0")
     vllm_base_url = f"http://{VLLM_HOST}:{VLLM_PORT}"
-    pooled_client = httpx.AsyncClient(
-        timeout=httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
-    )
-    if hasattr(fastapi_app, "add_event_handler"):
+    client_kwargs: dict[str, Any] = {
+        "timeout": httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
+    }
+    if hasattr(httpx, "Limits"):
+        client_kwargs["limits"] = httpx.Limits(
+            keepalive_expiry=4.0,
+            max_connections=100,
+            max_keepalive_connections=20,
+        )
+    pooled_client = httpx.AsyncClient(**client_kwargs)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: Any) -> Any:
+        try:
+            yield
+        finally:
+            await pooled_client.aclose()
+
+    app_kwargs: dict[str, Any] = {"title": "gw-modal-vllm", "version": "0.1.0"}
+    try:
+        fastapi_sig = inspect.signature(FastAPI)
+        supports_lifespan = "lifespan" in fastapi_sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in fastapi_sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        supports_lifespan = True
+
+    if supports_lifespan:
+        app_kwargs["lifespan"] = lifespan
+    fastapi_app = FastAPI(**app_kwargs)
+    if not supports_lifespan and hasattr(fastapi_app, "add_event_handler"):
         fastapi_app.add_event_handler("shutdown", pooled_client.aclose)
 
     async def health() -> Response:
@@ -533,13 +572,31 @@ def create_fastapi_app(
                 return _bad_gateway_response()
 
             stream_closed = False
+            stream_closing = False
 
             async def close_stream() -> None:
-                nonlocal stream_closed
-                if stream_closed:
+                nonlocal stream_closed, stream_closing
+                if stream_closed or stream_closing:
                     return
-                stream_closed = True
-                await stream_ctx.__aexit__(None, None, None)
+                stream_closing = True
+                try:
+                    try:
+                        import anyio
+
+                        cancel_scope_factory = getattr(anyio, "CancelScope", None)
+                    except ImportError:
+                        cancel_scope_factory = None
+
+                    scope_ctx = (
+                        cancel_scope_factory(shield=True)
+                        if cancel_scope_factory is not None
+                        else contextlib.nullcontext()
+                    )
+                    with scope_ctx:
+                        await stream_ctx.__aexit__(None, None, None)
+                        stream_closed = True
+                finally:
+                    stream_closing = False
 
             async def iter_sse() -> Any:
                 try:

@@ -889,6 +889,7 @@ fn parses_m3_subcommands_and_env_fallbacks() {
         ("GATEWAY_URL", Some("http://127.0.0.1:28787")),
         ("GATEWAY_ADMIN_TOKEN", Some("env_adm_m3_token")),
         ("GATEWAY_API_KEY", Some("gw_live_env_m3_key")),
+        ("PROMOTION_MAX_P95_TTFT_MS", None),
     ]);
 
     let fw_export = Cli::try_parse_from([
@@ -1000,6 +1001,7 @@ fn parses_m3_subcommands_and_env_fallbacks() {
             baseline,
             min_schema_pass,
             max_p95_multiplier,
+            max_p95_ms,
             min_f1_ratio,
             stream,
             require_provider,
@@ -1016,6 +1018,7 @@ fn parses_m3_subcommands_and_env_fallbacks() {
             );
             assert!((min_schema_pass - 0.95).abs() < 1e-9);
             assert!((max_p95_multiplier - 1.0).abs() < 1e-9);
+            assert_eq!(max_p95_ms, None);
             assert!((min_f1_ratio - 0.90).abs() < 1e-9);
             assert!(!stream);
             assert_eq!(require_provider, None);
@@ -1047,14 +1050,44 @@ fn parses_m3_subcommands_and_env_fallbacks() {
             route,
             stream,
             require_provider,
+            max_p95_ms,
             ..
         } => {
             assert_eq!(dataset.to_string_lossy(), "eval/held_out.jsonl");
             assert_eq!(route, "auto:distilled");
             assert!(stream);
             assert_eq!(require_provider.as_deref(), Some("modal-vllm"));
+            assert_eq!(max_p95_ms, None);
         }
         other => panic!("unexpected command: {other:?}"),
+    }
+
+    {
+        let _p95_guard = EnvGuard::set(&[("PROMOTION_MAX_P95_TTFT_MS", Some("2500"))]);
+        let eval_env_p95 = Cli::try_parse_from(["gw-cli", "eval", "--dataset", "eval/dev.jsonl"])
+            .expect("parse eval with PROMOTION_MAX_P95_TTFT_MS env");
+        match eval_env_p95.command {
+            Commands::Eval { max_p95_ms, .. } => {
+                assert_eq!(max_p95_ms, Some(2500.0));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let eval_flag_override = Cli::try_parse_from([
+            "gw-cli",
+            "eval",
+            "--dataset",
+            "eval/dev.jsonl",
+            "--max-p95-ms",
+            "1800",
+        ])
+        .expect("parse eval with --max-p95-ms override");
+        match eval_flag_override.command {
+            Commands::Eval { max_p95_ms, .. } => {
+                assert_eq!(max_p95_ms, Some(1800.0));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     let reg_cmd = Cli::try_parse_from([

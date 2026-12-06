@@ -3,6 +3,7 @@ import {
   adminFetch,
   adminFetchText,
   evaluatePromotionGate,
+  listModels,
   type FlywheelSampleRecord,
   type FlywheelSplit,
   type ModelVersionRecord,
@@ -24,6 +25,7 @@ export default function FlywheelModels({
 }: FlywheelModelsProps) {
   const [samples, setSamples] = useState<FlywheelSampleRecord[]>([]);
   const [models, setModels] = useState<ModelVersionRecord[]>([]);
+  const [promotionMaxP95TtftMs, setPromotionMaxP95TtftMs] = useState(1200);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
@@ -56,6 +58,7 @@ export default function FlywheelModels({
     if (!hasAdminToken) {
       setSamples([]);
       setModels([]);
+      setPromotionMaxP95TtftMs(1200);
       setError(null);
       return;
     }
@@ -74,10 +77,17 @@ export default function FlywheelModels({
         adminFetch<{ samples: FlywheelSampleRecord[] }>(
           `/admin/flywheel/samples${qs ? `?${qs}` : ""}`,
         ),
-        adminFetch<{ models: ModelVersionRecord[] }>("/admin/models"),
+        listModels(),
       ]);
       setSamples(samplesRes.samples);
       setModels(modelsRes.models);
+      setPromotionMaxP95TtftMs(
+        typeof modelsRes.promotion_max_p95_ttft_ms === "number" &&
+          Number.isFinite(modelsRes.promotion_max_p95_ttft_ms) &&
+          modelsRes.promotion_max_p95_ttft_ms >= 1
+          ? Math.trunc(modelsRes.promotion_max_p95_ttft_ms)
+          : 1200,
+      );
       setDrafts((cur) => {
         const next: Record<string, SampleDraft> = { ...cur };
         for (const s of samplesRes.samples) {
@@ -238,14 +248,19 @@ export default function FlywheelModels({
       <section className="card" aria-label="Model Registry and Promotion Gate">
         <div className="card-header">
           <h2>Model Registry &amp; Promotion Gate</h2>
-          <button
-            type="button"
-            className="btn sm"
-            onClick={() => void loadData()}
-            disabled={loading}
-          >
-            {loading ? "Refreshing..." : "Refresh"}
-          </button>
+          <div className="row-actions">
+            <span className="pill" data-testid="promotion-ttft-limit">
+              P95 TTFT &lt;= {promotionMaxP95TtftMs} ms
+            </span>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => void loadData()}
+              disabled={loading}
+            >
+              {loading ? "Refreshing..." : "Refresh"}
+            </button>
+          </div>
         </div>
 
         <form
@@ -410,7 +425,7 @@ export default function FlywheelModels({
         <div style={{ display: "grid", gap: 12 }}>
           {models.length > 0 ? (
             models.map((m) => {
-              const gate = evaluatePromotionGate(m);
+              const gate = evaluatePromotionGate(m, promotionMaxP95TtftMs);
               const canOfferPromote =
                 (m.status === "candidate" && gate.nextStatus === "canary") ||
                 (m.status === "canary" && gate.nextStatus === "active");

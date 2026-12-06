@@ -564,6 +564,141 @@ describe("Edge LLM Gateway Admin Console", () => {
     expect(archivedCard).not.toHaveTextContent("Archive");
   });
 
+  it("blocks p95_ttft_ms 2339 when promotion_max_p95_ttft_ms is omitted/1200 and enables Promote with <= 2500 ms when configured to 2500", async () => {
+    const candidate2339 = {
+      id: "mv_candidate_2339",
+      base_model: "Qwen/Qwen3.5-4B",
+      method: "qlora_sft",
+      quantization: "nvfp4",
+      serving_target: "modal-vllm",
+      artifact_uri: "hf://test/cand2339",
+      artifact_sha256: "sha1",
+      eval_dataset_sha256: "sha2",
+      schema_pass_rate: 0.97,
+      field_f1: 0.88,
+      abstention_accuracy: 0.94,
+      teacher_field_f1: 0.92,
+      p95_ttft_ms: 2339,
+      status: "candidate" as const,
+      created_at: 1700000000,
+    };
+
+    const canary2339 = {
+      ...candidate2339,
+      id: "mv_canary_2339",
+      status: "canary" as const,
+      created_at: 1700000010,
+    };
+
+    // Pure helper verification
+    const blockedAtDefault = evaluatePromotionGate(candidate2339);
+    expect(blockedAtDefault.eligible).toBe(false);
+    expect(blockedAtDefault.failures).toEqual(["P95 TTFT 2339 ms > 1200 ms"]);
+    expect(blockedAtDefault.checks.find((c) => c.label === "P95 TTFT")).toEqual({
+      label: "P95 TTFT",
+      actual: "2339 ms",
+      target: "<= 1200 ms",
+      passed: false,
+    });
+
+    const allowedAt2500 = evaluatePromotionGate(candidate2339, 2500);
+    expect(allowedAt2500.eligible).toBe(true);
+    expect(allowedAt2500.failures).toEqual([]);
+    expect(allowedAt2500.checks.find((c) => c.label === "P95 TTFT")).toEqual({
+      label: "P95 TTFT",
+      actual: "2339 ms",
+      target: "<= 2500 ms",
+      passed: true,
+    });
+
+    // 1) Omitted promotion_max_p95_ttft_ms -> falls back to 1200 ms and blocks 2339 ms
+    sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, "adm-test-tok");
+    let configuredLimit: number | undefined;
+    let promotedId: string | null = null;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url === "/health") return jsonRes({ status: "ok", region: "asia-southeast1" });
+        if (url === "/admin/overview") {
+          return jsonRes({
+            window_hours: 24,
+            total_requests: 0,
+            error_count: 0,
+            cache: { hit_l1: 0, hit_l2: 0, miss: 0, bypass: 0, hit_rate: 0 },
+            latency_ms: { p50_ttft_ms: null, p95_ttft_ms: null },
+            providers: [],
+          });
+        }
+        if (url.startsWith("/admin/flywheel/samples")) {
+          return jsonRes({ samples: [] });
+        }
+        if (url === "/admin/models") {
+          return jsonRes(
+            configuredLimit === undefined
+              ? { models: [candidate2339, canary2339] }
+              : {
+                  models: [candidate2339, canary2339],
+                  promotion_max_p95_ttft_ms: configuredLimit,
+                },
+          );
+        }
+        if (url === "/admin/models/mv_candidate_2339" && init?.method === "PATCH") {
+          promotedId = "mv_candidate_2339";
+          return jsonRes({ ...candidate2339, status: "canary" });
+        }
+        return jsonRes({ error: { code: "not_found", message: "Unexpected" } }, 404);
+      }),
+    );
+
+    render(<App />);
+    fireEvent.click(screen.getByRole("tab", { name: /Flywheel & Model Registry/i }));
+
+    const blockedCard = await screen.findByTestId("model-card-mv_candidate_2339");
+    expect(blockedCard.querySelector("button.btn.primary")).toBeDisabled();
+    expect(blockedCard).toHaveTextContent("P95 TTFT 2339 ms > 1200 ms");
+    expect(blockedCard.querySelector(".gate-item.fail")).toHaveTextContent("<= 1200 ms");
+
+    const blockedCanary = screen.getByTestId("model-card-mv_canary_2339");
+    expect(blockedCanary.querySelector("button.btn.primary")).toBeDisabled();
+    expect(screen.getByTestId("promotion-ttft-limit")).toHaveTextContent("P95 TTFT <= 1200 ms");
+
+    // 2) Refresh when /admin/models returns promotion_max_p95_ttft_ms: 2500 -> unblocked + green <= 2500 ms
+    configuredLimit = 2500;
+    fireEvent.click(screen.getByRole("button", { name: /^Refresh$/i }));
+
+    await waitFor(() => {
+      const card = screen.getByTestId("model-card-mv_candidate_2339");
+      expect(card.querySelector("button.btn.primary")).toBeEnabled();
+    });
+
+    expect(screen.getByTestId("promotion-ttft-limit")).toHaveTextContent("P95 TTFT <= 2500 ms");
+    expect(screen.getByTestId("promotion-ttft-limit")).not.toHaveTextContent("1200 ms");
+
+    const unblockedCandidate = screen.getByTestId("model-card-mv_candidate_2339");
+    expect(unblockedCandidate).not.toHaveTextContent("1200 ms");
+    expect(unblockedCandidate).not.toHaveTextContent("Gate blocked");
+    const candidatePassChecks = Array.from(
+      unblockedCandidate.querySelectorAll(".gate-item.pass"),
+    ).map((el) => el.textContent ?? "");
+    expect(candidatePassChecks.some((txt) => txt.includes("<= 2500 ms"))).toBe(true);
+
+    const unblockedCanary = screen.getByTestId("model-card-mv_canary_2339");
+    const canaryBtn = unblockedCanary.querySelector("button.btn.primary") as HTMLButtonElement;
+    expect(canaryBtn).toBeEnabled();
+    expect(canaryBtn).toHaveTextContent("Promote to Active");
+    const canaryPassChecks = Array.from(
+      unblockedCanary.querySelectorAll(".gate-item.pass"),
+    ).map((el) => el.textContent ?? "");
+    expect(canaryPassChecks.some((txt) => txt.includes("<= 2500 ms"))).toBe(true);
+
+    fireEvent.click(unblockedCandidate.querySelector("button.btn.primary") as HTMLButtonElement);
+    await waitFor(() => {
+      expect(promotedId).toBe("mv_candidate_2339");
+    });
+  });
+
   it("rejects path traversal and non-/admin/ targets in adminFetch", async () => {
     sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, "adm-test-tok");
     const fetchSpy = vi.fn();

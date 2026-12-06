@@ -12,8 +12,8 @@ Router tự động lọc bỏ mọi provider chưa được cấu hình API key
 |---|---|---|
 | `auto:fastest` *(mặc định)* | `Groq` (`openai/gpt-oss-20b` / `qwen/qwen3.8-27b`) → `Cerebras Opt` *(nếu có)* → `CF BYO-LoRA` (`0 ms`, nếu có & không có `tools`) → `Mistral` → `Gemini 3.5 Flash-Lite` → `Custom OpenAI` → fallback Tier-1 (`ProxyLLM` `claude-sonnet-5-5`, `NVIDIA NIM` khi `X-Commercial-Safe != true`, `Workers AI`, `OpenRouter :free`) | Chat realtime, autocomplete, tool-calling ngắn (`<= 6k` tokens) |
 | `auto:smart` | Nếu `est_tokens > 4000` hoặc `json_schema` phức tạp: `Gemini` → `Mistral` → `SambaNova` → `Custom OpenAI` → fallback Tier-1 (`ProxyLLM`, `NVIDIA NIM` non-commercial, `Groq`, `OpenRouter :free`, `Workers AI`). Nếu ngắn (`<= 4000`): `Groq qwen3.8-27b` → `Gemini` → `Mistral` → `Custom OpenAI` → fallback Tier-1 (`ProxyLLM`, `OpenRouter`, `SambaNova`, `NVIDIA NIM`, `Workers AI`) | Trích xuất JSON tiếng Việt/song ngữ, phân tích tài liệu |
-| `auto:quota` | Sắp xếp tăng dần theo `daily_requests / soft_daily_cap` (`groq: 900`, `gemini: 800`, `mistral: 800`, `custom-openai: 800`, `nvidia-nim: 500`, `cerebras-opt: 500`, `workers-ai: 150`, `cf-byo-lora: 300`, `modal-vllm: 200`, `openrouter: 45`, `sambanova: 18`; loại `proxyllm` để giữ ổn định batch SLA) | Chạy batch eval, nạp flywheel, lưu lượng nền |
-| `auto:distilled` | `CF BYO-LoRA` (`0 ms` cold start, bỏ qua nếu có `tools`) → `Modal vLLM --enable-lora` (chỉ chọn khi warm / snapshot restored `~12s`) → Fallback `Groq` / `Gemini` / `Mistral` / `Custom OpenAI` / `ProxyLLM` / `Workers AI` / `OpenRouter` | Production inference trên Student SLM sau khi đã qua Eval Gate |
+| `auto:quota` | Sắp xếp tăng dần theo `daily_requests / soft_daily_cap` (`groq: 900`, `gemini: 800`, `mistral: 800`, `custom-openai: 800`, `nvidia-nim: 500`, `cerebras-opt: 500`, `workers-ai: 150`, `cf-byo-lora: 300`, `modal-vllm: 200`, `openrouter: 45`, `sambanova: 18`; loại `proxyllm` để giữ ổn định batch SLA; kích hoạt `MODAL_HEALTH_PREWARM` nền giống `auto:distilled`) | Chạy batch eval, nạp flywheel, lưu lượng nền |
+| `auto:distilled` | `CF BYO-LoRA` (`0 ms` cold start, bỏ qua nếu có `tools`) → `Modal vLLM --enable-lora` (chọn model mặc định từ `MODAL_VLLM_LORA_NAME`; khi bật `MODAL_HEALTH_PREWARM="true"`, chỉ giữ ứng viên `modal-vllm` nếu isolate hiện tại đang warm sau GPU snapshot wake thực đo `15.88s`, ngược lại fallback ngay trong lúc `ctx.waitUntil` prewarm) → Fallback `Groq` / `Gemini` / `Mistral` / `Custom OpenAI` / `ProxyLLM` / `Workers AI` / `OpenRouter` | Production inference trên Student SLM sau khi đã qua Eval Gate |
 | `explicit` | Đúng `<provider>:<model>` do client chỉ định (chỉ fallback nếu client không set `X-GW-No-Fallback: true`) | Benchmark cố định 1 model, A/B testing |
 
 ### Quy tắc lọc ứng viên & Adapter Upstream
@@ -23,6 +23,11 @@ Router tự động lọc bỏ mọi provider chưa được cấu hình API key
 4. **Structured Output & Adapter Format:**
    - **Gemini API:** sử dụng trực tiếp OpenAI-compatible endpoint của Google (`https://generativelanguage.googleapis.com/v1beta/openai/chat/completions`) để không cần viết translator phức tạp ở Edge (`< 5 ms` CPU).
    - **Structured Output (`json_schema` / `tools`):** ưu tiên `gemini`, `groq`, `mistral`, `custom-openai`, `proxyllm` (`claude-sonnet-5-5` pinned), `modal-vllm` (`XGrammar`), và `cf-byo-lora` *(riêng `json_extract`, không dùng cho `tools`)*. Khi `response_format` hoặc `tools` xuất hiện trên tuyến `auto:*`, router tự động **bỏ qua `workers-ai`** (và bỏ qua `cf-byo-lora` khi có `tools`) vì `invokeWorkersAi` không truyền các tham số đó.
+5. **Modal Student Prewarm & Promotion Config (`M6` Verified):**
+   - `MODAL_VLLM_LORA_NAME`: mặc định tên LoRA adapter gửi lên Modal `vLLM` trên tuyến `auto:*` (fallback `"default"` nếu bỏ trống).
+   - `MODAL_HEALTH_PREWARM`: khi đặt `"true"` cùng `MODAL_VLLM_BASE_URL`, các route `auto:distilled` và `auto:quota` (khi `modal-vllm` chưa `OPEN` và chưa warm trên isolate) sẽ chạy probe `GET /health` không chặn trong `ctx.waitUntil` với `MODAL_HEALTH_PREWARM_TIMEOUT_MS = 5000` ms và lưu trạng thái warm trong `MODAL_WARM_CACHE_TTL_MS = 30000` ms (`modalWarmCache` theo URL đã chuẩn hóa).
+   - **Lưu ý Smart Placement (per-isolate `modalWarmCache`):** Vì `modalWarmCache` lưu ở bộ nhớ module trong từng Cloudflare isolate, khi chạy dưới Smart Placement đa PoP (vd `SIN`/`HKG`), một isolate mới chưa giữ trạng thái warm sẽ tạm loại `modal-vllm` trên `auto:distilled` / `auto:quota` và fallback sang Teacher trong lúc tự prewarm nền; gọi tường minh `modal-vllm:<lora>` (explicit route) đi thẳng tới Modal L4 (`15.88s` measured GPU snapshot wake).
+   - `GET /admin/models` trả kèm trường `promotion_max_p95_ttft_ms` phản ánh ngưỡng `PROMOTION_MAX_P95_TTFT_MS` đang áp dụng (`1200` ms mặc định, `2500` ms trên Staging/Production).
 
 ---
 
@@ -73,7 +78,7 @@ Theo bài học thực tế về SSE (`knowledge-assistant/LESSONS.md`):
 ### 4.1 Điều kiện được phép dùng Cache (Cacheability Rules)
 Request chỉ đi qua L1/L2 Cache khi thỏa mãn **tất cả**:
 - `temperature === 0` (hoặc `<= 0.05`) và `n === 1`.
-- `X-GW-Cache !== "bypass"`.
+- `X-GW-Cache !== "bypass"`, header `Cache-Control` không chứa exact directive token `"no-store"` (tách theo `,`, trim, không phân biệt hoa/thường), và `body.cache !== "bypass"` (cả 3 cơ chế đều bypass cả đọc lẫn ghi L1/L2).
 - `X-Data-Privacy !== "strict"` và `tenant.privacy_mode !== "strict"`.
 - **Không bypass cache khi chạy A/B hay Canary:** thay vì tắt cache, biến thể `experiment_variant` (`<exp_id>:<variant>` hoặc `"none"`) được đưa thẳng vào **Canonical Cache Key** và **Vectorize metadata** để giữ sạch số liệu giữa Control và Treatment mà vẫn tận dụng cache.
 - **Streaming + `json_schema` (Proposed Call):** khi `stream: true`, Edge Worker tích lũy delta text tới tối đa `32 KB` (vượt `32 KB` thì bỏ qua bước lưu cache/flywheel để bảo vệ `128 MB` RAM và `10 ms` CPU); trước khi lưu cache phải pass `JSON.parse()` + kiểm tra các trường `required`.

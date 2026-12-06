@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 import unicodedata
@@ -339,30 +340,92 @@ def _synthesize_rejected_candidate(seed: Mapping[str, Any], chosen_text: str) ->
     return "{", "truncated_json"
 
 
+def _collect_leaf_paths(
+    value: Any,
+    path: tuple[Any, ...] = (),
+    out: dict[tuple[Any, ...], Any] | None = None,
+) -> dict[tuple[Any, ...], Any]:
+    if out is None:
+        out = {}
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            norm_key = unicodedata.normalize("NFC", str(key))
+            _collect_leaf_paths(item, path + (norm_key,), out)
+    elif isinstance(value, list):
+        for idx, item in enumerate(value):
+            _collect_leaf_paths(item, path + (idx,), out)
+    else:
+        out[path] = value
+    return out
+
+
+def _extract_alpha_tokens(text: str) -> list[str]:
+    nfc = unicodedata.normalize("NFC", text)
+    return [
+        tok
+        for tok in re.findall(r"[^\W_]+(?:[-_][^\W_]+)*", nfc, flags=re.UNICODE)
+        if len(tok) >= 2 and tok.isalpha()
+    ]
+
+
 def _check_vietnamese_diacritics_preserved(
     seed: Mapping[str, Any],
     candidate: Any,
     expected: Any,
 ) -> tuple[bool, str | None]:
     prompt_text = extract_prompt_text(seed)
-    if has_vietnamese_diacritics(prompt_text) and not seed.get("should_abstain"):
-        # If the prompt uses Vietnamese text and the JSON has string values from it,
-        # reject candidates that lost all diacritics on non-trivial responses.
-        if isinstance(candidate, Mapping):
-            str_vals = [v for v in candidate.values() if isinstance(v, str) and len(v) > 6]
-            if any(" " in s for s in str_vals) and not any(
-                has_vietnamese_diacritics(s) for s in str_vals
+    if not has_vietnamese_diacritics(prompt_text) or seed.get("should_abstain"):
+        return True, None
+
+    if isinstance(expected, str):
+        try:
+            expected = json.loads(expected)
+        except json.JSONDecodeError:
+            expected = None
+
+    if isinstance(expected, (Mapping, list)):
+        exp_leaves = _collect_leaf_paths(expected)
+        cand_leaves = _collect_leaf_paths(candidate)
+        for path, exp_val in exp_leaves.items():
+            if not isinstance(exp_val, str) or not has_vietnamese_diacritics(exp_val):
+                continue
+            cand_val = cand_leaves.get(path)
+            if not isinstance(cand_val, str) or not has_vietnamese_diacritics(cand_val):
+                return False, "stripped Vietnamese diacritics"
+            if (
+                strip_vietnamese_diacritics(cand_val).casefold()
+                == strip_vietnamese_diacritics(exp_val).casefold()
+                and unicodedata.normalize("NFC", cand_val).casefold()
+                != unicodedata.normalize("NFC", exp_val).casefold()
             ):
-                # Only flag if expected (when available) has diacritics.
-                if isinstance(expected, str):
-                    try:
-                        expected = json.loads(expected)
-                    except json.JSONDecodeError:
-                        expected = None
-                if isinstance(expected, Mapping) and any(
-                    isinstance(v, str) and has_vietnamese_diacritics(v) for v in expected.values()
-                ):
-                    return False, "stripped Vietnamese diacritics"
+                return False, "stripped Vietnamese diacritics"
+        return True, None
+
+    prompt_tokens = _extract_alpha_tokens(prompt_text)
+    prompt_unaccented = {
+        tok.casefold() for tok in prompt_tokens if not has_vietnamese_diacritics(tok)
+    }
+    prompt_accented_stripped = {
+        strip_vietnamese_diacritics(tok).casefold()
+        for tok in prompt_tokens
+        if has_vietnamese_diacritics(tok)
+    }
+    if not prompt_accented_stripped:
+        return True, None
+
+    cand_leaves = _collect_leaf_paths(candidate)
+    for cand_val in cand_leaves.values():
+        if not isinstance(cand_val, str):
+            continue
+        for tok in _extract_alpha_tokens(cand_val):
+            if has_vietnamese_diacritics(tok):
+                continue
+            stripped_cf = strip_vietnamese_diacritics(tok).casefold()
+            if (
+                stripped_cf in prompt_accented_stripped
+                and tok.casefold() not in prompt_unaccented
+            ):
+                return False, "stripped Vietnamese diacritics"
     return True, None
 
 

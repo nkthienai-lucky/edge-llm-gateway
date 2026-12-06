@@ -78,6 +78,7 @@ pub struct EvalConfig {
     pub baseline: Option<PathBuf>,
     pub min_schema_pass: f64,
     pub max_p95_multiplier: f64,
+    pub max_p95_ms: Option<f64>,
     pub min_f1_ratio: f64,
     pub stream: bool,
     pub require_provider: Option<String>,
@@ -1484,6 +1485,11 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
     if !cfg.max_p95_multiplier.is_finite() || cfg.max_p95_multiplier <= 0.0 {
         bail!("--max-p95-multiplier must be a finite number > 0.0");
     }
+    if let Some(cap) = cfg.max_p95_ms
+        && (!cap.is_finite() || !(1.0..=60_000.0).contains(&cap))
+    {
+        bail!("--max-p95-ms must be a finite number between 1.0 and 60000.0");
+    }
     if !cfg.min_f1_ratio.is_finite() || !(0.0..=1.0).contains(&cfg.min_f1_ratio) {
         bail!("--min-f1-ratio must be a finite number between 0.0 and 1.0");
     }
@@ -1646,7 +1652,9 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
             "abstention_accuracy ({abstention_accuracy:.6}) < {PROMOTION_MIN_ABSTENTION_ACCURACY:.6}"
         ));
     }
-    let max_p95 = if let Some(ref base) = baseline {
+    let max_p95 = if let Some(cap) = cfg.max_p95_ms {
+        cap * cfg.max_p95_multiplier
+    } else if let Some(ref base) = baseline {
         let scaled = base.p95_ttft_ms * cfg.max_p95_multiplier;
         if cfg.max_p95_multiplier <= 1.0 {
             scaled.min(PROMOTION_MAX_P95_TTFT_MS)

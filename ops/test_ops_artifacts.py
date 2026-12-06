@@ -331,10 +331,25 @@ class TestShellScripts(unittest.TestCase):
             "--propertyName=experiment_variant --type=string",
             "npx --no-install wrangler secret put ADMIN_TOKEN --env production",
             "npx --no-install wrangler secret put KEY_PEPPER --env production",
+            "npx --no-install wrangler secret put PROXYLLM_API_KEY --env production",
             "CUSTOM_OPENAI_BASE_URL",
+            "PROXYLLM_BASE_URL",
+            "PROXYLLM_MODEL",
+            "MODAL_VLLM_BASE_URL",
+            "MODAL_VLLM_LORA_NAME",
+            "CF_BYO_LORA_ID",
             "MODAL_HEALTH_PREWARM",
+            "PROMOTION_MAX_P95_TTFT_MS",
         ):
             self.assertIn(expected, out)
+        self.assertNotIn(
+            "npx --no-install wrangler secret put CF_BYO_LORA_ID --env production",
+            out,
+        )
+        self.assertNotIn(
+            "npx --no-install wrangler secret put MODAL_VLLM_BASE_URL --env production",
+            out,
+        )
 
     def test_runbook_drills_dry_run(self) -> None:
         script_path = OPS_DIR / "runbook-drills.sh"

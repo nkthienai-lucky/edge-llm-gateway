@@ -52,6 +52,26 @@ VALID_MODEL_STATUSES = frozenset({"candidate", "canary", "active", "archived"})
 MODEL_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,128}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SCHEMA_NAME_RE = re.compile(r"[^a-zA-Z0-9_-]")
+_PROTECTED_EVAL_PAYLOAD_KEYS = frozenset(
+    {"model", "messages", "stream", "response_format", "tools"}
+)
+
+
+def _validate_extra_body(
+    extra_body: Any,
+    *,
+    source: str = "extra_body",
+) -> dict[str, Any] | None:
+    if extra_body is None:
+        return None
+    if not isinstance(extra_body, Mapping):
+        raise ValueError(f"{source} must be a JSON object/mapping")
+    blocked = sorted(str(k) for k in extra_body if k in _PROTECTED_EVAL_PAYLOAD_KEYS)
+    if blocked:
+        raise ValueError(
+            f"{source} cannot override protected payload keys: {', '.join(blocked)}"
+        )
+    return dict(extra_body)
 
 
 def _require_finite_float(
@@ -336,9 +356,11 @@ def _build_eval_payload(
     tools = row.get("tools")
     if isinstance(tools, list) and tools:
         payload["tools"] = [dict(t) for t in tools]
-    if extra_body:
-        for key, value in extra_body.items():
-            payload[key] = value
+    if extra_body is not None:
+        validated_extra = _validate_extra_body(extra_body, source="extra_body")
+        if validated_extra:
+            for key, value in validated_extra.items():
+                payload[key] = value
     return payload
 
 
@@ -404,6 +426,7 @@ def eval_variant_http(
     checked_timeout = _require_finite_float(timeout_s, "timeout_s", min_val=0.0)
     if checked_timeout <= 0.0:
         raise ValueError(f"timeout_s must be > 0, got {timeout_s!r}")
+    validated_extra = _validate_extra_body(extra_body, source="extra_body")
 
     predictions: list[Any] = []
     latencies_ms: list[float] = []
@@ -412,7 +435,7 @@ def eval_variant_http(
     http_errors = 0
 
     for row in rows:
-        payload = _build_eval_payload(row, model, extra_body=extra_body)
+        payload = _build_eval_payload(row, model, extra_body=validated_extra)
         started = time.perf_counter()
         resp_obj: dict[str, Any] | None = None
         try:
@@ -570,8 +593,13 @@ def evaluate_quantization_gate(
         if checked_delta is None:
             reasons.append("missing FP16 reference field_f1 to compute delta_f1_vs_fp16")
         elif checked_delta > MAX_QUANTIZATION_F1_DROP + 1e-12:
+            delta_fmt = (
+                f"{checked_delta:.4f}"
+                if abs(checked_delta - round(checked_delta, 4)) < 1e-9
+                else f"{checked_delta:.5f}"
+            )
             reasons.append(
-                f"delta_f1_vs_fp16 ({checked_delta:.4f}) > {MAX_QUANTIZATION_F1_DROP:.2f}"
+                f"delta_f1_vs_fp16 ({delta_fmt}) > {MAX_QUANTIZATION_F1_DROP:.2f}"
             )
     return len(reasons) == 0, reasons
 
@@ -771,7 +799,7 @@ def run_quantization_benchmark(
 
     eval_dataset_sha256 = sha256_file(held_out)
     resolved_teacher_f1 = _load_teacher_field_f1(baseline_path, teacher_field_f1)
-    effective_targets = list(targets) if targets else _build_default_targets()
+    effective_targets = list(targets) if targets is not None else _build_default_targets()
     if not effective_targets:
         raise ValueError("At least one benchmark target must be provided")
 
@@ -834,17 +862,20 @@ def run_quantization_benchmark(
         err_count = int(metrics.get("errors", 0))
         http_err_count = int(metrics.get("http_errors", 0))
         if spec.variant == "fp16" and quantization == "fp16":
+            raw_delta_f1: float | None = 0.0
             delta_f1: float | None = 0.0
         elif fp16_f1 is not None:
-            delta_f1 = round(fp16_f1 - field_f1, 4)
+            raw_delta_f1 = fp16_f1 - field_f1
+            delta_f1 = round(raw_delta_f1, 4)
         else:
+            raw_delta_f1 = None
             delta_f1 = None
 
         gate_ok, gate_reasons = evaluate_quantization_gate(
             variant=spec.variant,
             quantization=quantization,
             schema_pass_rate=schema_pass_rate,
-            delta_f1_vs_fp16=delta_f1,
+            delta_f1_vs_fp16=raw_delta_f1,
             errors=err_count,
             http_errors=http_err_count,
         )
@@ -939,9 +970,13 @@ def _load_targets_from_json(path: Path | str) -> list[BenchmarkVariantTarget]:
         raise ValueError(f"Targets file {path} must contain a JSON array or object")
 
     targets: list[BenchmarkVariantTarget] = []
-    for item in items:
+    for idx, item in enumerate(items):
         if not isinstance(item, Mapping):
             raise ValueError(f"Each target entry in {path} must be a JSON object")
+        validated_extra = _validate_extra_body(
+            item.get("extra_body"),
+            source=f"{path} target[{idx}].extra_body",
+        )
         targets.append(
             BenchmarkVariantTarget(
                 variant=str(item["variant"]),
@@ -958,7 +993,7 @@ def _load_targets_from_json(path: Path | str) -> list[BenchmarkVariantTarget]:
                 api_key=item.get("api_key"),
                 vram_mb=item.get("vram_mb"),
                 disk_gb=item.get("disk_gb"),
-                extra_body=item.get("extra_body"),
+                extra_body=validated_extra,
             )
         )
     return targets
@@ -979,7 +1014,7 @@ def _parse_extra_body_json(raw: str | None) -> dict[str, Any] | None:
         raise ValueError(f"--extra-body-json must be valid JSON: {exc}") from exc
     if not isinstance(parsed, dict):
         raise ValueError("--extra-body-json must decode to a JSON object")
-    return parsed
+    return _validate_extra_body(parsed, source="--extra-body-json")
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:

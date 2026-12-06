@@ -43,15 +43,31 @@ Every JSONL line follows:
 
 ## Running Evaluation & Promotion Gate
 
+- `--stream`: consumes SSE deltas and measures client-observed `first_delta_ms` TTFT instead of full non-streaming wall completion time (recommended for reasoning models like `openai/gpt-oss-20b` / `gemini-3.5-flash-lite` and streaming student routes).
+- `--require-provider <name>`: fails the eval if any row falls back to another provider (prevents teacher fallback from masking student regressions).
+- `--max-p95-ms <ms>` & `--max-p95-multiplier <mult>`: overrides the `p95_ttft_ms` ceiling (`cap * max_p95_multiplier` when `--max-p95-ms` is set; otherwise `baseline.p95_ttft_ms * max_p95_multiplier`). Staging and Production Workers set `PROMOTION_MAX_P95_TTFT_MS=2500` (vs `1200` ms default) to account for cross-region `SIN <-> Modal us-east` `L4` latency; pass `--max-p95-ms 2500` (or `--max-p95-multiplier 2.0834` against the `1200` ms baseline) for Modal `L4` evaluation, or `--max-p95-multiplier 5.0` (`6000` ms) for reasoning-model CI gates.
+
 ```bash
-# Evaluate against dev or held-out split
+# Evaluate against dev or held-out split (streaming teacher pool)
 gw-cli eval \
   --dataset eval/held_out.jsonl \
   --route auto:quota \
+  --stream \
   --baseline eval/baseline.json \
   --out-metrics /tmp/eval_metrics.json
 
+# Evaluate cross-region Modal L4 student strictly without fallback (2500 ms ceiling)
+gw-cli eval \
+  --dataset eval/held_out.jsonl \
+  --route modal-vllm:qwen35-4b-bf16-dpo \
+  --stream \
+  --require-provider modal-vllm \
+  --baseline eval/baseline.json \
+  --max-p95-ms 2500 \
+  --out-metrics /tmp/student_metrics.json
+
 # Promote a registered student model using baseline teacher_field_f1
+# (Worker enforces PROMOTION_MAX_P95_TTFT_MS: 1200 ms default, 2500 ms on Staging/Prod)
 gw-cli model promote \
   --id mv_qwen35_4b_v1 \
   --target canary \

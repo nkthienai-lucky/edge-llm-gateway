@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import ast
+import contextlib
 import importlib
+import importlib.util
 import inspect
+import io
 import json
+import os
 import struct
 import sys
 import tempfile
@@ -18,6 +23,8 @@ from typing import Any
 
 import gw_train.train_modal_bf16_dpo as modal_mod
 from gw_train.common import (
+    DEFAULT_HTTP_USER_AGENT,
+    apply_chat_template_no_thinking as common_apply_chat_template_no_thinking,
     compute_field_f1,
     evaluate_predictions,
     extract_sft_messages,
@@ -29,7 +36,10 @@ from gw_train.common import (
     write_jsonl,
 )
 from gw_train.synth_teacher import (
+    _extract_teacher_text,
     _validate_seed_output,
+    call_teacher_chat_completions,
+    generate_bilingual_seeds,
     main as synth_main,
     strip_vietnamese_diacritics,
     synthesize_datasets,
@@ -38,6 +48,8 @@ from gw_train.train_modal_bf16_dpo import (
     CF_BYO_LORA_MAX_BYTES,
     ModalTrainingConfig,
     _train_bf16_sft_and_dpo_remote,
+    apply_chat_template_no_thinking,
+    format_dpo_examples,
     main as modal_main,
     run_modal_pipeline,
     validate_cf_byo_lora_adapter,
@@ -1005,6 +1017,1317 @@ class HardeningRegressionTests(unittest.TestCase):
                 else:
                     sys.modules[k] = old
 
+
+class Wave1PipelineTests(unittest.TestCase):
+    def test_zero_top_level_third_party_imports_in_gw_train_and_kaggle(self) -> None:
+        stdlib = sys.stdlib_module_names
+        scan_dirs = (
+            REPO_ROOT / "training" / "src" / "gw_train",
+            REPO_ROOT / "training" / "kaggle",
+        )
+        for root_dir in scan_dirs:
+            for py_file in sorted(root_dir.glob("*.py")):
+                tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+                for node in tree.body:
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            top = alias.name.split(".")[0]
+                            self.assertTrue(
+                                top in stdlib or top == "gw_train",
+                                f"{py_file.name} has disallowed top-level import {top!r}",
+                            )
+                    elif isinstance(node, ast.ImportFrom) and node.module:
+                        top = node.module.split(".")[0]
+                        self.assertTrue(
+                            top in stdlib or top == "gw_train",
+                            f"{py_file.name} has disallowed top-level from-import {top!r}",
+                        )
+
+    def test_safe_http_post_json_user_agent_extra_headers_and_retries(self) -> None:
+        seen_headers: list[dict[str, str]] = []
+        state = {"calls": 0}
+
+        class RetryHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                seen_headers.append(
+                    {
+                        "user_agent": self.headers.get("User-Agent", ""),
+                        "x_custom": self.headers.get("X-Custom", ""),
+                    }
+                )
+                state["calls"] += 1
+                if self.path == "/flaky":
+                    if state["calls"] == 1:
+                        self.send_response(429)
+                        self.send_header("Retry-After", "0.01")
+                        self.end_headers()
+                        self.wfile.write(b"rate limited")
+                        return
+                    if state["calls"] == 2:
+                        self.send_response(503)
+                        self.end_headers()
+                        self.wfile.write(b"unavailable")
+                        return
+                    body = b'{"ok":true}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b"bad request")
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), RetryHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_port}"
+            # Backwards-compatible default max_retries=0 does not retry 429
+            with self.assertRaisesRegex(RuntimeError, "HTTP 429"):
+                safe_http_post_json(f"{base}/flaky", {"ping": 1})
+            self.assertEqual(seen_headers[0]["user_agent"], DEFAULT_HTTP_USER_AGENT)
+
+            # With max_retries=3, 429 + 503 recover cleanly and extra_headers are sent
+            state["calls"] = 0
+            seen_headers.clear()
+            res = safe_http_post_json(
+                f"{base}/flaky",
+                {"ping": 2},
+                extra_headers={"X-Custom": "cf-edge"},
+                max_retries=3,
+                retry_backoff_s=0.0,
+            )
+            self.assertEqual(res, {"ok": True})
+            self.assertEqual(state["calls"], 3)
+            self.assertEqual(seen_headers[0]["x_custom"], "cf-edge")
+
+            # Non-transient 400 is not retried
+            state["calls"] = 0
+            with self.assertRaisesRegex(RuntimeError, "HTTP 400"):
+                safe_http_post_json(f"{base}/bad", {"ping": 3}, max_retries=3, retry_backoff_s=0.0)
+            self.assertEqual(state["calls"], 1)
+
+            for bad_retry in (-1, True):
+                with self.assertRaises(ValueError):
+                    safe_http_post_json(f"{base}/flaky", {}, max_retries=bad_retry)  # type: ignore[arg-type]
+            for bad_backoff in (-0.1, True, float("nan")):
+                with self.assertRaises(ValueError):
+                    safe_http_post_json(f"{base}/flaky", {}, retry_backoff_s=bad_backoff)  # type: ignore[arg-type]
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_generate_bilingual_seeds_balanced_disjoint_and_openai_tool_calls_sft(self) -> None:
+        seeds_a = generate_bilingual_seeds(360)
+        seeds_b = generate_bilingual_seeds(360)
+        self.assertEqual(len(seeds_a), 360)
+        self.assertEqual(seeds_a, seeds_b)
+
+        domains = {s["domain"] for s in seeds_a}
+        self.assertEqual(
+            domains,
+            {"logistics", "ecommerce", "fintech", "it_sre", "booking", "hr", "customer_support"},
+        )
+        langs = {s["language"] for s in seeds_a}
+        self.assertEqual(langs, {"vi", "en"})
+
+        n_json = sum(1 for s in seeds_a if s["task_type"] == "json_extract" and not s["should_abstain"])
+        n_tool = sum(1 for s in seeds_a if s["task_type"] == "tool_call" and not s["should_abstain"])
+        n_abs = sum(1 for s in seeds_a if s["should_abstain"])
+        self.assertAlmostEqual(n_json / 360, 0.55, delta=0.02)
+        self.assertAlmostEqual(n_tool / 360, 0.30, delta=0.02)
+        self.assertAlmostEqual(n_abs / 360, 0.15, delta=0.02)
+
+        stats: dict[str, int] = {}
+        kept = filter_training_leakage(seeds_a, HELD_OUT_JSONL, stats_out=stats)
+        self.assertEqual(len(kept), 360)
+        self.assertEqual(stats["removed_held_out"], 0)
+        self.assertEqual(stats["removed_duplicates"], 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "synth_gen"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = synth_main(
+                    [
+                        "--dry-run",
+                        "--generate-seeds",
+                        "40",
+                        "--held-out",
+                        str(HELD_OUT_JSONL),
+                        "--out-dir",
+                        str(out_dir),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            sft_rows = load_jsonl(out_dir / "train_sft.jsonl")
+            dpo_rows = load_jsonl(out_dir / "train_dpo.jsonl")
+            self.assertEqual(len(sft_rows), 40)
+            self.assertEqual(len(dpo_rows), 40)
+
+            tool_sft_rows = [
+                r for r in sft_rows if r["task_type"] == "tool_call" and not r["should_abstain"]
+            ]
+            self.assertGreater(len(tool_sft_rows), 0)
+            for r in tool_sft_rows:
+                msgs = extract_sft_messages(r, require_assistant=True)
+                asst = msgs[-1]
+                self.assertEqual(asst["role"], "assistant")
+                self.assertIsInstance(asst.get("tool_calls"), list)
+                self.assertGreater(len(asst["tool_calls"]), 0)
+                tc0 = asst["tool_calls"][0]
+                self.assertEqual(tc0["type"], "function")
+                self.assertIsInstance(tc0["function"]["name"], str)
+                parsed_args = json.loads(tc0["function"]["arguments"])
+                self.assertIsInstance(parsed_args, dict)
+
+            # Without --seeds or --generate-seeds, default remains OFFLINE_SYNTH_FIXTURES (4)
+            default_out = Path(tmp) / "synth_default"
+            default_summary = synthesize_datasets(
+                held_out_path=HELD_OUT_JSONL,
+                out_dir=default_out,
+                dry_run=True,
+            )
+            self.assertEqual(default_summary["seeds_loaded"], 4)
+
+            with self.assertRaises(ValueError):
+                synthesize_datasets(
+                    held_out_path=HELD_OUT_JSONL,
+                    out_dir=default_out,
+                    seeds_path=DEV_JSONL,
+                    generate_seeds=10,
+                    dry_run=True,
+                )
+
+    def test_call_teacher_retries_on_429_and_503(self) -> None:
+        attempts = {"count": 0}
+
+        class FlakyTeacherHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                attempts["count"] += 1
+                if attempts["count"] == 1:
+                    self.send_response(429)
+                    self.send_header("Retry-After", "0.01")
+                    self.end_headers()
+                    self.wfile.write(b"busy")
+                    return
+                if attempts["count"] == 2:
+                    self.send_response(503)
+                    self.end_headers()
+                    self.wfile.write(b"starting")
+                    return
+                payload = json.dumps(
+                    {"choices": [{"message": {"role": "assistant", "content": '{"ok":true}'}}]}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), FlakyTeacherHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            resp = call_teacher_chat_completions(
+                f"http://127.0.0.1:{srv.server_port}/v1",
+                [{"role": "user", "content": "hi"}],
+                retry_backoff_s=0.0,
+            )
+            self.assertEqual(attempts["count"], 3)
+            self.assertEqual(resp["choices"][0]["message"]["content"], '{"ok":true}')
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_modal_no_thinking_helper_image_pkgs_secret_local_entrypoint_and_hf_upload(self) -> None:
+        # 1. apply_chat_template_no_thinking signature inspection & TypeError fallback
+        captured_calls: list[dict[str, Any]] = []
+
+        class QwenTokenizer:
+            def apply_chat_template(
+                self,
+                messages: Any,
+                tokenize: bool = False,
+                add_generation_prompt: bool = False,
+                enable_thinking: bool = True,
+                tools: Any = None,
+            ) -> str:
+                captured_calls.append(
+                    {"cls": "qwen", "enable_thinking": enable_thinking, "tools": tools}
+                )
+                return "qwen-rendered"
+
+        class MistralTokenizer:
+            def apply_chat_template(
+                self,
+                messages: Any,
+                tokenize: bool = False,
+                add_generation_prompt: bool = False,
+            ) -> str:
+                captured_calls.append({"cls": "mistral"})
+                return "mistral-rendered"
+
+        class StrictKwargsTokenizer:
+            def apply_chat_template(self, messages: Any, **kwargs: Any) -> str:
+                if "enable_thinking" in kwargs:
+                    raise TypeError("unexpected enable_thinking")
+                captured_calls.append({"cls": "strict", "kwargs": dict(kwargs)})
+                return "strict-rendered"
+
+        self.assertEqual(
+            apply_chat_template_no_thinking(
+                QwenTokenizer(),
+                [{"role": "user", "content": "hi"}],
+                tools=[{"type": "function", "function": {"name": "f"}}],
+            ),
+            "qwen-rendered",
+        )
+        self.assertIs(captured_calls[-1]["enable_thinking"], False)
+        self.assertIsNotNone(captured_calls[-1]["tools"])
+        self.assertIs(apply_chat_template_no_thinking, common_apply_chat_template_no_thinking)
+
+        self.assertEqual(
+            apply_chat_template_no_thinking(MistralTokenizer(), [{"role": "user", "content": "hi"}]),
+            "mistral-rendered",
+        )
+        self.assertEqual(
+            apply_chat_template_no_thinking(StrictKwargsTokenizer(), [{"role": "user", "content": "hi"}]),
+            "strict-rendered",
+        )
+
+        # 2. Fake Modal with Secret + local_entrypoint + Fake HfApi
+        modal_capture: dict[str, Any] = {"pip_pkgs": [], "secrets": [], "commit_count": 0, "hf_uploads": []}
+
+        class FakeSecret:
+            @staticmethod
+            def from_name(name: str) -> dict[str, str]:
+                return {"secret_name": name}
+
+        class FakeVolume:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            @staticmethod
+            def from_name(name: str, create_if_missing: bool = False) -> "FakeVolume":
+                return FakeVolume(name)
+
+            def commit(self) -> None:
+                modal_capture["commit_count"] += 1
+
+        class FakeImage:
+            @staticmethod
+            def debian_slim(python_version: str = "3.11") -> "FakeImage":
+                return FakeImage()
+
+            def pip_install(self, *pkgs: str) -> "FakeImage":
+                modal_capture["pip_pkgs"].extend(pkgs)
+                return self
+
+        class FakeRemoteFn:
+            def __init__(self, fn: Any) -> None:
+                self.fn = fn
+
+            def remote(self, *args: Any, **kwargs: Any) -> Any:
+                modal_capture["remote_args"] = args
+                return self.fn(*args, **kwargs)
+
+        class FakeApp:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def function(self, **kwargs: Any):
+                modal_capture["secrets"].extend(kwargs.get("secrets") or [])
+
+                def decorator(fn: Any) -> FakeRemoteFn:
+                    return FakeRemoteFn(fn)
+
+                return decorator
+
+            def local_entrypoint(self):
+                def decorator(fn: Any) -> Any:
+                    return fn
+
+                return decorator
+
+        fake_modal = types.ModuleType("modal")
+        fake_modal.App = FakeApp  # type: ignore[attr-defined]
+        fake_modal.Volume = FakeVolume  # type: ignore[attr-defined]
+        fake_modal.Image = FakeImage  # type: ignore[attr-defined]
+        fake_modal.Secret = FakeSecret  # type: ignore[attr-defined]
+
+        class FakeHfApi:
+            def __init__(self, token: str | None = None) -> None:
+                self.token = token
+
+            def create_repo(self, **kwargs: Any) -> None:
+                modal_capture["hf_created"] = kwargs
+
+            def upload_folder(self, **kwargs: Any) -> None:
+                modal_capture["hf_uploads"].append({"token": self.token, **kwargs})
+
+        fake_hf = types.ModuleType("huggingface_hub")
+        fake_hf.HfApi = FakeHfApi  # type: ignore[attr-defined]
+
+        prev_modal = sys.modules.get("modal")
+        prev_hf = sys.modules.get("huggingface_hub")
+        prev_env_token = os.environ.get("HF_TOKEN")
+        prev_secret_name = os.environ.get("MODAL_HF_SECRET_NAME")
+        sys.modules["modal"] = fake_modal
+        sys.modules["huggingface_hub"] = fake_hf
+        os.environ["HF_TOKEN"] = "hf_test_token_123"
+        os.environ.pop("MODAL_HF_SECRET_NAME", None)
+        try:
+            reloaded = importlib.reload(modal_mod)
+            self.assertEqual(modal_capture["secrets"], [])
+
+            modal_capture["pip_pkgs"].clear()
+            modal_capture["secrets"].clear()
+            os.environ["MODAL_HF_SECRET_NAME"] = "gw-hf-token"
+            reloaded = importlib.reload(modal_mod)
+            self.assertIn("transformers>=5.2.0", modal_capture["pip_pkgs"])
+            self.assertIn("huggingface_hub>=0.28.0", modal_capture["pip_pkgs"])
+            self.assertIn("peft>=0.15.0", modal_capture["pip_pkgs"])
+            self.assertIn("trl>=0.15.0", modal_capture["pip_pkgs"])
+            self.assertEqual(modal_capture["secrets"], [{"secret_name": "gw-hf-token"}])
+
+            orig_train = reloaded._train_bf16_sft_and_dpo_remote
+            reloaded._train_bf16_sft_and_dpo_remote = lambda cfg_d, sft_r, dpo_r: {  # type: ignore[assignment]
+                "output_dir": "/artifacts/qwen35-test/final",
+                "sft_samples": len(sft_r),
+                "dpo_samples": len(dpo_r),
+                "cf_validation": None,
+            }
+            try:
+                held_out_rows = load_jsonl(HELD_OUT_JSONL)
+                dev_rows = load_jsonl(DEV_JSONL)[:2]
+                with tempfile.TemporaryDirectory() as tmp:
+                    sft_file = Path(tmp) / "sft.jsonl"
+                    write_jsonl(sft_file, dev_rows + [held_out_rows[0]])
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        reloaded.local_entrypoint(
+                            track="track_b",
+                            base_model="Qwen/Qwen3.5-4B",
+                            sft_dataset=str(sft_file),
+                            held_out=str(HELD_OUT_JSONL),
+                            output_name="qwen35-test",
+                            hf_repo="kymthin/edge-gw-qwen35-4b",
+                        )
+                    out_json = json.loads(buf.getvalue())
+                    self.assertEqual(out_json["sft_count"], 2)
+                    self.assertEqual(out_json["sft_leakage_stats"]["removed_held_out"], 1)
+                    self.assertEqual(modal_capture["commit_count"], 1)
+                    self.assertEqual(len(modal_capture["hf_uploads"]), 1)
+                    self.assertEqual(
+                        modal_capture["hf_uploads"][0]["repo_id"],
+                        "kymthin/edge-gw-qwen35-4b",
+                    )
+                    self.assertEqual(
+                        modal_capture["hf_uploads"][0]["commit_message"],
+                        "Upload qwen35-test adapter",
+                    )
+                    self.assertEqual(
+                        out_json["remote_result"]["hf_upload"]["uploaded"],
+                        True,
+                    )
+            finally:
+                reloaded._train_bf16_sft_and_dpo_remote = orig_train  # type: ignore[assignment]
+        finally:
+            if prev_secret_name is None:
+                os.environ.pop("MODAL_HF_SECRET_NAME", None)
+            else:
+                os.environ["MODAL_HF_SECRET_NAME"] = prev_secret_name
+            if prev_env_token is None:
+                os.environ.pop("HF_TOKEN", None)
+            else:
+                os.environ["HF_TOKEN"] = prev_env_token
+            if prev_hf is None:
+                sys.modules.pop("huggingface_hub", None)
+            else:
+                sys.modules["huggingface_hub"] = prev_hf
+            if prev_modal is None:
+                sys.modules.pop("modal", None)
+            else:
+                sys.modules["modal"] = prev_modal
+            importlib.reload(modal_mod)
+
+    def test_kaggle_mistral_byo_lora_script_metadata_dry_run_and_mocked_export(self) -> None:
+        kaggle_dir = REPO_ROOT / "training" / "kaggle"
+        meta_path = kaggle_dir / "kernel-metadata.json"
+        script_path = kaggle_dir / "train_mistral_byo_lora.py"
+        self.assertTrue(meta_path.is_file())
+        self.assertTrue(script_path.is_file())
+
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        self.assertEqual(meta["id"], "kymthin/edge-gw-mistral7b-byo-lora")
+        self.assertEqual(meta["title"], "edge-gw-mistral7b-byo-lora")
+        self.assertEqual(meta["code_file"], "train_mistral_byo_lora.py")
+        self.assertEqual(meta["language"], "python")
+        self.assertEqual(meta["kernel_type"], "script")
+        self.assertEqual(meta["is_private"], "true")
+        self.assertEqual(meta["enable_gpu"], "true")
+        self.assertEqual(meta["enable_tpu"], "false")
+        self.assertEqual(meta["enable_internet"], "true")
+        self.assertEqual(meta["dataset_sources"], ["kymthin/edge-gw-distill-v1"])
+        self.assertEqual(meta["competition_sources"], [])
+        self.assertEqual(meta["kernel_sources"], [])
+        self.assertEqual(meta["model_sources"], [])
+
+        spec = importlib.util.spec_from_file_location("train_mistral_byo_lora", script_path)
+        assert spec is not None and spec.loader is not None
+        kaggle_mod = importlib.util.module_from_spec(spec)
+        sys.modules["train_mistral_byo_lora"] = kaggle_mod
+        try:
+            spec.loader.exec_module(kaggle_mod)
+
+            # 1. Offline dry-run without existing input file returns valid spec JSON
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = kaggle_mod.main(
+                    ["--dry-run", "--sft-dataset", "/nonexistent/train_sft.jsonl"]
+                )
+            self.assertEqual(rc, 0)
+            dry_json = json.loads(buf.getvalue())
+            self.assertTrue(dry_json["dry_run"])
+            self.assertFalse(dry_json["dataset_exists"])
+            self.assertEqual(dry_json["spec"]["base_model"], "mistralai/Mistral-7B-Instruct-v0.2")
+            self.assertTrue(dry_json["spec"]["fp16"])
+            self.assertFalse(dry_json["spec"]["bf16"])
+            self.assertEqual(dry_json["spec"]["lora_r"], 16)
+            self.assertEqual(dry_json["spec"]["lora_alpha"], 32)
+            self.assertEqual(dry_json["spec"]["max_seq_length"], 1536)
+
+            # 2. Filters only task_type == json_extract (ignoring tools) & mocked GPU export
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                synth = synthesize_datasets(
+                    held_out_path=HELD_OUT_JSONL,
+                    out_dir=tmp_path / "synth",
+                    dry_run=True,
+                )
+                filtered_rows, total_rows = kaggle_mod.load_json_extract_sft_rows(synth["sft_path"])
+                self.assertEqual(total_rows, 4)
+                self.assertEqual(len(filtered_rows), 3)  # 3 json_extract, 1 tool_call excluded
+
+                captured: dict[str, Any] = {}
+
+                fake_torch = types.ModuleType("torch")
+                fake_torch.float16 = "fp16"  # type: ignore[attr-defined]
+
+                class FakeDataset:
+                    @staticmethod
+                    def from_list(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                        return items
+
+                fake_datasets = types.ModuleType("datasets")
+                fake_datasets.Dataset = FakeDataset  # type: ignore[attr-defined]
+
+                class FakeModel:
+                    def __init__(self) -> None:
+                        self.config = types.SimpleNamespace(use_cache=True)
+
+                    def save_pretrained(self, out_dir: str) -> None:
+                        root = Path(out_dir)
+                        root.mkdir(parents=True, exist_ok=True)
+                        # Simulate PEFT writing quantization_config that must be stripped
+                        (root / "adapter_config.json").write_text(
+                            json.dumps(
+                                {
+                                    "r": 16,
+                                    "lora_alpha": 32,
+                                    "quantization_config": {"load_in_4bit": True},
+                                    "load_in_4bit": True,
+                                    "load_in_8bit": False,
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                        shape = [8, 4]
+                        byte_len = 8 * 4 * 2
+                        header = json.dumps(
+                            {"lora_A.weight": {"dtype": "F16", "shape": shape, "data_offsets": [0, byte_len]}},
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                        (root / "adapter_model.safetensors").write_bytes(
+                            struct.pack("<Q", len(header)) + header + (b"\x00" * byte_len)
+                        )
+
+                fake_peft = types.ModuleType("peft")
+                fake_peft.LoraConfig = lambda **kw: kw  # type: ignore[attr-defined]
+                fake_peft.prepare_model_for_kbit_training = lambda m, **kw: m  # type: ignore[attr-defined]
+
+                class FakeTokenizer:
+                    pad_token = None
+                    eos_token = "</s>"
+
+                    @staticmethod
+                    def from_pretrained(*args: Any, **kwargs: Any) -> "FakeTokenizer":
+                        return FakeTokenizer()
+
+                    def apply_chat_template(self, msgs: Any, **kwargs: Any) -> str:
+                        return json.dumps(msgs, ensure_ascii=False)
+
+                    def save_pretrained(self, out_dir: str) -> None:
+                        Path(out_dir).mkdir(parents=True, exist_ok=True)
+
+                class FakeAutoModel:
+                    @staticmethod
+                    def from_pretrained(*args: Any, **kwargs: Any) -> FakeModel:
+                        captured["model_kwargs"] = kwargs
+                        return FakeModel()
+
+                fake_transformers = types.ModuleType("transformers")
+                fake_transformers.AutoTokenizer = FakeTokenizer  # type: ignore[attr-defined]
+                fake_transformers.AutoModelForCausalLM = FakeAutoModel  # type: ignore[attr-defined]
+                fake_transformers.BitsAndBytesConfig = lambda **kw: captured.setdefault("bnb", kw)  # type: ignore[attr-defined]
+
+                class FakeSFTConfig:
+                    def __init__(self, *, max_length: int, **kwargs: Any) -> None:
+                        captured["sft_cfg"] = {"max_length": max_length, **kwargs}
+
+                class FakeSFTTrainer:
+                    def __init__(self, *, model: Any, **kwargs: Any) -> None:
+                        self.model = model
+
+                    def train(self) -> None:
+                        return None
+
+                fake_trl = types.ModuleType("trl")
+                fake_trl.SFTConfig = FakeSFTConfig  # type: ignore[attr-defined]
+                fake_trl.SFTTrainer = FakeSFTTrainer  # type: ignore[attr-defined]
+
+                class FakeHfApi:
+                    def __init__(self, token: str | None = None) -> None:
+                        self.token = token
+
+                    def create_repo(self, **kwargs: Any) -> None:
+                        return None
+
+                    def upload_folder(self, **kwargs: Any) -> None:
+                        captured["hf_upload"] = kwargs
+
+                fake_hf = types.ModuleType("huggingface_hub")
+                fake_hf.HfApi = FakeHfApi  # type: ignore[attr-defined]
+
+                mock_mods = {
+                    "torch": fake_torch,
+                    "datasets": fake_datasets,
+                    "peft": fake_peft,
+                    "transformers": fake_transformers,
+                    "trl": fake_trl,
+                    "huggingface_hub": fake_hf,
+                }
+                prev = {k: sys.modules.get(k) for k in mock_mods}
+                prev_token = os.environ.get("HF_TOKEN")
+                sys.modules.update(mock_mods)
+                os.environ["HF_TOKEN"] = "hf_kaggle_test"
+                try:
+                    out_adapter = tmp_path / "mistral7b-byo-lora"
+                    buf2 = io.StringIO()
+                    with contextlib.redirect_stdout(buf2):
+                        rc2 = kaggle_mod.main(
+                            [
+                                "--sft-dataset",
+                                synth["sft_path"],
+                                "--output-dir",
+                                str(out_adapter),
+                                "--hf-repo",
+                                "kymthin/edge-gw-mistral7b-byo-lora",
+                            ]
+                        )
+                    self.assertEqual(rc2, 0)
+                    run_json = json.loads(buf2.getvalue())
+                    self.assertEqual(run_json["json_extract_rows"], 3)
+                    self.assertEqual(captured["bnb"]["bnb_4bit_quant_type"], "nf4")
+                    self.assertTrue(captured["sft_cfg"]["fp16"])
+                    self.assertFalse(captured["sft_cfg"]["bf16"])
+                    self.assertEqual(captured["sft_cfg"]["max_length"], 1536)
+                    self.assertEqual(captured["sft_cfg"]["per_device_train_batch_size"], 1)
+                    self.assertEqual(captured["sft_cfg"]["gradient_accumulation_steps"], 8)
+                    self.assertEqual(
+                        captured["sft_cfg"]["output_dir"],
+                        str(out_adapter.parent / f".{out_adapter.name}-checkpoints"),
+                    )
+
+                    # validate_config bounds & validate_cf_adapter_dir lora_alpha checks
+                    kaggle_mod.validate_config(
+                        kaggle_mod.KaggleByoLoraConfig(hf_repo="kymthin/edge-gw-mistral7b-byo-lora")
+                    )
+                    for bad_kcfg in (
+                        kaggle_mod.KaggleByoLoraConfig(num_train_epochs=0),
+                        kaggle_mod.KaggleByoLoraConfig(num_train_epochs=True),  # type: ignore[arg-type]
+                        kaggle_mod.KaggleByoLoraConfig(learning_rate=0.0),
+                        kaggle_mod.KaggleByoLoraConfig(learning_rate=float("nan")),
+                        kaggle_mod.KaggleByoLoraConfig(learning_rate=True),  # type: ignore[arg-type]
+                        kaggle_mod.KaggleByoLoraConfig(lora_dropout=-0.1),
+                        kaggle_mod.KaggleByoLoraConfig(lora_dropout=1.0),
+                        kaggle_mod.KaggleByoLoraConfig(lora_dropout=float("nan")),
+                        kaggle_mod.KaggleByoLoraConfig(hf_repo="only-repo"),
+                        kaggle_mod.KaggleByoLoraConfig(hf_repo="owner/bad repo"),
+                        kaggle_mod.KaggleByoLoraConfig(hf_repo=" owner/repo"),
+                        kaggle_mod.KaggleByoLoraConfig(hf_repo="owner/../repo"),
+                        kaggle_mod.KaggleByoLoraConfig(hf_repo=""),
+                    ):
+                        with self.assertRaises(ValueError):
+                            kaggle_mod.validate_config(bad_kcfg)
+
+                    for idx, bad_alpha in enumerate([None, 0, -4, True, float("nan"), "32"]):
+                        alpha_dir = tmp_path / f"k_bad_alpha_{idx}"
+                        alpha_dir.mkdir(parents=True, exist_ok=True)
+                        acfg: dict[str, Any] = {
+                            "model_type": "mistral",
+                            "r": 16,
+                            "quantization": "none",
+                        }
+                        if bad_alpha is not None:
+                            acfg["lora_alpha"] = bad_alpha
+                        (alpha_dir / "adapter_config.json").write_text(
+                            json.dumps(acfg), encoding="utf-8"
+                        )
+                        (alpha_dir / "adapter_model.safetensors").write_bytes(
+                            (out_adapter / "adapter_model.safetensors").read_bytes()
+                        )
+                        with self.assertRaises(ValueError):
+                            kaggle_mod.validate_cf_adapter_dir(alpha_dir)
+
+                    exported_cfg = json.loads(
+                        (out_adapter / "adapter_config.json").read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(exported_cfg["model_type"], "mistral")
+                    self.assertEqual(exported_cfg["quantization"], "none")
+                    self.assertNotIn("quantization_config", exported_cfg)
+                    self.assertNotIn("load_in_4bit", exported_cfg)
+                    self.assertNotIn("load_in_8bit", exported_cfg)
+
+                    # Also verify shared common validator accepts the exported directory!
+                    shared_val = validate_cf_byo_lora_adapter(out_adapter)
+                    self.assertTrue(shared_val["valid"])
+                    self.assertEqual(captured["hf_upload"]["repo_id"], "kymthin/edge-gw-mistral7b-byo-lora")
+                finally:
+                    if prev_token is None:
+                        os.environ.pop("HF_TOKEN", None)
+                    else:
+                        os.environ["HF_TOKEN"] = prev_token
+                    for k, old in prev.items():
+                        if old is None:
+                            sys.modules.pop(k, None)
+                        else:
+                            sys.modules[k] = old
+        finally:
+            sys.modules.pop("train_mistral_byo_lora", None)
+
+    def test_qwen35_tool_calls_dict_normalization_and_dpo_formatting(self) -> None:
+        raw_messages = [
+            {"role": "system", "content": "Select a tool."},
+            {"role": "user", "content": "Check container CNT-1."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "check_hold",
+                            "arguments": '{"container_id": "CNT-1", "count": 2}',
+                        },
+                    }
+                ],
+            },
+        ]
+        tools = [{"type": "function", "function": {"name": "check_hold"}}]
+
+        class ItemsTemplateTokenizer:
+            def apply_chat_template(
+                self,
+                messages: Any,
+                tokenize: bool = False,
+                add_generation_prompt: bool = False,
+                enable_thinking: bool = True,
+                tools: Any = None,
+            ) -> str:
+                out: list[str] = []
+                if tools:
+                    out.append(f"<tools={len(tools)}>")
+                for msg in messages:
+                    if msg["role"] == "assistant":
+                        out.append(f"<assistant:think={enable_thinking}>")
+                    else:
+                        out.append(f"<{msg['role']}>{msg.get('content', '')}")
+                    for tc in msg.get("tool_calls", []):
+                        fn = tc["function"]
+                        # Mirrors Qwen3.5 Jinja `tool_call.arguments|items` check.
+                        pairs = list(fn["arguments"].items())
+                        out.append(f"<tool_call:{fn['name']}:{pairs}>")
+                    if msg["role"] == "assistant":
+                        out.append("<|im_end|>\n")
+                if add_generation_prompt:
+                    out.append(f"<assistant:think={enable_thinking}>")
+                return "".join(out)
+
+        tok = ItemsTemplateTokenizer()
+        rendered = apply_chat_template_no_thinking(
+            tok,
+            raw_messages,
+            tokenize=False,
+            add_generation_prompt=False,
+            tools=tools,
+        )
+        self.assertIn("<tool_call:check_hold:[('container_id', 'CNT-1'), ('count', 2)]>", rendered)
+        # Original JSON string argument on caller message must remain untouched.
+        self.assertIsInstance(raw_messages[2]["tool_calls"][0]["function"]["arguments"], str)
+
+        # Non-kwarg Jinja TypeError must not be swallowed by the kwargs fallback.
+        class BadTemplateTokenizer:
+            def apply_chat_template(
+                self,
+                messages: Any,
+                tokenize: bool = False,
+                add_generation_prompt: bool = False,
+                enable_thinking: bool = True,
+                tools: Any = None,
+            ) -> str:
+                raise TypeError("Can only get item pairs from a mapping.")
+
+        with self.assertRaises(TypeError):
+            apply_chat_template_no_thinking(BadTemplateTokenizer(), [{"role": "user", "content": "hi"}])
+
+        sft_rows = [{"id": "row-1", "task_type": "tool_call", "messages": raw_messages, "tools": tools}]
+        dpo_rows = [
+            {
+                "id": "row-1-dpo",
+                "task_type": "tool_call",
+                "prompt": raw_messages[:2],
+                "chosen": [{"role": "assistant", "content": '{"tool_calls": [{"name": "check_hold", "arguments": {"container_id": "CNT-1"}}]}'}],
+                "rejected": [{"role": "assistant", "content": "{}"}],
+            }
+        ]
+        formatted_dpo = format_dpo_examples(tok, sft_rows, dpo_rows)
+        self.assertEqual(len(formatted_dpo), 1)
+        self.assertIn("<tools=1>", formatted_dpo[0]["prompt"])
+        self.assertIn("<tool_call:check_hold:[('container_id', 'CNT-1'), ('count', 2)]>", formatted_dpo[0]["chosen"])
+        self.assertEqual(formatted_dpo[0]["rejected"], "{}")
+
+    def test_modern_trl_dpo_config_and_resume_sft_skip(self) -> None:
+        import gw_train.train_modal_bf16_dpo as modal_mod
+
+        calls: dict[str, Any] = {"sft_trains": 0, "dpo_trains": 0, "deleted": [], "peft_calls": []}
+
+        class FakeCuda:
+            @staticmethod
+            def is_available() -> bool:
+                return False
+
+        fake_torch = types.ModuleType("torch")
+        fake_torch.bfloat16 = "bf16"  # type: ignore[attr-defined]
+        fake_torch.cuda = FakeCuda  # type: ignore[attr-defined]
+
+        class FakeDataset:
+            @staticmethod
+            def from_list(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                return items
+
+        fake_datasets = types.ModuleType("datasets")
+        fake_datasets.Dataset = FakeDataset  # type: ignore[attr-defined]
+
+        class FakeModel:
+            def __init__(self) -> None:
+                self.config = types.SimpleNamespace(use_cache=True)
+                self.peft_config = {"default": object(), "ref": object()}
+
+            def save_pretrained(self, out_dir: str) -> None:
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+                (Path(out_dir) / "adapter_config.json").write_text("{}", encoding="utf-8")
+                (Path(out_dir) / "adapter_model.safetensors").write_bytes(b"ok")
+
+            def load_adapter(self, path: str, *, adapter_name: str, is_trainable: bool) -> None:
+                calls["peft_calls"].append(("load_adapter", adapter_name))
+
+            def set_adapter(self, adapter_name: str) -> None:
+                calls["peft_calls"].append(("set_adapter", adapter_name))
+
+            def delete_adapter(self, adapter_name: str) -> None:
+                calls["deleted"].append(adapter_name)
+
+        class FakePeftModel:
+            @staticmethod
+            def from_pretrained(model: Any, path: str, **kwargs: Any) -> FakeModel:
+                calls["peft_calls"].append(("from_pretrained", kwargs))
+                return FakeModel()
+
+        fake_peft = types.ModuleType("peft")
+        fake_peft.LoraConfig = lambda **kw: kw  # type: ignore[attr-defined]
+        fake_peft.PeftModel = FakePeftModel  # type: ignore[attr-defined]
+
+        class FakeTokenizer:
+            pad_token = None
+            eos_token = "<eos>"
+
+            @staticmethod
+            def from_pretrained(*args: Any, **kwargs: Any) -> "FakeTokenizer":
+                return FakeTokenizer()
+
+            def apply_chat_template(self, msgs: Any, **kwargs: Any) -> str:
+                return json.dumps(msgs)
+
+            def save_pretrained(self, out_dir: str) -> None:
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+
+        class FakeAutoModel:
+            @staticmethod
+            def from_pretrained(*args: Any, **kwargs: Any) -> FakeModel:
+                return FakeModel()
+
+        fake_transformers = types.ModuleType("transformers")
+        fake_transformers.AutoTokenizer = FakeTokenizer  # type: ignore[attr-defined]
+        fake_transformers.AutoModelForCausalLM = FakeAutoModel  # type: ignore[attr-defined]
+
+        class StrictModernDPOConfig:
+            def __init__(
+                self,
+                *,
+                output_dir: str,
+                beta: float,
+                learning_rate: float,
+                max_length: int,
+                per_device_train_batch_size: int,
+                gradient_accumulation_steps: int,
+                num_train_epochs: int,
+                bf16: bool,
+                gradient_checkpointing: bool,
+                save_strategy: str,
+                report_to: str,
+            ) -> None:
+                self.output_dir = output_dir
+                calls["dpo_lr"] = learning_rate
+
+        class FakeSFTConfig:
+            def __init__(self, *, max_length: int, **kwargs: Any) -> None:
+                pass
+
+        class FakeSFTTrainer:
+            def __init__(self, *, model: Any, **kwargs: Any) -> None:
+                self.model = model
+
+            def train(self) -> None:
+                calls["sft_trains"] += 1
+
+        class FakeDPOTrainer:
+            def __init__(self, *, model: Any, **kwargs: Any) -> None:
+                self.model = model
+
+            def train(self) -> None:
+                calls["dpo_trains"] += 1
+
+        fake_trl = types.ModuleType("trl")
+        fake_trl.SFTConfig = FakeSFTConfig  # type: ignore[attr-defined]
+        fake_trl.SFTTrainer = FakeSFTTrainer  # type: ignore[attr-defined]
+        fake_trl.DPOConfig = StrictModernDPOConfig  # type: ignore[attr-defined]
+        fake_trl.DPOTrainer = FakeDPOTrainer  # type: ignore[attr-defined]
+
+        mock_modules = {
+            "torch": fake_torch,
+            "datasets": fake_datasets,
+            "peft": fake_peft,
+            "transformers": fake_transformers,
+            "trl": fake_trl,
+        }
+        prev = {k: sys.modules.get(k) for k in mock_modules}
+        sys.modules.update(mock_modules)
+        orig_path_cls = modal_mod.Path
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                sft_dir = Path(tmp) / "artifacts" / "run2" / "sft"
+                sft_dir.mkdir(parents=True, exist_ok=True)
+                (sft_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
+                (sft_dir / "adapter_model.safetensors").write_bytes(b"weights")
+                modal_mod.Path = lambda p: (Path(tmp) / p.lstrip("/")) if str(p).startswith("/artifacts") else orig_path_cls(p)  # type: ignore[assignment]
+                res = _train_bf16_sft_and_dpo_remote(
+                    {
+                        "track": "track_b",
+                        "base_model": "Qwen/Qwen3.5-4B",
+                        "output_name": "run2",
+                        "lora_r": 16,
+                        "lora_alpha": 32,
+                        "lora_dropout": 0.05,
+                        "dpo_beta": 0.1,
+                        "learning_rate": 5e-5,
+                        "max_seq_length": 2048,
+                        "num_sft_epochs": 2,
+                        "num_dpo_epochs": 1,
+                        "resume_sft": True,
+                    },
+                    [{"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "{}"}]}],
+                    [
+                        {
+                            "prompt": [{"role": "user", "content": "hi"}],
+                            "chosen": [{"role": "assistant", "content": "{}"}],
+                            "rejected": [{"role": "assistant", "content": "bad"}],
+                        }
+                    ],
+                )
+                self.assertEqual(calls["sft_trains"], 0)
+                self.assertEqual(calls["dpo_trains"], 1)
+                self.assertAlmostEqual(calls["dpo_lr"], 2e-6)
+                self.assertEqual(calls["deleted"], ["ref"])
+                self.assertFalse(any(c[0] == "load_adapter" for c in calls["peft_calls"]))
+                self.assertTrue((Path(tmp) / "artifacts" / "run2" / "final" / "adapter_model.safetensors").is_file())
+                self.assertTrue(res["output_dir"].endswith("/run2/final"))
+        finally:
+            modal_mod.Path = orig_path_cls
+            for k, old in prev.items():
+                if old is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = old
+
+    def test_synth_teacher_json_abstain_tool_diacritics_and_empty_tool_calls(self) -> None:
+        # 1. json_extract should_abstain=True requires abstain=True or non-empty missing_fields
+        abs_seed = {
+            "id": "abs-json-1",
+            "task_type": "json_extract",
+            "should_abstain": True,
+            "json_schema": {
+                "type": "object",
+                "properties": {
+                    "abstain": {"type": "boolean"},
+                    "missing_fields": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["abstain", "missing_fields"],
+                "additionalProperties": False,
+            },
+        }
+        ok_abs1, err_abs1 = _validate_seed_output(
+            abs_seed, json.dumps({"abstain": True, "missing_fields": []})
+        )
+        self.assertTrue(ok_abs1, err_abs1)
+        ok_abs2, err_abs2 = _validate_seed_output(
+            abs_seed, json.dumps({"abstain": False, "missing_fields": ["sku"]})
+        )
+        self.assertTrue(ok_abs2, err_abs2)
+        bad_abs, _ = _validate_seed_output(
+            abs_seed, json.dumps({"abstain": False, "missing_fields": []})
+        )
+        self.assertFalse(bad_abs)
+
+        # 2. should_abstain=False rejects abstain=True with unexpected_abstain
+        non_abs_seed = {
+            "id": "non-abs-json-1",
+            "task_type": "json_extract",
+            "should_abstain": False,
+            "json_schema": {
+                "type": "object",
+                "properties": {"order_id": {"type": "string"}, "abstain": {"type": "boolean"}},
+            },
+        }
+        bad_unexp, reason_unexp = _validate_seed_output(
+            non_abs_seed, json.dumps({"order_id": "DH-1", "abstain": True})
+        )
+        self.assertFalse(bad_unexp)
+        self.assertEqual(reason_unexp, "unexpected_abstain")
+
+        # 3. tool_call enforces Vietnamese diacritic preservation on args string values
+        vn_tool_seed = {
+            "id": "vn-tool-diacritic-1",
+            "task_type": "tool_call",
+            "should_abstain": False,
+            "messages": [
+                {"role": "system", "content": "Chọn công cụ phù hợp."},
+                {"role": "user", "content": "Tạo phiếu giao hàng cho Nguyễn Minh Tuấn tại Cần Thơ."},
+            ],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "create_shipment",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "recipient": {"type": "string"},
+                                "city": {"type": "string"},
+                            },
+                            "required": ["recipient", "city"],
+                            "additionalProperties": False,
+                        },
+                    },
+                }
+            ],
+            "expected_tool_call": {
+                "name": "create_shipment",
+                "arguments": {"recipient": "Nguyễn Minh Tuấn", "city": "Cần Thơ"},
+            },
+        }
+        ok_tc, err_tc = _validate_seed_output(
+            vn_tool_seed,
+            json.dumps(
+                {"tool_calls": [{"name": "create_shipment", "arguments": {"recipient": "Nguyễn Minh Tuấn", "city": "Cần Thơ"}}]},
+                ensure_ascii=False,
+            ),
+        )
+        self.assertTrue(ok_tc, err_tc)
+
+        bad_tc_diac, err_tc_diac = _validate_seed_output(
+            vn_tool_seed,
+            json.dumps(
+                {"tool_calls": [{"name": "create_shipment", "arguments": {"recipient": "Nguyen Minh Tuan", "city": "Can Tho"}}]},
+                ensure_ascii=False,
+            ),
+        )
+        self.assertFalse(bad_tc_diac)
+        self.assertEqual(err_tc_diac, "stripped Vietnamese diacritics")
+
+        # 4. _extract_teacher_text handles content=None with empty tool_calls=[] cleanly
+        self.assertEqual(
+            _extract_teacher_text(
+                {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": []}}]}
+            ),
+            "",
+        )
+        with self.assertRaises(RuntimeError):
+            _extract_teacher_text(
+                {"choices": [{"message": {"role": "assistant", "content": None}}]}
+            )
+
+    def test_qlora_tool_calls_normalization_nested_dpo_and_no_dpo_flag(self) -> None:
+        # 1. Track A QLoRA normalizes OpenAI JSON-string tool_calls.function.arguments and passes tools
+        captured_qlora: dict[str, Any] = {"texts": []}
+
+        class FakeCuda:
+            @staticmethod
+            def is_available() -> bool:
+                return False
+
+        fake_torch = types.ModuleType("torch")
+        fake_torch.bfloat16 = "bf16"  # type: ignore[attr-defined]
+        fake_torch.cuda = FakeCuda  # type: ignore[attr-defined]
+
+        class FakeDataset:
+            @staticmethod
+            def from_list(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                captured_qlora["texts"] = items
+                return items
+
+        fake_datasets = types.ModuleType("datasets")
+        fake_datasets.Dataset = FakeDataset  # type: ignore[attr-defined]
+
+        class FakeModel:
+            def __init__(self) -> None:
+                self.config = types.SimpleNamespace(use_cache=True)
+
+            def save_pretrained(self, out_dir: str) -> None:
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+                (Path(out_dir) / "adapter_config.json").write_text("{}", encoding="utf-8")
+
+        fake_peft = types.ModuleType("peft")
+        fake_peft.LoraConfig = lambda **kw: kw  # type: ignore[attr-defined]
+        fake_peft.PeftModel = types.SimpleNamespace(from_pretrained=lambda *a, **kw: FakeModel())  # type: ignore[attr-defined]
+        fake_peft.prepare_model_for_kbit_training = lambda m, **kw: m  # type: ignore[attr-defined]
+
+        class ItemsTemplateTokenizer:
+            pad_token = None
+            eos_token = "<eos>"
+
+            @staticmethod
+            def from_pretrained(*args: Any, **kwargs: Any) -> "ItemsTemplateTokenizer":
+                return ItemsTemplateTokenizer()
+
+            def apply_chat_template(
+                self,
+                messages: Any,
+                tokenize: bool = False,
+                add_generation_prompt: bool = False,
+                enable_thinking: bool = True,
+                tools: Any = None,
+            ) -> str:
+                out: list[str] = []
+                if tools:
+                    out.append(f"<tools={len(tools)}>")
+                for msg in messages:
+                    if msg["role"] == "assistant":
+                        out.append(f"<assistant:think={enable_thinking}>")
+                    for tc in msg.get("tool_calls", []):
+                        fn = tc["function"]
+                        pairs = list(fn["arguments"].items())
+                        out.append(f"<tool_call:{fn['name']}:{pairs}>")
+                if add_generation_prompt:
+                    out.append(f"<assistant:think={enable_thinking}>")
+                return "".join(out)
+
+            def save_pretrained(self, out_dir: str) -> None:
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+
+        fake_transformers = types.ModuleType("transformers")
+        fake_transformers.AutoTokenizer = ItemsTemplateTokenizer  # type: ignore[attr-defined]
+        fake_transformers.AutoModelForCausalLM = types.SimpleNamespace(from_pretrained=lambda *a, **kw: FakeModel())  # type: ignore[attr-defined]
+        fake_transformers.BitsAndBytesConfig = lambda **kw: kw  # type: ignore[attr-defined]
+
+        class FakeSFTConfig:
+            def __init__(self, **kwargs: Any) -> None:
+                pass
+
+        class FakeDPOConfig:
+            def __init__(self, **kwargs: Any) -> None:
+                raise AssertionError("DPOConfig must not be constructed when no_dpo=True")
+
+        class FakeTrainer:
+            def __init__(self, *, model: Any, **kwargs: Any) -> None:
+                self.model = model
+                captured_qlora["sft_trains"] = captured_qlora.get("sft_trains", 0) + 1
+
+            def train(self) -> None:
+                return None
+
+        fake_trl = types.ModuleType("trl")
+        fake_trl.SFTConfig = FakeSFTConfig  # type: ignore[attr-defined]
+        fake_trl.SFTTrainer = FakeTrainer  # type: ignore[attr-defined]
+        fake_trl.DPOConfig = FakeDPOConfig  # type: ignore[attr-defined]
+        fake_trl.DPOTrainer = FakeTrainer  # type: ignore[attr-defined]
+
+        mock_modules = {
+            "torch": fake_torch,
+            "datasets": fake_datasets,
+            "peft": fake_peft,
+            "transformers": fake_transformers,
+            "trl": fake_trl,
+        }
+        prev_mods = {k: sys.modules.get(k) for k in mock_modules}
+        sys.modules.update(mock_modules)
+        orig_path_cls = modal_mod.Path
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tool_sft_row = {
+                    "id": "qlora-tc-1",
+                    "task_type": "tool_call",
+                    "tools": [{"type": "function", "function": {"name": "check_hold"}}],
+                    "messages": [
+                        {"role": "user", "content": "Check CNT-1"},
+                        {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "check_hold",
+                                        "arguments": '{"container_id": "CNT-1"}',
+                                    },
+                                }
+                            ],
+                        },
+                    ],
+                }
+                _run_gpu_qlora_training(
+                    QLoRALocalConfig(output_dir=str(Path(tmp) / "qlora_tc")),
+                    [tool_sft_row],
+                )
+                rendered_text = captured_qlora["texts"][0]["text"]
+                self.assertIn("<tools=1>", rendered_text)
+                self.assertIn("<assistant:think=False>", rendered_text)
+                self.assertIn("<tool_call:check_hold:[('container_id', 'CNT-1')]>", rendered_text)
+
+                # 2. _train_bf16_sft_and_dpo_remote with no_dpo=True skips DPO even if dpo_rows non-empty
+                modal_mod.Path = lambda p: (Path(tmp) / p.lstrip("/")) if str(p).startswith("/artifacts") else orig_path_cls(p)  # type: ignore[assignment]
+                res_no_dpo = _train_bf16_sft_and_dpo_remote(
+                    {
+                        "track": "track_b",
+                        "base_model": "Qwen/Qwen3.5-4B",
+                        "output_name": "run-no-dpo",
+                        "lora_r": 16,
+                        "lora_alpha": 32,
+                        "lora_dropout": 0.05,
+                        "dpo_beta": 0.1,
+                        "learning_rate": 5e-5,
+                        "max_seq_length": 1536,
+                        "num_sft_epochs": 1,
+                        "num_dpo_epochs": 1,
+                        "no_dpo": True,
+                    },
+                    [tool_sft_row],
+                    [{"prompt": [{"role": "user", "content": "x"}], "chosen": "{}", "rejected": "bad"}],
+                )
+                self.assertTrue((Path(tmp) / "artifacts" / "run-no-dpo" / "final" / "adapter_config.json").is_file())
+                self.assertTrue(res_no_dpo["output_dir"].endswith("/run-no-dpo/final"))
+        finally:
+            modal_mod.Path = orig_path_cls
+            for k, old in prev_mods.items():
+                if old is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = old
+
+        # 3. format_dpo_examples handles OpenAI nested tc["function"] without matched_sft
+        tok = ItemsTemplateTokenizer()
+        nested_dpo_rows = [
+            {
+                "id": "unmatched-dpo",
+                "task_type": "tool_call",
+                "tools": [{"type": "function", "function": {"name": "check_hold"}}],
+                "prompt": [{"role": "user", "content": "Check CNT-2"}],
+                "chosen": [
+                    {
+                        "role": "assistant",
+                        "content": json.dumps(
+                            {
+                                "tool_calls": [
+                                    {
+                                        "id": "call_0",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "check_hold",
+                                            "arguments": '{"container_id": "CNT-2"}',
+                                        },
+                                    }
+                                ]
+                            }
+                        ),
+                    }
+                ],
+                "rejected": [{"role": "assistant", "content": "{}"}],
+            }
+        ]
+        formatted_nested = format_dpo_examples(tok, [], nested_dpo_rows)
+        self.assertEqual(len(formatted_nested), 1)
+        self.assertIn("<tools=1>", formatted_nested[0]["prompt"])
+        self.assertIn("<tool_call:check_hold:[('container_id', 'CNT-2')]>", formatted_nested[0]["chosen"])
+
+        # 4. --no-dpo CLI flag + dry-run skips DPO dataset loading completely
+        with tempfile.TemporaryDirectory() as tmp:
+            sft_path = Path(tmp) / "sft.jsonl"
+            write_jsonl(sft_path, load_jsonl(DEV_JSONL)[:2])
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = modal_main(
+                    [
+                        "--track",
+                        "track_b",
+                        "--sft-dataset",
+                        str(sft_path),
+                        "--dpo-dataset",
+                        "/nonexistent/should_not_load_dpo.jsonl",
+                        "--held-out",
+                        str(HELD_OUT_JSONL),
+                        "--no-dpo",
+                        "--dry-run",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            cli_out = json.loads(buf.getvalue())
+            self.assertTrue(cli_out["config"]["no_dpo"])
+            self.assertEqual(cli_out["dpo_count"], 0)
+            self.assertIsNone(cli_out["dpo_dataset_sha256"])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,15 @@
+{
+  "id": "kymthin/edge-gw-mistral7b-byo-lora",
+  "title": "edge-gw-mistral7b-byo-lora",
+  "code_file": "train_mistral_byo_lora.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": "true",
+  "enable_gpu": "true",
+  "enable_tpu": "false",
+  "enable_internet": "true",
+  "dataset_sources": ["kymthin/edge-gw-distill-v1"],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}

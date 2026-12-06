@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import math
+import os
 import re
+import shutil
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -24,6 +27,8 @@ from gw_train.common import (
     CF_BYO_LORA_MAX_RANK,
     CF_BYO_LORA_MODEL_TYPES,
     DEFAULT_SIMILARITY_THRESHOLD,
+    _normalize_messages_for_chat_template,
+    apply_chat_template_no_thinking,
     build_sft_config,
     extract_sft_messages,
     filter_training_leakage,
@@ -39,6 +44,7 @@ QWEN35_9B_MAX_SEQ_LENGTH = 1536
 
 DEFAULT_DPO_BETA = 0.1
 DEFAULT_DPO_LR = 5e-5
+DEFAULT_DPO_STAGE_LR = 2e-6
 DEFAULT_LORA_R = 16
 DEFAULT_LORA_ALPHA = 32
 DEFAULT_LORA_DROPOUT = 0.05
@@ -48,6 +54,7 @@ MODAL_MAX_CONTAINERS = 1
 HF_CACHE_VOLUME_NAME = "gw-hf-cache"
 ARTIFACTS_VOLUME_NAME = "gw-train-artifacts"
 _OUTPUT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_HF_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?$")
 
 
 @dataclass(frozen=True)
@@ -60,17 +67,21 @@ class ModalTrainingConfig:
     dpo_dataset_path: str | None = None
     held_out_path: str = "eval/held_out.jsonl"
     output_name: str = "qwen35-4b-bf16-dpo"
+    hf_repo: str | None = None
     lora_r: int = DEFAULT_LORA_R
     lora_alpha: int = DEFAULT_LORA_ALPHA
     lora_dropout: float = DEFAULT_LORA_DROPOUT
     dpo_beta: float = DEFAULT_DPO_BETA
     learning_rate: float = DEFAULT_DPO_LR
+    dpo_learning_rate: float = DEFAULT_DPO_STAGE_LR
     max_seq_length: int = 2048
     num_sft_epochs: int = 2
     num_dpo_epochs: int = 1
     gpu: str = MODAL_GPU
     max_containers: int = MODAL_MAX_CONTAINERS
     similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD
+    resume_sft: bool = False
+    no_dpo: bool = False
 
 
 def _require_int(value: Any, name: str) -> int:
@@ -155,9 +166,137 @@ def validate_modal_config(cfg: ModalTrainingConfig) -> None:
     lr = _require_finite_float(cfg.learning_rate, "learning_rate")
     if lr <= 0.0:
         raise ValueError("learning_rate must be positive")
+    dpo_lr = _require_finite_float(cfg.dpo_learning_rate, "dpo_learning_rate")
+    if dpo_lr <= 0.0:
+        raise ValueError("dpo_learning_rate must be positive")
     sim_thresh = _require_finite_float(cfg.similarity_threshold, "similarity_threshold")
     if not (0.0 < sim_thresh <= 1.0):
         raise ValueError(f"similarity_threshold ({sim_thresh}) must be in (0, 1]")
+    if cfg.hf_repo is not None:
+        cleaned_repo = cfg.hf_repo.strip() if isinstance(cfg.hf_repo, str) else ""
+        if (
+            not cleaned_repo
+            or ".." in cleaned_repo.split("/")
+            or not _HF_REPO_RE.fullmatch(cleaned_repo)
+        ):
+            raise ValueError(
+                f"hf_repo must be a valid Hugging Face repo id (e.g. 'org/model'), got {cfg.hf_repo!r}"
+            )
+
+
+def _extract_assistant_body_from_template(
+    full_rendered: Any,
+    prompt_rendered: Any,
+    fallback: str,
+) -> str:
+    if (
+        not isinstance(full_rendered, str)
+        or not isinstance(prompt_rendered, str)
+        or not full_rendered.startswith(prompt_rendered)
+    ):
+        return fallback
+    suffix = full_rendered[len(prompt_rendered) :]
+    for stop_tok in ("<|im_end|>\n", "<|im_end|>", "</s>\n", "</s>"):
+        if suffix.endswith(stop_tok):
+            suffix = suffix[: -len(stop_tok)]
+            break
+    return suffix or fallback
+
+
+def format_dpo_examples(
+    tokenizer: Any,
+    sft_rows: Sequence[Mapping[str, Any]],
+    dpo_rows: Sequence[Mapping[str, Any]],
+) -> list[dict[str, str]]:
+    """Format DPO prompt/chosen/rejected triples aligned with SFT chat templates and tools."""
+    sft_by_id: dict[str, Mapping[str, Any]] = {}
+    for row in sft_rows:
+        rid = row.get("id")
+        if isinstance(rid, str) and rid:
+            sft_by_id[rid] = row
+
+    formatted: list[dict[str, str]] = []
+    for row in dpo_rows:
+        raw_prompt = row["prompt"]
+        row_id = str(row.get("id") or "")
+        sft_key = row_id[:-4] if row_id.endswith("-dpo") else row_id
+        matched_sft = sft_by_id.get(sft_key)
+        raw_tools = row.get("tools") or (matched_sft.get("tools") if matched_sft else None)
+        tools = [dict(t) for t in raw_tools] if isinstance(raw_tools, list) and raw_tools else None
+
+        prompt_str = (
+            apply_chat_template_no_thinking(
+                tokenizer,
+                raw_prompt,
+                tokenize=False,
+                add_generation_prompt=True,
+                tools=tools,
+            )
+            if isinstance(raw_prompt, list)
+            else str(raw_prompt)
+        )
+        chosen_str = row["chosen"][0]["content"] if isinstance(row["chosen"], list) else str(row["chosen"])
+        rejected_str = (
+            row["rejected"][0]["content"] if isinstance(row["rejected"], list) else str(row["rejected"])
+        )
+
+        # Render chosen tool_call responses via the model chat template so DPO
+        # reinforces native tool_call formatting (e.g. Qwen3.5 <tool_call> XML).
+        if row.get("task_type") == "tool_call" and isinstance(raw_prompt, list):
+            chosen_msg: dict[str, Any] | None = None
+            if matched_sft and isinstance(matched_sft.get("messages"), list):
+                for msg in reversed(matched_sft["messages"]):
+                    if isinstance(msg, Mapping) and msg.get("role") == "assistant" and msg.get("tool_calls"):
+                        chosen_msg = dict(msg)
+                        break
+            if chosen_msg is None:
+                try:
+                    parsed_chosen = json.loads(chosen_str)
+                except json.JSONDecodeError:
+                    parsed_chosen = None
+                raw_tcs = parsed_chosen.get("tool_calls") if isinstance(parsed_chosen, Mapping) else None
+                if isinstance(raw_tcs, list) and raw_tcs:
+                    formatted_tcs: list[dict[str, Any]] = []
+                    for i, tc in enumerate(raw_tcs):
+                        if not isinstance(tc, Mapping):
+                            continue
+                        fn_obj = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
+                        tc_name = tc.get("name") or fn_obj.get("name") or ""
+                        tc_args = (
+                            tc.get("arguments")
+                            if "arguments" in tc and tc.get("arguments") is not None
+                            else fn_obj.get("arguments", {})
+                        )
+                        formatted_tcs.append(
+                            {
+                                "id": str(tc.get("id") or f"call_{i}"),
+                                "type": "function",
+                                "function": {
+                                    "name": str(tc_name),
+                                    "arguments": tc_args,
+                                },
+                            }
+                        )
+                    if formatted_tcs:
+                        chosen_msg = {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": formatted_tcs,
+                        }
+            if chosen_msg and chosen_msg.get("tool_calls"):
+                full_chosen = apply_chat_template_no_thinking(
+                    tokenizer,
+                    [*raw_prompt, chosen_msg],
+                    tokenize=False,
+                    add_generation_prompt=False,
+                    tools=tools,
+                )
+                chosen_str = _extract_assistant_body_from_template(full_chosen, prompt_str, chosen_str)
+
+        formatted.append(
+            {"prompt": prompt_str, "chosen": chosen_str, "rejected": rejected_str}
+        )
+    return formatted
 
 
 def get_modal_spec(cfg: ModalTrainingConfig) -> dict[str, Any]:
@@ -184,6 +323,8 @@ def _train_bf16_sft_and_dpo_remote(
     cfg_dict: dict[str, Any],
     sft_rows: list[dict[str, Any]],
     dpo_rows: list[dict[str, Any]],
+    *,
+    on_sft_saved: Any | None = None,
 ) -> dict[str, Any]:
     """GPU training body executed inside the Modal L4 container (lazy ML imports)."""
     import torch
@@ -202,103 +343,113 @@ def _train_bf16_sft_and_dpo_remote(
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    model = AutoModelForCausalLM.from_pretrained(
-        base_model,
-        torch_dtype=torch.bfloat16,
-        device_map="auto",
-        trust_remote_code=False,
-    )
-    model.config.use_cache = False
-
-    lora_cfg = LoraConfig(
-        r=int(cfg_dict["lora_r"]),
-        lora_alpha=int(cfg_dict["lora_alpha"]),
-        lora_dropout=float(cfg_dict.get("lora_dropout", DEFAULT_LORA_DROPOUT)),
-        bias="none",
-        task_type="CAUSAL_LM",
-        target_modules=[
-            "q_proj",
-            "k_proj",
-            "v_proj",
-            "o_proj",
-            "gate_proj",
-            "up_proj",
-            "down_proj",
-        ],
+    sft_ready = (
+        bool(cfg_dict.get("resume_sft"))
+        and (sft_dir / "adapter_config.json").is_file()
+        and (sft_dir / "adapter_model.safetensors").is_file()
     )
 
-    sft_texts = [
-        {
-            "text": tokenizer.apply_chat_template(
-                extract_sft_messages(row, require_assistant=True),
-                tokenize=False,
-                add_generation_prompt=False,
-            )
-        }
-        for row in sft_rows
-    ]
-    sft_ds = Dataset.from_list(sft_texts)
-    sft_args = build_sft_config(
-        SFTConfig,
-        max_seq_length=int(cfg_dict["max_seq_length"]),
-        output_dir=str(sft_dir),
-        per_device_train_batch_size=1,
-        gradient_accumulation_steps=8,
-        learning_rate=float(cfg_dict["learning_rate"]),
-        num_train_epochs=int(cfg_dict["num_sft_epochs"]),
-        bf16=True,
-        gradient_checkpointing=True,
-        save_strategy="no",
-        report_to="none",
-    )
-    sft_trainer = SFTTrainer(
-        model=model,
-        processing_class=tokenizer,
-        train_dataset=sft_ds,
-        peft_config=lora_cfg,
-        args=sft_args,
-    )
-    sft_trainer.train()
-    sft_trainer.model.save_pretrained(str(sft_dir))
+    model: Any = None
+    sft_trainer: Any = None
+    if not sft_ready:
+        model = AutoModelForCausalLM.from_pretrained(
+            base_model,
+            torch_dtype=torch.bfloat16,
+            device_map="auto",
+            trust_remote_code=False,
+        )
+        model.config.use_cache = False
 
-    if dpo_rows and cfg_dict["track"] == "track_b":
-        dpo_formatted = []
-        for row in dpo_rows:
-            raw_prompt = row["prompt"]
-            prompt_str = (
-                tokenizer.apply_chat_template(
-                    raw_prompt, tokenize=False, add_generation_prompt=True
+        lora_cfg = LoraConfig(
+            r=int(cfg_dict["lora_r"]),
+            lora_alpha=int(cfg_dict["lora_alpha"]),
+            lora_dropout=float(cfg_dict.get("lora_dropout", DEFAULT_LORA_DROPOUT)),
+            bias="none",
+            task_type="CAUSAL_LM",
+            target_modules=[
+                "q_proj",
+                "k_proj",
+                "v_proj",
+                "o_proj",
+                "gate_proj",
+                "up_proj",
+                "down_proj",
+            ],
+        )
+
+        sft_texts = [
+            {
+                "text": apply_chat_template_no_thinking(
+                    tokenizer,
+                    extract_sft_messages(row, require_assistant=True),
+                    tokenize=False,
+                    add_generation_prompt=False,
+                    tools=row.get("tools") if isinstance(row.get("tools"), list) and row.get("tools") else None,
                 )
-                if isinstance(raw_prompt, list)
-                else str(raw_prompt)
-            )
-            chosen_str = row["chosen"][0]["content"] if isinstance(row["chosen"], list) else str(row["chosen"])
-            rejected_str = (
-                row["rejected"][0]["content"] if isinstance(row["rejected"], list) else str(row["rejected"])
-            )
-            dpo_formatted.append(
-                {"prompt": prompt_str, "chosen": chosen_str, "rejected": rejected_str}
-            )
-        dpo_ds = Dataset.from_list(dpo_formatted)
-        dpo_args = DPOConfig(
-            output_dir=str(final_dir),
-            beta=float(cfg_dict["dpo_beta"]),
-            learning_rate=float(cfg_dict["learning_rate"]),
-            max_length=int(cfg_dict["max_seq_length"]),
-            model_adapter_name="default",
-            ref_adapter_name="sft_ref",
+            }
+            for row in sft_rows
+        ]
+        sft_ds = Dataset.from_list(sft_texts)
+        sft_args = build_sft_config(
+            SFTConfig,
+            max_seq_length=int(cfg_dict["max_seq_length"]),
+            output_dir=str(sft_dir),
             per_device_train_batch_size=1,
             gradient_accumulation_steps=8,
-            num_train_epochs=int(cfg_dict["num_dpo_epochs"]),
+            learning_rate=float(cfg_dict["learning_rate"]),
+            num_train_epochs=int(cfg_dict["num_sft_epochs"]),
             bf16=True,
             gradient_checkpointing=True,
             save_strategy="no",
             report_to="none",
         )
-        # Reload a fresh unadapted base model, load trainable policy SFT adapter + frozen
-        # SFT reference adapter so DPO optimizes against the SFT policy rather than pre-SFT base.
-        del sft_trainer
-        del model
+        sft_trainer = SFTTrainer(
+            model=model,
+            processing_class=tokenizer,
+            train_dataset=sft_ds,
+            peft_config=lora_cfg,
+            args=sft_args,
+        )
+        sft_trainer.train()
+        sft_trainer.model.save_pretrained(str(sft_dir))
+        if on_sft_saved is not None:
+            on_sft_saved()
+
+    if dpo_rows and cfg_dict["track"] == "track_b" and not cfg_dict.get("no_dpo"):
+        dpo_formatted = format_dpo_examples(tokenizer, sft_rows, dpo_rows)
+        dpo_ds = Dataset.from_list(dpo_formatted)
+
+        dpo_params = inspect.signature(DPOConfig).parameters
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in dpo_params.values()
+        )
+        supports_adapter_names = (
+            "model_adapter_name" in dpo_params and "ref_adapter_name" in dpo_params
+        ) or has_var_kw
+
+        dpo_kwargs: dict[str, Any] = {
+            "output_dir": str(final_dir),
+            "beta": float(cfg_dict["dpo_beta"]),
+            "learning_rate": float(cfg_dict.get("dpo_learning_rate", DEFAULT_DPO_STAGE_LR)),
+            "max_length": int(cfg_dict["max_seq_length"]),
+            "per_device_train_batch_size": 1,
+            "gradient_accumulation_steps": 8,
+            "num_train_epochs": int(cfg_dict["num_dpo_epochs"]),
+            "bf16": True,
+            "gradient_checkpointing": True,
+            "save_strategy": "no",
+            "report_to": "none",
+        }
+        if supports_adapter_names:
+            dpo_kwargs["model_adapter_name"] = "default"
+            dpo_kwargs["ref_adapter_name"] = "sft_ref"
+        dpo_args = DPOConfig(**dpo_kwargs)
+
+        # Free SFT model memory before loading the fresh unadapted base model for DPO.
+        if sft_trainer is not None:
+            del sft_trainer
+        if model is not None:
+            del model
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -315,7 +466,8 @@ def _train_bf16_sft_and_dpo_remote(
             adapter_name="default",
             is_trainable=True,
         )
-        policy_model.load_adapter(str(sft_dir), adapter_name="sft_ref", is_trainable=False)
+        if supports_adapter_names:
+            policy_model.load_adapter(str(sft_dir), adapter_name="sft_ref", is_trainable=False)
         policy_model.set_adapter("default")
         dpo_trainer = DPOTrainer(
             model=policy_model,
@@ -326,11 +478,17 @@ def _train_bf16_sft_and_dpo_remote(
         )
         dpo_trainer.train()
         dpo_trainer.model.set_adapter("default")
-        dpo_trainer.model.delete_adapter("sft_ref")
+        if supports_adapter_names:
+            dpo_trainer.model.delete_adapter("sft_ref")
+        elif "ref" in getattr(dpo_trainer.model, "peft_config", {}):
+            dpo_trainer.model.delete_adapter("ref")
         dpo_trainer.model.save_pretrained(str(final_dir))
     else:
         final_dir.mkdir(parents=True, exist_ok=True)
-        sft_trainer.model.save_pretrained(str(final_dir))
+        if sft_trainer is not None:
+            sft_trainer.model.save_pretrained(str(final_dir))
+        elif sft_ready:
+            shutil.copytree(sft_dir, final_dir, dirs_exist_ok=True)
 
     tokenizer.save_pretrained(str(final_dir))
 
@@ -354,6 +512,121 @@ def _train_bf16_sft_and_dpo_remote(
     }
 
 
+def _maybe_upload_to_hf_hub(
+    *,
+    final_dir: Path,
+    hf_repo: str | None,
+) -> dict[str, Any] | None:
+    """Upload exported adapter folder to Hugging Face Hub if ``hf_repo`` and ``HF_TOKEN`` are set."""
+    if not isinstance(hf_repo, str) or not hf_repo.strip():
+        return None
+    repo_id = hf_repo.strip()
+    token = os.environ.get("HF_TOKEN", "").strip()
+    if not token:
+        return {"uploaded": False, "repo_id": repo_id, "reason": "HF_TOKEN not set"}
+
+    from huggingface_hub import HfApi
+
+    api = HfApi(token=token)
+    if hasattr(api, "create_repo"):
+        api.create_repo(repo_id=repo_id, repo_type="model", private=True, exist_ok=True)
+    adapter_name = final_dir.parent.name or final_dir.name
+    api.upload_folder(
+        folder_path=str(final_dir),
+        repo_id=repo_id,
+        repo_type="model",
+        commit_message=f"Upload {adapter_name} adapter",
+    )
+    return {"uploaded": True, "repo_id": repo_id}
+
+
+def _prepare_clean_datasets(
+    cfg: ModalTrainingConfig,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int], dict[str, int], str | None]:
+    """Validate config and run held_out anti-leakage filtering on SFT and optional DPO datasets."""
+    validate_modal_config(cfg)
+
+    raw_sft = load_jsonl(cfg.sft_dataset_path)
+    sft_stats: dict[str, int] = {}
+    clean_sft = filter_training_leakage(
+        raw_sft,
+        cfg.held_out_path,
+        similarity_threshold=cfg.similarity_threshold,
+        stats_out=sft_stats,
+    )
+    if not clean_sft:
+        raise ValueError(
+            f"SFT dataset {cfg.sft_dataset_path} has 0 remaining samples after held_out filtering"
+        )
+
+    clean_dpo: list[dict[str, Any]] = []
+    dpo_stats: dict[str, int] = {}
+    dpo_sha: str | None = None
+    if cfg.dpo_dataset_path is not None and not cfg.no_dpo:
+        raw_dpo = load_jsonl(cfg.dpo_dataset_path)
+        clean_dpo = filter_training_leakage(
+            raw_dpo,
+            cfg.held_out_path,
+            similarity_threshold=cfg.similarity_threshold,
+            stats_out=dpo_stats,
+        )
+        dpo_sha = sha256_file(cfg.dpo_dataset_path)
+
+    return clean_sft, clean_dpo, sft_stats, dpo_stats, dpo_sha
+
+
+def _build_modal_config_from_cli_values(
+    *,
+    track: str = "track_b",
+    base_model: str | None = None,
+    sft_dataset: str = "eval/dev.jsonl",
+    dpo_dataset: str | None = None,
+    held_out: str = "eval/held_out.jsonl",
+    output_name: str | None = None,
+    hf_repo: str | None = None,
+    lora_r: int = DEFAULT_LORA_R,
+    lora_alpha: int = DEFAULT_LORA_ALPHA,
+    lora_dropout: float = DEFAULT_LORA_DROPOUT,
+    dpo_beta: float = DEFAULT_DPO_BETA,
+    learning_rate: float = DEFAULT_DPO_LR,
+    dpo_learning_rate: float = DEFAULT_DPO_STAGE_LR,
+    max_seq_length: int | None = None,
+    num_sft_epochs: int = 2,
+    num_dpo_epochs: int = 1,
+    similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
+    resume_sft: bool = False,
+    no_dpo: bool = False,
+) -> ModalTrainingConfig:
+    default_model = DEFAULT_TRACK_B_MODEL if track == "track_b" else DEFAULT_TRACK_C_MODEL
+    resolved_model = (base_model or "").strip() or default_model
+    default_output = "qwen35-4b-bf16-dpo" if track == "track_b" else "mistral-7b-cf-byo-lora"
+    resolved_output = (output_name or "").strip() or default_output
+    resolved_dpo = (dpo_dataset or "").strip() or None
+    resolved_hf_repo = (hf_repo or "").strip() or None
+    default_max_seq = QWEN35_9B_MAX_SEQ_LENGTH if resolved_model == "Qwen/Qwen3.5-9B" else 2048
+    return ModalTrainingConfig(
+        track=track,
+        base_model=resolved_model,
+        sft_dataset_path=sft_dataset,
+        dpo_dataset_path=resolved_dpo,
+        held_out_path=held_out,
+        output_name=resolved_output,
+        hf_repo=resolved_hf_repo,
+        lora_r=lora_r,
+        lora_alpha=lora_alpha,
+        lora_dropout=lora_dropout,
+        dpo_beta=dpo_beta,
+        learning_rate=learning_rate,
+        dpo_learning_rate=dpo_learning_rate,
+        max_seq_length=default_max_seq if max_seq_length is None else max_seq_length,
+        num_sft_epochs=num_sft_epochs,
+        num_dpo_epochs=num_dpo_epochs,
+        similarity_threshold=similarity_threshold,
+        resume_sft=resume_sft,
+        no_dpo=no_dpo,
+    )
+
+
 try:
     import modal as _modal
 except ImportError:
@@ -365,13 +638,21 @@ if _modal is not None:
     artifacts_vol = _modal.Volume.from_name(ARTIFACTS_VOLUME_NAME, create_if_missing=True)
     image = _modal.Image.debian_slim(python_version="3.11").pip_install(
         "torch>=2.5.0",
-        "transformers>=4.49.0",
-        "peft>=0.14.0",
-        "trl>=0.14.0",
+        "transformers>=5.2.0",
+        "huggingface_hub>=0.28.0",
+        "peft>=0.15.0",
+        "trl>=0.15.0",
         "datasets>=3.2.0",
         "accelerate>=1.3.0",
         "bitsandbytes>=0.45.0",
     )
+    if hasattr(image, "add_local_python_source"):
+        image = image.add_local_python_source("gw_train")
+
+    _modal_secrets: list[Any] = []
+    _hf_secret_name = os.environ.get("MODAL_HF_SECRET_NAME", "").strip()
+    if _hf_secret_name and hasattr(_modal, "Secret") and hasattr(_modal.Secret, "from_name"):
+        _modal_secrets.append(_modal.Secret.from_name(_hf_secret_name))
 
     @app.function(
         image=image,
@@ -382,15 +663,76 @@ if _modal is not None:
             "/root/.cache/huggingface": hf_cache_vol,
             "/artifacts": artifacts_vol,
         },
+        **({"secrets": _modal_secrets} if _modal_secrets else {}),
     )
     def run_bf16_dpo_job(
         cfg_dict: dict[str, Any],
         sft_rows: list[dict[str, Any]],
         dpo_rows: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        result = _train_bf16_sft_and_dpo_remote(cfg_dict, sft_rows, dpo_rows)
+        fn_params = inspect.signature(_train_bf16_sft_and_dpo_remote).parameters
+        if "on_sft_saved" in fn_params:
+            result = _train_bf16_sft_and_dpo_remote(
+                cfg_dict,
+                sft_rows,
+                dpo_rows,
+                on_sft_saved=artifacts_vol.commit,
+            )
+        else:
+            result = _train_bf16_sft_and_dpo_remote(cfg_dict, sft_rows, dpo_rows)
         artifacts_vol.commit()
+        hf_upload = _maybe_upload_to_hf_hub(
+            final_dir=Path(result["output_dir"]),
+            hf_repo=cfg_dict.get("hf_repo"),
+        )
+        if hf_upload is not None:
+            result["hf_upload"] = hf_upload
         return result
+
+    if hasattr(app, "local_entrypoint"):
+        @app.local_entrypoint()
+        def local_entrypoint(
+            track: str = "track_b",
+            base_model: str = "",
+            sft_dataset: str = "eval/dev.jsonl",
+            dpo_dataset: str = "",
+            held_out: str = "eval/held_out.jsonl",
+            output_name: str = "",
+            hf_repo: str = "",
+            dpo_lr: float = DEFAULT_DPO_STAGE_LR,
+            resume_sft: bool = False,
+            no_dpo: bool = False,
+        ) -> None:
+            cfg = _build_modal_config_from_cli_values(
+                track=track,
+                base_model=base_model,
+                sft_dataset=sft_dataset,
+                dpo_dataset=dpo_dataset,
+                held_out=held_out,
+                output_name=output_name,
+                hf_repo=hf_repo,
+                dpo_learning_rate=dpo_lr,
+                resume_sft=resume_sft,
+                no_dpo=no_dpo,
+            )
+            clean_sft, clean_dpo, sft_stats, dpo_stats, _ = _prepare_clean_datasets(cfg)
+            remote_result = run_bf16_dpo_job.remote(asdict(cfg), clean_sft, clean_dpo)
+            print(
+                json.dumps(
+                    {
+                        "track": cfg.track,
+                        "base_model": cfg.base_model,
+                        "output_name": cfg.output_name,
+                        "sft_count": len(clean_sft),
+                        "dpo_count": len(clean_dpo),
+                        "sft_leakage_stats": sft_stats,
+                        "dpo_leakage_stats": dpo_stats,
+                        "remote_result": remote_result,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
 else:
     app = None
     hf_cache_vol = None
@@ -425,33 +767,7 @@ def run_modal_pipeline(
     out_config_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Validate config & held_out anti-leakage, optionally validate CF adapter, and run/dry-run."""
-    validate_modal_config(cfg)
-
-    raw_sft = load_jsonl(cfg.sft_dataset_path)
-    sft_stats: dict[str, int] = {}
-    clean_sft = filter_training_leakage(
-        raw_sft,
-        cfg.held_out_path,
-        similarity_threshold=cfg.similarity_threshold,
-        stats_out=sft_stats,
-    )
-    if not clean_sft:
-        raise ValueError(
-            f"SFT dataset {cfg.sft_dataset_path} has 0 remaining samples after held_out filtering"
-        )
-
-    clean_dpo: list[dict[str, Any]] = []
-    dpo_stats: dict[str, int] = {}
-    dpo_sha: str | None = None
-    if cfg.dpo_dataset_path is not None:
-        raw_dpo = load_jsonl(cfg.dpo_dataset_path)
-        clean_dpo = filter_training_leakage(
-            raw_dpo,
-            cfg.held_out_path,
-            similarity_threshold=cfg.similarity_threshold,
-            stats_out=dpo_stats,
-        )
-        dpo_sha = sha256_file(cfg.dpo_dataset_path)
+    clean_sft, clean_dpo, sft_stats, dpo_stats, dpo_sha = _prepare_clean_datasets(cfg)
 
     cf_validation: dict[str, Any] | None = None
     if validate_adapter_dir is not None:
@@ -502,11 +818,13 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dpo-dataset", default=None)
     parser.add_argument("--held-out", default="eval/held_out.jsonl")
     parser.add_argument("--output-name", default=None)
+    parser.add_argument("--hf-repo", default=None)
     parser.add_argument("--lora-r", type=int, default=DEFAULT_LORA_R)
     parser.add_argument("--lora-alpha", type=int, default=DEFAULT_LORA_ALPHA)
     parser.add_argument("--lora-dropout", type=float, default=DEFAULT_LORA_DROPOUT)
     parser.add_argument("--dpo-beta", type=float, default=DEFAULT_DPO_BETA)
     parser.add_argument("--lr", type=float, default=DEFAULT_DPO_LR)
+    parser.add_argument("--dpo-lr", type=float, default=DEFAULT_DPO_STAGE_LR)
     parser.add_argument("--max-seq-length", type=int, default=None)
     parser.add_argument("--num-sft-epochs", type=int, default=2)
     parser.add_argument("--num-dpo-epochs", type=int, default=1)
@@ -514,31 +832,33 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--validate-cf-adapter", default=None)
     parser.add_argument("--out-config", default=None)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--resume-sft", action="store_true")
+    parser.add_argument("--no-dpo", action="store_true")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_arg_parser().parse_args(argv)
-    default_model = DEFAULT_TRACK_B_MODEL if args.track == "track_b" else DEFAULT_TRACK_C_MODEL
-    resolved_model = args.base_model or default_model
-    default_output = "qwen35-4b-bf16-dpo" if args.track == "track_b" else "mistral-7b-cf-byo-lora"
-    default_max_seq = QWEN35_9B_MAX_SEQ_LENGTH if resolved_model == "Qwen/Qwen3.5-9B" else 2048
-    cfg = ModalTrainingConfig(
+    cfg = _build_modal_config_from_cli_values(
         track=args.track,
-        base_model=resolved_model,
-        sft_dataset_path=args.sft_dataset,
-        dpo_dataset_path=args.dpo_dataset,
-        held_out_path=args.held_out,
-        output_name=args.output_name or default_output,
+        base_model=args.base_model,
+        sft_dataset=args.sft_dataset,
+        dpo_dataset=args.dpo_dataset,
+        held_out=args.held_out,
+        output_name=args.output_name,
+        hf_repo=args.hf_repo,
         lora_r=args.lora_r,
         lora_alpha=args.lora_alpha,
         lora_dropout=args.lora_dropout,
         dpo_beta=args.dpo_beta,
         learning_rate=args.lr,
-        max_seq_length=default_max_seq if args.max_seq_length is None else args.max_seq_length,
+        dpo_learning_rate=args.dpo_lr,
+        max_seq_length=args.max_seq_length,
         num_sft_epochs=args.num_sft_epochs,
         num_dpo_epochs=args.num_dpo_epochs,
         similarity_threshold=args.similarity_threshold,
+        resume_sft=args.resume_sft,
+        no_dpo=args.no_dpo,
     )
     summary = run_modal_pipeline(
         cfg,

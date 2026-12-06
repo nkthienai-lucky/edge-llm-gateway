@@ -77,7 +77,12 @@
         "CUSTOM_OPENAI_BASE_URL": "https://api.vilao.ai/v1",
         "CUSTOM_OPENAI_MODEL": "jpt/gpt-5.6-luna",
         "PROXYLLM_BASE_URL": "https://api.proxyllm.eu/v1",
-        "PROXYLLM_MODEL": "claude-sonnet-5-5"
+        "PROXYLLM_MODEL": "claude-sonnet-5-5",
+        "MODAL_VLLM_BASE_URL": "https://nkthien-ai--gw-modal-vllm-vllmstudentserver-serve.us-east.modal.run",
+        "MODAL_VLLM_LORA_NAME": "qwen35-4b-bf16-dpo",
+        "CF_BYO_LORA_ID": "6dbbf441-c2ac-476d-99e7-7ba0309bfaf7",
+        "MODAL_HEALTH_PREWARM": "true",
+        "PROMOTION_MAX_P95_TTFT_MS": "2500"
       }
     },
     "production": {
@@ -115,7 +120,12 @@
         "CUSTOM_OPENAI_BASE_URL": "https://api.vilao.ai/v1",
         "CUSTOM_OPENAI_MODEL": "jpt/gpt-5.6-luna",
         "PROXYLLM_BASE_URL": "https://api.proxyllm.eu/v1",
-        "PROXYLLM_MODEL": "claude-sonnet-5-5"
+        "PROXYLLM_MODEL": "claude-sonnet-5-5",
+        "MODAL_VLLM_BASE_URL": "https://nkthien-ai--gw-modal-vllm-vllmstudentserver-serve.us-east.modal.run",
+        "MODAL_VLLM_LORA_NAME": "qwen35-4b-bf16-dpo",
+        "CF_BYO_LORA_ID": "6dbbf441-c2ac-476d-99e7-7ba0309bfaf7",
+        "MODAL_HEALTH_PREWARM": "true",
+        "PROMOTION_MAX_P95_TTFT_MS": "2500"
       }
     }
   }

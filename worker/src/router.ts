@@ -42,7 +42,7 @@ const OPENAI_ROUTE_ALIASES: Record<string, RouteMode> = {
 const GROQ_TPM_GUARD_MAX_TOKENS = 6000;
 const SMART_LONG_CONTEXT_THRESHOLD = 4000;
 export const MODAL_WARM_CACHE_TTL_MS = 30_000;
-const MODAL_HEALTH_PREWARM_TIMEOUT_MS = 1_500;
+const MODAL_HEALTH_PREWARM_TIMEOUT_MS = 5_000;
 
 let modalWarmCache: { warmUntilMs: number; url: string } | null = null;
 const inFlightModalPrewarms = new Map<string, Promise<boolean>>();
@@ -228,7 +228,7 @@ function excludeColdModalWhenUnwarm(
  * Deduplicates concurrent in-flight probes per normalized base URL, validates
  * `${baseUrl}/health` with `validateOutboundUrl`, attaches optional
  * `Authorization: Bearer ${env.MODAL_VLLM_AUTH_TOKEN}`, passes `redirect: "error"`,
- * enforces a 1500ms timeout, cancels the body cleanly, and caches warm state for 30s on HTTP 200.
+ * enforces a 5000ms timeout, cancels the body cleanly, and caches warm state for 30s on HTTP 200.
  */
 export async function prewarmModalHealthWaitUntil(env: Env): Promise<boolean> {
   if (!isModalPrewarmEnabled(env)) {
@@ -538,7 +538,7 @@ export function defaultModelForProvider(
     case "workers-ai":
       return nonEmpty(env.CF_WORKERS_AI_CHAT_MODEL) ?? "";
     case "modal-vllm":
-      return "default";
+      return nonEmpty(env.MODAL_VLLM_LORA_NAME) ?? "default";
     case "custom-openai":
       return nonEmpty(env.CUSTOM_OPENAI_MODEL) ?? "default";
     case "proxyllm":

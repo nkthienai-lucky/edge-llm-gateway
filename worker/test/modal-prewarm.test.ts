@@ -8,6 +8,7 @@ import { clearHealthCacheForTest } from "../src/circuit-breaker";
 import worker from "../src/index";
 import {
   clearModalWarmCacheForTest,
+  defaultModelForProvider,
   isModalPrewarmEnabled,
   prewarmModalHealthWaitUntil,
   resolveRoutingContext,
@@ -567,5 +568,109 @@ describe("Task 6: Edge MODAL_HEALTH_PREWARM non-blocking prewarm & cold-skip", (
     await expect(prewarmModalHealthWaitUntil(quotaEnv)).resolves.toBe(true);
     const warmQuota = selectCandidates(quotaCtx, healthMap, quotaEnv, nowSec);
     expect(warmQuota.map((c) => c.provider)).toEqual(["modal-vllm", "groq"]);
+  });
+
+  it("propagates MODAL_VLLM_LORA_NAME (or 'default' when unset) through warm auto:distilled and auto:quota selection", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ status: "ok" }), { status: 200 })),
+    );
+
+    const nowSec = 1796300000;
+    const quotaDay = new Date(nowSec * 1000).toISOString().slice(0, 10);
+    const healthMap = new Map<ProviderId, ProviderHealthRow>([
+      [
+        "groq",
+        {
+          provider: "groq",
+          circuit_state: "CLOSED",
+          ewma_ttft_ms: 400,
+          consecutive_failures: 0,
+          cooldown_until: 0,
+          daily_requests: 100,
+          daily_tokens: 0,
+          quota_day: quotaDay,
+          last_error_code: null,
+          updated_at: nowSec,
+        },
+      ],
+      [
+        "modal-vllm",
+        {
+          provider: "modal-vllm",
+          circuit_state: "CLOSED",
+          ewma_ttft_ms: 400,
+          consecutive_failures: 0,
+          cooldown_until: 0,
+          daily_requests: 0,
+          daily_tokens: 0,
+          quota_day: quotaDay,
+          last_error_code: null,
+          updated_at: nowSec,
+        },
+      ],
+    ]);
+
+    const unsetEnv: Env = {
+      ...env,
+      ...BASE_TEST_ENV,
+      GEMINI_API_KEY: "",
+      MISTRAL_API_KEY: "",
+      SAMBANOVA_API_KEY: "",
+      NVIDIA_NIM_API_KEY: "",
+      OPENROUTER_API_KEY: "",
+      CF_WORKERS_AI_CHAT_MODEL: "",
+      CF_BYO_LORA_ID: "",
+      GROQ_API_KEY: "gsk_prewarm_lora",
+      MODAL_VLLM_LORA_NAME: undefined,
+    };
+    const loraEnv: Env = {
+      ...unsetEnv,
+      MODAL_VLLM_LORA_NAME: "qwen35-4b-bf16-dpo",
+    };
+
+    await expect(prewarmModalHealthWaitUntil(unsetEnv)).resolves.toBe(true);
+
+    for (const mode of ["auto:distilled", "auto:quota"] as const) {
+      expect(defaultModelForProvider("modal-vllm", mode, unsetEnv)).toBe("default");
+      expect(defaultModelForProvider("modal-vllm", mode, loraEnv)).toBe(
+        "qwen35-4b-bf16-dpo",
+      );
+
+      const req = new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+      });
+      const unsetCandidates = selectCandidates(
+        resolveRoutingContext(
+          req,
+          { model: mode, messages: [{ role: "user", content: "hi" }] },
+          makeAuth(),
+          unsetEnv,
+        ),
+        healthMap,
+        unsetEnv,
+        nowSec,
+      );
+      expect(unsetCandidates[0]).toMatchObject({
+        provider: "modal-vllm",
+        model: "default",
+      });
+
+      const loraCandidates = selectCandidates(
+        resolveRoutingContext(
+          req,
+          { model: mode, messages: [{ role: "user", content: "hi" }] },
+          makeAuth(),
+          loraEnv,
+        ),
+        healthMap,
+        loraEnv,
+        nowSec,
+      );
+      expect(loraCandidates[0]).toMatchObject({
+        provider: "modal-vllm",
+        model: "qwen35-4b-bf16-dpo",
+      });
+    }
   });
 });

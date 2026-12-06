@@ -47,9 +47,9 @@ flowchart LR
 
 ---
 
-## Cấu trúc Repository (M1–M5 Implemented)
+## Cấu trúc Repository (M1–M6 Implemented)
 
-> **Trạng thái hiện tại:** Toàn bộ **M1 — Core Edge Gateway**, **M2 — 2-Tier Cache, Prompt Registry/A-B, Stateless MCP & Local `gw-local`**, **M3 — Data Flywheel, QLoRA/BF16-LoRA/DPO, Quantization, Dual Serving, Eval Gate & LLMOps UI**, **M4 — CI/CD Eval Gate, k6/Rust Load Testing, Grafana Alerts, Production Provisioning & Runbook Drills**, và **M5 — `ProxyLLM` (`claude-sonnet-5-5`) Failover, Upstream `401`/`402`/`403`/`408` Failover, `eval --stream`, & Live Prod/Staging Verification** đã hoàn tất và deploy live trên cả Cloudflare Staging lẫn Production (`ops/provision-prod.sh --apply`); GitHub Environments đã sẵn sàng cho lần `git push` kích hoạt CI/CD.
+> **Trạng thái hiện tại:** Các pha **M1–M6** (bao gồm M6: sinh `372` SFT / `372` DPO `0` leak, train `Qwen/Qwen3.5-4B` BF16 LoRA SFT + DPO `dpo_lr=2e-6` trên Modal L4, benchmark BF16 vs FP8 `delta_F1=0.0114`, deploy Modal `vLLM V1 + XGrammar` FP8, upload `Mistral-7B-v0.2` BYO-LoRA `6dbbf441-c2ac-476d-99e7-7ba0309bfaf7` lên Workers AI, và promote `mv-qwen35-4b-bf16-dpo-fp8-v1` lên **`active`** với `schema_pass_rate=95.5%`, `field_f1=0.863`, `tool_accuracy=100%`, `p95_ttft_ms=2338.82`) đã triển khai và kiểm chứng live trên Cloudflare Staging & Production; GitHub Environments sẵn sàng cho lần `git push` kích hoạt CI/CD.
 
 ```text
 edge-llm-gateway/
@@ -58,7 +58,7 @@ edge-llm-gateway/
 ├── LESSONS.md
 ├── .env.example
 ├── .gitignore
-├── Cargo.toml                           # [M1-M5] Rust workspace (gw-core, gw-cli, gw-local)
+├── Cargo.toml                           # [M1-M6] Rust workspace (gw-core, gw-cli, gw-local)
 ├── docs/                                # Tài liệu chuẩn production & M5-M7 completion spec
 │   ├── 01-PRD-AND-SCOPE.md
 │   ├── 02-ARCHITECTURE.md
@@ -72,7 +72,7 @@ edge-llm-gateway/
 │   ├── 10-PRODUCTION-COMPLETION-SPEC.md # [M5-M7] Live CI/CD, Kaggle+Modal L4 Distillation, Langfuse/Grafana Spec
 │   └── adr/                             # Architecture Decision Records (ADR-001..006)
 ├── test-vectors/                        # [M1] Shared cross-language canonical SHA-256 vectors
-├── worker/                              # [M1-M5] Edge Hot Path (TypeScript / Cloudflare Workers + [assets])
+├── worker/                              # [M1-M6] Edge Hot Path (TypeScript / Cloudflare Workers + [assets])
 │   ├── migrations/                      #   D1 SQLite migrations (0001..0005)
 │   └── src/
 │       ├── index.ts                     #   Entrypoint, fail-closed auth gates, scheduled() cron, SPA asset routing
@@ -91,25 +91,25 @@ edge-llm-gateway/
 │       ├── admin-cache.ts               #   [M2] POST /admin/cache/purge & chunked Vectorize purge
 │       ├── admin-flywheel.ts            #   [M3] /admin/flywheel/*, /admin/feedback & /admin/models* promotion gate
 │       └── mcp.ts                       #   [M2] Stateless Streamable HTTP JSON-RPC 2.0 POST /mcp
-├── crates/                              # [M1-M5] Rust Workspace (pure rustls, zero openssl-sys)
+├── crates/                              # [M1-M6] Rust Workspace (pure rustls, zero openssl-sys)
 │   ├── gw-core/                         #   [M1] Canonical NFC/JSON hash, VN-safe PII scrub
-│   ├── gw-cli/                          #   [M1-M5] health, key, prompt, experiment, cache, mcp-smoke, burst-test, eval (--stream/--require-provider), flywheel, model, load-test
+│   ├── gw-cli/                          #   [M1-M6] health, key, prompt, experiment, cache, mcp-smoke, burst-test, eval (--stream/--require-provider/no-store), flywheel, model, load-test
 │   └── gw-local/                        #   [M2] Local native Axum server (SQLite + Ollama/llama-server/mock)
-├── eval/                                # [M3] Frozen bilingual VN/EN datasets (`dev.jsonl`, `held_out.jsonl`, `baseline.json`, `SHA256SUMS`)
-├── training/                            # [M3] Python `gw_train` under `training/src/gw_train/` (`common.py`, `synth_teacher.py`, `train_qlora_local.py`, `train_modal_bf16_dpo.py`, `quant_benchmark.py`)
-├── serving/                             # [M3] Python `gw-serving` (`modal_vllm.py` for vLLM V1+XGrammar+Snapshots, `cf_byo_lora_upload.py`)
+├── eval/                                # [M3, M6] Frozen bilingual VN/EN datasets (`dev.jsonl`, `held_out.jsonl`, `baseline.json`, `SHA256SUMS`)
+├── training/                            # [M3, M6] Python `gw_train` under `training/src/gw_train/` (`common.py`, `_seed_bank.py`, `synth_teacher.py`, `train_qlora_local.py`, `train_modal_bf16_dpo.py`, `quant_benchmark.py`) & `training/kaggle/` (`train_mistral_byo_lora.py`)
+├── serving/                             # [M3, M6] Python `gw-serving` (`modal_vllm.py` for vLLM V1+XGrammar+Snapshots+pooled HTTP, `cf_byo_lora_upload.py`)
 ├── ui/                                  # [M3] Admin Console (React 19 + Vite + TypeScript, served via Wrangler `[assets]` -> `ui/dist`)
 ├── ops/                                 # [M3-M4] `grafana-dashboard.json`, `grafana-alerts.yaml`, `k6-load.js`, `runbook-drills.sh`, `provision-prod.sh`, `test_ops_artifacts.py`
 └── .github/workflows/                   # [M4-M5] CI/CD (`ci.yml`, `deploy.yml` with auto:fastest Streaming Eval & Burst Gate)
 ```
 
-### API Endpoints & `gw-cli` Commands (M1–M5)
+### API Endpoints & `gw-cli` Commands (M1–M6)
 
 - **Admin Console SPA (`/` & client routes):** Served từ `ui/dist` qua Cloudflare Wrangler `[assets]` (`not_found_handling: "single-page-application"`, `run_worker_first` cho `/v1`, `/v1/*`, `/mcp`, `/mcp/`, `/sse`, `/sse/`, `/admin`, `/admin/*`, `/health`, `/health/`).
 - **Data Plane (`/v1/*` & `/mcp`, yêu cầu Virtual Key + atomic rate limit):**
   - `GET /health` — Kiểm tra trạng thái gateway (`200 { status: "ok", region: "asia-southeast1" }`, không cần key).
   - `GET /v1/models` — Danh sách model khả dụng và trạng thái health.
-  - `POST /v1/chat/completions` — OpenAI-compatible chat/SSE streaming, 2-tier L1/L2 cache, request headers `X-GW-Route`, `X-GW-Cache`, `X-GW-No-Fallback`, `X-GW-Prompt`, `X-GW-Session` (1–128 printable ASCII chars không whitespace cho Langfuse session correlation), `X-Data-Privacy`, `X-Commercial-Safe` (response headers `X-GW-Request-Id`, `X-GW-Provider`, `X-GW-Model-Used`, `X-GW-TTFT-Ms`, `X-GW-Prompt-Version`, `X-GW-Experiment`, `X-GW-Cache-Status`), `json_schema` validation.
+  - `POST /v1/chat/completions` — OpenAI-compatible chat/SSE streaming, 2-tier L1/L2 cache, request headers `X-GW-Route`, `X-GW-Cache`, `Cache-Control: no-store` (bypass both L1/L2 cache read & write), `X-GW-No-Fallback`, `X-GW-Prompt`, `X-GW-Session` (1–128 printable ASCII chars không whitespace cho Langfuse session correlation), `X-Data-Privacy`, `X-Commercial-Safe` (response headers `X-GW-Request-Id`, `X-GW-Provider`, `X-GW-Model-Used`, `X-GW-TTFT-Ms`, `X-GW-Prompt-Version`, `X-GW-Experiment`, `X-GW-Cache-Status`), `json_schema` validation.
   - `POST /v1/embeddings` — OpenAI-compatible embeddings qua Workers AI `@cf/qwen/qwen3-embedding-0.6b` (`1024d`, fallback `@cf/baai/bge-m3`).
   - `POST /mcp` — Stateless Streamable HTTP MCP (JSON-RPC 2.0: `initialize`, `tools/list`, `tools/call` với `gateway_complete`, `gateway_extract_json`, `gateway_provider_status`, `gateway_eval_prompt`; `GET /sse` trả `410 Gone`).
 - **Control Plane (`/admin/*`, yêu cầu `ADMIN_TOKEN`):**
@@ -120,7 +120,7 @@ edge-llm-gateway/
   - `POST /admin/cache/purge` — Xóa L1 `exact_cache` (D1/Upstash), tùy chọn `purge_vectorize` & `reset_circuit_breakers`.
   - `GET /admin/flywheel/samples`, `PATCH /admin/flywheel/samples/:id`, `GET /admin/flywheel/export` — Lọc, chấm điểm/phân split (`train`, `dpo_pref`, `excluded`) và xuất NDJSON flywheel samples đã lọc PII.
   - `POST /admin/feedback` — Ghi feedback (`request_id`, `score` 0..1, optional `expected_json`, optional `comment`); cập nhật `flywheel_samples` nếu đã có shadow sample hoặc có `expected_json` (bỏ qua insert rỗng và trả `flywheel_sample_id: null` khi không có cả hai), đồng thời đẩy score bất đồng bộ sang Langfuse (`ctx.waitUntil`).
-  - `GET / POST /admin/models`, `PATCH /admin/models/:id` — Đăng ký Student model (`candidate`) và chuyển trạng thái (`canary`, `active`, `archived`) kèm Promotion Gate kiểm tra `schema_pass_rate >= 0.95`, `field_f1 >= 0.90 * teacher_field_f1`, `abstention_accuracy >= 0.90`, `p95_ttft_ms <= 1200`.
+  - `GET / POST /admin/models`, `PATCH /admin/models/:id` — Đăng ký Student model (`candidate`) và chuyển trạng thái (`canary`, `active`, `archived`) kèm Promotion Gate kiểm tra `schema_pass_rate >= 0.95`, `field_f1 >= 0.90 * teacher_field_f1`, `abstention_accuracy >= 0.90`, `p95_ttft_ms <= PROMOTION_MAX_P95_TTFT_MS` (mặc định `1200`, `2500` trên Staging/Production).
 - **Rust CLI (`gw-cli`) & Local Server (`gw-local`):**
   - Biến môi trường `gw-cli`: `GATEWAY_URL`, `GATEWAY_ADMIN_TOKEN`, `GATEWAY_API_KEY`.
   - Lệnh M1–M2: `health`, `key create`, `key revoke <ID>`, `prompt push`, `prompt list`, `cache purge`, `mcp-smoke`, `burst-test`.
@@ -170,5 +170,5 @@ edge-llm-gateway/
 | **M3 — Flywheel, QLoRA/DPO, Quantize & LLMOps** | Data Flywheel + Private MoE Teachers (`Inkling-2-Mini-GSQ-RCO`/`Qwen3.6`), QLoRA/BF16-LoRA/DPO (`Qwen3.5-4B/9B` & `Mistral-7B`), `NVFP4`/`GGUF`/`AWQ`, BYO-LoRA & Modal `vLLM + XGrammar + Snapshots`, Langfuse/Grafana/UI | Tập eval đóng băng; bảng benchmark quant có số liệu thật; Student BYO-LoRA đạt Schema Pass `>= 95%` & `>= 90%` Teacher F1; Langfuse + OTLP `0 ms` overhead |
 | **M4 — Production Hardening & CI/CD** | GitHub Actions Eval Regression Gate, k6 + Rust load test, Runbook drills, live verification trên Cloudflare | CI chặn tự động bản suy giảm chất lượng; `0` lỗi `Error 1102` dưới tải thử nghiệm; tài liệu & `STATUS.md` khớp thực tế |
 | **M5 — Live CI/CD, `ProxyLLM` & Production Telemetry** | `ProxyLLM` (`claude-sonnet-5-5` pinned), upstream `401/402/403/408` failover, `gw-cli eval --stream --require-provider`, GitHub Environments CI/CD, `wrangler tail` CPU & L2 probe | Live GitHub Actions `ci.yml` + `deploy.yml` xanh; `0` `exceededCpu`; `auto:fastest` `eval --stream` pass Gate 2 |
-| **M6 — Live Distillation, Quant Benchmark & Student Serving** | Synth `>= 300` SFT / `>= 100` DPO (0 leak `held_out.jsonl`), Kaggle T4 (`Mistral-7B` BYO-LoRA) + Modal L4 (`Qwen3.5-4B` BF16+DPO & quant benchmark), `model promote` | Bảng quant benchmark thật; `auto:distilled` serve thật (`cf-byo-lora` + `modal-vllm`) & pass 4 ngưỡng `admin-flywheel.ts` |
+| **M6 — Live Distillation, Quant Benchmark & Student Serving** *(Done 2026-12-06)* | Synth `372` SFT / `372` DPO (0 leak `held_out.jsonl`), Modal L4 (`Qwen/Qwen3.5-4B` BF16+DPO & `Mistral-7B-v0.2` BYO-LoRA + BF16 vs FP8 quant benchmark), `model promote` | Đạt chuẩn: BF16->FP8 `delta_F1=0.0114`, CF BYO-LoRA `6dbbf441...` live, `mv-qwen35-4b-bf16-dpo-fp8-v1` `active` (`schema=95.5%`, `F1=0.863`, `abstain=95.5%`, `P95 TTFT=2338.8 ms`) |
 | **M7 — Live Langfuse/Grafana Cloud & Sign-Off** | Nạp `LANGFUSE_*` / `GRAFANA_*` secrets, import dashboard & alert rules, final regression & `AI-Engineer-Roadmap` sync | Trace/log sạch trên Langfuse & Grafana Cloud; toàn bộ repo & docs đồng bộ 100% |

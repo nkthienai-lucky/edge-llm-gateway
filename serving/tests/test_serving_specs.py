@@ -111,6 +111,9 @@ class ServingSpecTests(unittest.TestCase):
         )
         self.assertTrue(spec["enable_lora"])
         self.assertEqual(spec["max_loras"], 4)
+        self.assertEqual(spec["max_model_len"], 4096)
+        self.assertTrue(spec["enable_auto_tool_choice"])
+        self.assertEqual(spec["tool_call_parser"], "qwen3_coder")
         self.assertEqual(spec["structured_outputs_backend"], "xgrammar")
         self.assertEqual(spec["guided_decoding_backend"], "xgrammar")
         self.assertTrue(spec["enable_sleep_mode"])
@@ -120,10 +123,16 @@ class ServingSpecTests(unittest.TestCase):
         self.assertIn("--enable-lora", vllm_cmd)
         self.assertIn("--max-loras", vllm_cmd)
         self.assertIn("4", vllm_cmd)
+        self.assertIn("--max-model-len", vllm_cmd)
+        self.assertIn("4096", vllm_cmd)
+        self.assertIn("--enable-auto-tool-choice", vllm_cmd)
+        self.assertIn("--tool-call-parser", vllm_cmd)
+        self.assertIn("qwen3_coder", vllm_cmd)
         self.assertIn("--structured-outputs-config.backend", vllm_cmd)
         self.assertNotIn("--guided-decoding-backend", vllm_cmd)
         self.assertIn("xgrammar", vllm_cmd)
         self.assertIn("--quantization", vllm_cmd)
+        self.assertIn("fp8", vllm_cmd)
         self.assertIn("--host", vllm_cmd)
         self.assertIn("127.0.0.1", vllm_cmd)
         self.assertIn("--port", vllm_cmd)
@@ -180,6 +189,86 @@ class ServingSpecTests(unittest.TestCase):
                 (adapter / "adapter_config.json").write_text("{}", encoding="utf-8")
             discovered = modal_vllm._discover_lora_modules(artifacts_dir=artifacts, max_loras=2)
             self.assertEqual(len(discovered), 2)
+
+    def test_quantization_none_max_model_len_and_tool_call_parser(self) -> None:
+        import modal_vllm
+
+        # quantization="none" omits --quantization; fp8 and awq include it
+        cmd_none = modal_vllm.build_vllm_command(quantization="none")
+        self.assertNotIn("--quantization", cmd_none)
+        spec_none = modal_vllm.get_serving_spec(quantization="none")
+        self.assertEqual(spec_none["quantization"], "none")
+        self.assertNotIn("--quantization", spec_none["vllm_cmd"])
+
+        for quant in ("fp8", "awq"):
+            cmd_q = modal_vllm.build_vllm_command(quantization=quant)
+            q_idx = cmd_q.index("--quantization")
+            self.assertEqual(cmd_q[q_idx + 1], quant)
+
+        # max_model_len validation and env/param resolution
+        with self.assertRaises(ValueError):
+            modal_vllm.resolve_serving_config(max_model_len=0)
+        with self.assertRaises(ValueError):
+            modal_vllm.resolve_serving_config(max_model_len=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            with patch.dict(os.environ, {"MODAL_VLLM_MAX_MODEL_LEN": "not-an-int"}):
+                modal_vllm.resolve_serving_config()
+        with self.assertRaises(ValueError):
+            with patch.dict(os.environ, {"MODAL_VLLM_MAX_MODEL_LEN": "-512"}):
+                modal_vllm.resolve_serving_config()
+
+        with patch.dict(os.environ, {"MODAL_VLLM_MAX_MODEL_LEN": "8192"}):
+            cmd_len = modal_vllm.build_vllm_command()
+            len_idx = cmd_len.index("--max-model-len")
+            self.assertEqual(cmd_len[len_idx + 1], "8192")
+
+        # tool_call_parser env/param and "none" / empty disablement
+        with patch.dict(os.environ, {"MODAL_VLLM_TOOL_CALL_PARSER": "hermes"}):
+            cmd_hermes = modal_vllm.build_vllm_command()
+            self.assertIn("--enable-auto-tool-choice", cmd_hermes)
+            p_idx = cmd_hermes.index("--tool-call-parser")
+            self.assertEqual(cmd_hermes[p_idx + 1], "hermes")
+
+        for disabled in ("none", "NONE", "", "   "):
+            spec_no_tc = modal_vllm.get_serving_spec(tool_call_parser=disabled)
+            self.assertIsNone(spec_no_tc["tool_call_parser"])
+            self.assertFalse(spec_no_tc["enable_auto_tool_choice"])
+            self.assertNotIn("--enable-auto-tool-choice", spec_no_tc["vllm_cmd"])
+            self.assertNotIn("--tool-call-parser", spec_no_tc["vllm_cmd"])
+
+        # CLI dry-run supports --quantization none, --max-model-len, and --tool-call-parser
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(SERVING_DIR)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "modal_vllm",
+                "--dry-run",
+                "--quantization",
+                "none",
+                "--max-model-len",
+                "2048",
+                "--tool-call-parser",
+                "none",
+            ],
+            cwd=str(SERVING_DIR.parent),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        cli_spec = json.loads(proc.stdout)
+        self.assertEqual(cli_spec["quantization"], "none")
+        self.assertEqual(cli_spec["max_model_len"], 2048)
+        self.assertIsNone(cli_spec["tool_call_parser"])
+        self.assertNotIn("--quantization", cli_spec["vllm_cmd"])
+        self.assertIn("--max-model-len", cli_spec["vllm_cmd"])
+        self.assertIn("2048", cli_spec["vllm_cmd"])
+        self.assertNotIn("--enable-auto-tool-choice", cli_spec["vllm_cmd"])
+        self.assertNotIn("--tool-call-parser", cli_spec["vllm_cmd"])
 
     def test_modal_cls_registers_module_level_with_optional_secret(self) -> None:
         import modal_vllm
@@ -278,6 +367,7 @@ class ServingSpecTests(unittest.TestCase):
                 self.assertNotIn("<locals>", reloaded.VllmStudentServer.__qualname__)
 
                 self.assertIn("vllm>=0.12.0", captured_image["pkgs"])
+                self.assertIn("transformers>=5.2.0", captured_image["pkgs"])
                 self.assertEqual(captured_image["env"]["TORCHINDUCTOR_COMPILE_THREADS"], "1")
                 self.assertEqual(captured_cls_kwargs["gpu"], "L4")
                 self.assertEqual(captured_cls_kwargs["max_containers"], 1)
@@ -861,6 +951,14 @@ class ServingSpecTests(unittest.TestCase):
 
             # is_alive() checks proc is not None and poll() is None
             routes: dict[str, Any] = {}
+            event_handlers: dict[str, list[Any]] = {}
+            client_state: dict[str, int] = {
+                "inits": 0,
+                "aclose_calls": 0,
+                "post_calls": 0,
+                "stream_calls": 0,
+                "stream_exits": 0,
+            }
             fake_fastapi_mod = types.ModuleType("fastapi")
             fake_fastapi_resp = types.ModuleType("fastapi.responses")
 
@@ -874,14 +972,37 @@ class ServingSpecTests(unittest.TestCase):
                 def post(self, path: str):
                     return lambda fn: routes.setdefault(f"POST {path}", fn)
 
+                def add_event_handler(self, event: str, fn: Any) -> None:
+                    event_handlers.setdefault(event, []).append(fn)
+
+            class FakeBackgroundTask:
+                def __init__(self, func: Any, *args: Any, **kwargs: Any) -> None:
+                    self.func = func
+                    self.args = args
+                    self.kwargs = kwargs
+
+                async def __call__(self) -> None:
+                    res = self.func(*self.args, **self.kwargs)
+                    if hasattr(res, "__await__"):
+                        await res
+
             class FakeRespBase:
-                def __init__(self, *, content: Any = None, status_code: int = 200, media_type: str = "application/json") -> None:
+                def __init__(
+                    self,
+                    *,
+                    content: Any = None,
+                    status_code: int = 200,
+                    media_type: str = "application/json",
+                    background: Any = None,
+                ) -> None:
                     self.content = content
                     self.status_code = status_code
                     self.media_type = media_type
+                    self.background = background
 
             fake_fastapi_mod.FastAPI = FakeFastAPI  # type: ignore[attr-defined]
             fake_fastapi_mod.Request = object  # type: ignore[attr-defined]
+            fake_fastapi_mod.BackgroundTask = FakeBackgroundTask  # type: ignore[attr-defined]
             fake_fastapi_resp.JSONResponse = FakeRespBase  # type: ignore[attr-defined]
             fake_fastapi_resp.Response = FakeRespBase  # type: ignore[attr-defined]
             fake_fastapi_resp.StreamingResponse = lambda it, **kw: FakeRespBase(content=it, **kw)  # type: ignore[attr-defined]
@@ -912,11 +1033,12 @@ class ServingSpecTests(unittest.TestCase):
                     return FakeUpstreamResp()
 
                 async def __aexit__(self, *args: Any) -> None:
+                    client_state["stream_exits"] += 1
                     return None
 
             class FakeAsyncClient:
                 def __init__(self, **kw: Any) -> None:
-                    pass
+                    client_state["inits"] += 1
 
                 async def __aenter__(self):
                     return self
@@ -925,12 +1047,15 @@ class ServingSpecTests(unittest.TestCase):
                     return None
 
                 async def aclose(self) -> None:
+                    client_state["aclose_calls"] += 1
                     return None
 
                 def stream(self, *args: Any, **kwargs: Any):
+                    client_state["stream_calls"] += 1
                     return FakeStreamCtx()
 
                 async def post(self, *args: Any, **kwargs: Any):
+                    client_state["post_calls"] += 1
                     if upstream_mode["kind"] == "timeout":
                         raise FakeTimeoutException("read timeout")
                     if upstream_mode["kind"] == "http_err":
@@ -1005,6 +1130,37 @@ class ServingSpecTests(unittest.TestCase):
                     upstream_mode["kind"] = "ok"
                     r200 = asyncio.run(chat_fn(make_req(b'{"messages":[]}')))
                     self.assertEqual(r200.status_code, 200)
+
+                    # Pooled client reuse across multiple requests
+                    r200_second = asyncio.run(chat_fn(make_req(b'{"messages":[]}')))
+                    self.assertEqual(r200_second.status_code, 200)
+                    self.assertEqual(client_state["inits"], 1)
+                    self.assertGreaterEqual(client_state["post_calls"], 2)
+
+                    # Streaming: disconnect before iterating iter_sse closes stream once via background task
+                    client_state["stream_exits"] = 0
+                    r_sse_early_disc = asyncio.run(chat_fn(make_req(b'{"messages":[],"stream":true}')))
+                    self.assertEqual(r_sse_early_disc.status_code, 200)
+                    self.assertIsNotNone(r_sse_early_disc.background)
+                    asyncio.run(r_sse_early_disc.background())
+                    self.assertEqual(client_state["stream_exits"], 1)
+
+                    # Streaming: normal iteration + background task closes stream idempotently (once)
+                    r_sse_iter = asyncio.run(chat_fn(make_req(b'{"messages":[],"stream":true}')))
+                    async def _drain_and_bg() -> list[bytes]:
+                        chunks = [c async for c in r_sse_iter.content]
+                        await r_sse_iter.background()
+                        return chunks
+                    chunks = asyncio.run(_drain_and_bg())
+                    self.assertEqual(chunks, [b"data: {}\n\n"])
+                    self.assertEqual(client_state["stream_exits"], 2)
+                    self.assertEqual(client_state["inits"], 1)
+
+                    # FastAPI shutdown event closes pooled client
+                    self.assertEqual(len(event_handlers.get("shutdown", [])), 1)
+                    for shutdown_fn in event_handlers["shutdown"]:
+                        asyncio.run(shutdown_fn())
+                    self.assertEqual(client_state["aclose_calls"], 1)
         finally:
             if prev_modal is None:
                 sys.modules.pop("modal", None)
@@ -1012,6 +1168,219 @@ class ServingSpecTests(unittest.TestCase):
                 sys.modules["modal"] = prev_modal
             importlib.reload(modal_vllm)
 
+    def test_proxy_default_lora_and_disable_thinking_payload_rewrites(self) -> None:
+        import modal_vllm
+
+        routes: dict[str, Any] = {}
+        forwarded_payloads: list[dict[str, Any]] = []
+
+        fake_fastapi_mod = types.ModuleType("fastapi")
+        fake_fastapi_resp = types.ModuleType("fastapi.responses")
+
+        class FakeFastAPI:
+            def __init__(self, **kw: Any) -> None:
+                pass
+
+            def get(self, path: str):
+                return lambda fn: routes.setdefault(f"GET {path}", fn)
+
+            def post(self, path: str):
+                return lambda fn: routes.setdefault(f"POST {path}", fn)
+
+        class FakeRespBase:
+            def __init__(self, *, content: Any = None, status_code: int = 200, media_type: str = "application/json") -> None:
+                self.content = content
+                self.status_code = status_code
+                self.media_type = media_type
+
+        fake_fastapi_mod.FastAPI = FakeFastAPI  # type: ignore[attr-defined]
+        fake_fastapi_mod.Request = object  # type: ignore[attr-defined]
+        fake_fastapi_resp.JSONResponse = FakeRespBase  # type: ignore[attr-defined]
+        fake_fastapi_resp.Response = FakeRespBase  # type: ignore[attr-defined]
+        fake_fastapi_resp.StreamingResponse = lambda it, **kw: FakeRespBase(content=it, **kw)  # type: ignore[attr-defined]
+
+        class FakeHTTPError(Exception):
+            pass
+
+        class FakeTimeoutException(FakeHTTPError):
+            pass
+
+        class FakeUpstreamResp:
+            status_code = 200
+            content = b'{"ok":true}'
+            headers = {"content-type": "application/json"}
+
+            async def aiter_raw(self):
+                yield b"data: {}\n\n"
+
+        class FakeStreamCtx:
+            async def __aenter__(self):
+                return FakeUpstreamResp()
+
+            async def __aexit__(self, *args: Any) -> None:
+                return None
+
+        class FakeAsyncClient:
+            def __init__(self, **kw: Any) -> None:
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args: Any) -> None:
+                return None
+
+            async def aclose(self) -> None:
+                return None
+
+            def stream(self, method: str, url: str, **kwargs: Any):
+                forwarded_payloads.append(kwargs["json"])
+                return FakeStreamCtx()
+
+            async def post(self, url: str, **kwargs: Any):
+                forwarded_payloads.append(kwargs["json"])
+                return FakeUpstreamResp()
+
+        fake_httpx = types.ModuleType("httpx")
+        fake_httpx.AsyncClient = FakeAsyncClient  # type: ignore[attr-defined]
+        fake_httpx.Timeout = lambda *a, **kw: kw  # type: ignore[attr-defined]
+        fake_httpx.HTTPError = FakeHTTPError  # type: ignore[attr-defined]
+        fake_httpx.TimeoutException = FakeTimeoutException  # type: ignore[attr-defined]
+
+        def make_req(payload: dict[str, Any]):
+            raw = json.dumps(payload).encode("utf-8")
+
+            async def _stream():
+                yield raw
+
+            return types.SimpleNamespace(headers={"authorization": "Bearer tok-ok"}, stream=_stream)
+
+        with patch.dict(
+            sys.modules,
+            {
+                "fastapi": fake_fastapi_mod,
+                "fastapi.responses": fake_fastapi_resp,
+                "httpx": fake_httpx,
+            },
+        ):
+            modal_vllm.create_fastapi_app("Qwen/Qwen3.5-4B")
+            chat_fn = routes["POST /v1/chat/completions"]
+
+            with patch.dict(os.environ, {"MODAL_VLLM_AUTH_TOKEN": "tok-ok"}, clear=False):
+                os.environ.pop("MODAL_VLLM_DEFAULT_LORA", None)
+                os.environ.pop("MODAL_VLLM_DISABLE_THINKING", None)
+
+                # Default: no default LoRA -> base model; thinking disabled by default
+                asyncio.run(chat_fn(make_req({"model": "default", "messages": []})))
+                self.assertEqual(forwarded_payloads[-1]["model"], "Qwen/Qwen3.5-4B")
+                self.assertEqual(
+                    forwarded_payloads[-1]["chat_template_kwargs"],
+                    {"enable_thinking": False},
+                )
+
+                # Explicit LoRA and explicit chat_template_kwargs are preserved
+                asyncio.run(
+                    chat_fn(
+                        make_req(
+                            {
+                                "model": "explicit-lora",
+                                "messages": [],
+                                "chat_template_kwargs": {"enable_thinking": True},
+                            }
+                        )
+                    )
+                )
+                self.assertEqual(forwarded_payloads[-1]["model"], "explicit-lora")
+                self.assertEqual(
+                    forwarded_payloads[-1]["chat_template_kwargs"],
+                    {"enable_thinking": True},
+                )
+
+            # MODAL_VLLM_DEFAULT_LORA overrides default/empty/missing model, preserves explicit
+            with patch.dict(
+                os.environ,
+                {
+                    "MODAL_VLLM_AUTH_TOKEN": "tok-ok",
+                    "MODAL_VLLM_DEFAULT_LORA": "qwen35-vn-v1",
+                    "MODAL_VLLM_DISABLE_THINKING": "false",
+                },
+            ):
+                for req_payload in (
+                    {"model": "default", "messages": []},
+                    {"model": "", "messages": []},
+                    {"messages": []},
+                    {"model": "default", "messages": [], "stream": True},
+                ):
+                    asyncio.run(chat_fn(make_req(req_payload)))
+                    self.assertEqual(forwarded_payloads[-1]["model"], "qwen35-vn-v1")
+                    self.assertNotIn("chat_template_kwargs", forwarded_payloads[-1])
+
+                asyncio.run(chat_fn(make_req({"model": "other-lora", "messages": []})))
+                self.assertEqual(forwarded_payloads[-1]["model"], "other-lora")
+
+            # When available_loras is provided and does not include MODAL_VLLM_DEFAULT_LORA, fallback to served_model
+            routes.clear()
+            modal_vllm.create_fastapi_app(
+                "Qwen/Qwen3.5-4B",
+                available_loras=("loaded-lora-a",),
+            )
+            scoped_chat_fn = routes["POST /v1/chat/completions"]
+            with patch.dict(
+                os.environ,
+                {
+                    "MODAL_VLLM_AUTH_TOKEN": "tok-ok",
+                    "MODAL_VLLM_DEFAULT_LORA": "missing-lora",
+                },
+            ):
+                asyncio.run(scoped_chat_fn(make_req({"model": "default", "messages": []})))
+                self.assertEqual(forwarded_payloads[-1]["model"], "Qwen/Qwen3.5-4B")
+
+            with patch.dict(
+                os.environ,
+                {
+                    "MODAL_VLLM_AUTH_TOKEN": "tok-ok",
+                    "MODAL_VLLM_DEFAULT_LORA": "loaded-lora-a",
+                },
+            ):
+                asyncio.run(scoped_chat_fn(make_req({"model": "default", "messages": []})))
+                self.assertEqual(forwarded_payloads[-1]["model"], "loaded-lora-a")
+
+    def test_discover_lora_modules_filters_mismatched_base_model(self) -> None:
+        import modal_vllm
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, base in (
+                ("mistral-7b-cf-byo-lora", "mistralai/Mistral-7B-Instruct-v0.2"),
+                ("qwen35-4b-bf16-dpo", "Qwen/Qwen3.5-4B"),
+            ):
+                final_dir = root / name / "final"
+                final_dir.mkdir(parents=True, exist_ok=True)
+                (final_dir / "adapter_config.json").write_text(
+                    json.dumps({"base_model_name_or_path": base}),
+                    encoding="utf-8",
+                )
+            bad_dir = root / "corrupt-lora" / "final"
+            bad_dir.mkdir(parents=True, exist_ok=True)
+            (bad_dir / "adapter_config.json").write_text("{not-json", encoding="utf-8")
+
+            non_dict_dir = root / "nondict-lora" / "final"
+            non_dict_dir.mkdir(parents=True, exist_ok=True)
+            (non_dict_dir / "adapter_config.json").write_text('["not-a-dict"]', encoding="utf-8")
+
+            missing_base_dir = root / "missing-base-lora" / "final"
+            missing_base_dir.mkdir(parents=True, exist_ok=True)
+            (missing_base_dir / "adapter_config.json").write_text('{"r": 16}', encoding="utf-8")
+
+            discovered = modal_vllm._discover_lora_modules(
+                artifacts_dir=root,
+                max_loras=4,
+                base_model="Qwen/Qwen3.5-4B",
+            )
+            self.assertEqual(
+                discovered,
+                [f"qwen35-4b-bf16-dpo={root / 'qwen35-4b-bf16-dpo' / 'final'}"],
+            )
 
 
 if __name__ == "__main__":

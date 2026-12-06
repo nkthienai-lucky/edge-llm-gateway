@@ -13,11 +13,13 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 import unicodedata
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from gw_train._seed_bank import generate_bilingual_seeds
 from gw_train.common import (
     DEFAULT_SIMILARITY_THRESHOLD,
     extract_prompt_text,
@@ -261,6 +263,8 @@ def call_teacher_chat_completions(
     tools: Sequence[Mapping[str, Any]] | None = None,
     api_key: str | None = None,
     timeout_s: float = 60.0,
+    max_retries: int = 4,
+    retry_backoff_s: float = 1.0,
 ) -> dict[str, Any]:
     """Call an OpenAI-compatible Teacher /chat/completions endpoint via safe_http_post_json."""
     endpoint = build_chat_completions_url(teacher_url)
@@ -287,6 +291,8 @@ def call_teacher_chat_completions(
         payload,
         api_key=api_key,
         timeout_s=timeout_s,
+        max_retries=max_retries,
+        retry_backoff_s=retry_backoff_s,
     )
 
 
@@ -333,6 +339,33 @@ def _synthesize_rejected_candidate(seed: Mapping[str, Any], chosen_text: str) ->
     return "{", "truncated_json"
 
 
+def _check_vietnamese_diacritics_preserved(
+    seed: Mapping[str, Any],
+    candidate: Any,
+    expected: Any,
+) -> tuple[bool, str | None]:
+    prompt_text = extract_prompt_text(seed)
+    if has_vietnamese_diacritics(prompt_text) and not seed.get("should_abstain"):
+        # If the prompt uses Vietnamese text and the JSON has string values from it,
+        # reject candidates that lost all diacritics on non-trivial responses.
+        if isinstance(candidate, Mapping):
+            str_vals = [v for v in candidate.values() if isinstance(v, str) and len(v) > 6]
+            if any(" " in s for s in str_vals) and not any(
+                has_vietnamese_diacritics(s) for s in str_vals
+            ):
+                # Only flag if expected (when available) has diacritics.
+                if isinstance(expected, str):
+                    try:
+                        expected = json.loads(expected)
+                    except json.JSONDecodeError:
+                        expected = None
+                if isinstance(expected, Mapping) and any(
+                    isinstance(v, str) and has_vietnamese_diacritics(v) for v in expected.values()
+                ):
+                    return False, "stripped Vietnamese diacritics"
+    return True, None
+
+
 def _validate_seed_output(seed: Mapping[str, Any], raw_text: str) -> tuple[bool, str | None]:
     task_type = str(seed.get("task_type") or "json_extract")
     should_abstain = bool(seed.get("should_abstain", False))
@@ -360,8 +393,11 @@ def _validate_seed_output(seed: Mapping[str, Any], raw_text: str) -> tuple[bool,
     except json.JSONDecodeError as exc:
         return False, f"invalid JSON: {exc}"
 
-    if not should_abstain and isinstance(parsed, Mapping) and len(parsed) == 0:
-        return False, "empty JSON object '{}' is invalid when should_abstain is false"
+    if not should_abstain and isinstance(parsed, Mapping):
+        if len(parsed) == 0:
+            return False, "empty JSON object '{}' is invalid when should_abstain is false"
+        if parsed.get("abstain") is True:
+            return False, "unexpected_abstain"
 
     if task_type == "tool_call":
         tcs = parsed.get("tool_calls") if isinstance(parsed, Mapping) else None
@@ -389,7 +425,15 @@ def _validate_seed_output(seed: Mapping[str, Any], raw_text: str) -> tuple[bool,
                 params = func.get("parameters")
                 if isinstance(params, Mapping):
                     err = validate_json_against_schema_reason(args, params)
-                    return (err is None), err
+                    if err is not None:
+                        return False, err
+                    expected_tc = seed.get("expected_tool_call")
+                    expected_args = (
+                        expected_tc.get("arguments")
+                        if isinstance(expected_tc, Mapping)
+                        else None
+                    )
+                    return _check_vietnamese_diacritics_preserved(seed, args, expected_args)
         return False, f"unknown tool '{fn_name}'"
 
     schema = seed.get("json_schema")
@@ -398,23 +442,14 @@ def _validate_seed_output(seed: Mapping[str, Any], raw_text: str) -> tuple[bool,
         if err is not None:
             return False, err
 
-    prompt_text = extract_prompt_text(seed)
-    if has_vietnamese_diacritics(prompt_text) and not seed.get("should_abstain"):
-        # If the prompt uses Vietnamese text and the JSON has string values from it,
-        # reject candidates that lost all diacritics on non-trivial responses.
-        if isinstance(parsed, Mapping):
-            str_vals = [v for v in parsed.values() if isinstance(v, str) and len(v) > 6]
-            if any(" " in s for s in str_vals) and not any(
-                has_vietnamese_diacritics(s) for s in str_vals
-            ):
-                # Only flag if expected_json (when available) has diacritics.
-                exp = seed.get("expected_json")
-                if isinstance(exp, Mapping) and any(
-                    isinstance(v, str) and has_vietnamese_diacritics(v) for v in exp.values()
-                ):
-                    return False, "stripped Vietnamese diacritics"
+    if should_abstain:
+        if not isinstance(parsed, Mapping) or not (
+            parsed.get("abstain") is True
+            or (isinstance(parsed.get("missing_fields"), list) and len(parsed["missing_fields"]) > 0)
+        ):
+            return False, "expected abstention (abstain=true or non-empty missing_fields)"
 
-    return True, None
+    return _check_vietnamese_diacritics_preserved(seed, parsed, seed.get("expected_json"))
 
 
 def _extract_teacher_text(response: Mapping[str, Any]) -> str:
@@ -441,9 +476,65 @@ def _extract_teacher_text(response: Mapping[str, Any]) -> str:
                 normalized.append({"name": func.get("name"), "arguments": raw_args})
         return json.dumps({"tool_calls": normalized}, ensure_ascii=False)
     content = msg.get("content")
+    if content is None and isinstance(tool_calls, list) and len(tool_calls) == 0:
+        return ""
     if not isinstance(content, str):
         raise RuntimeError("Teacher response missing string content or tool_calls")
     return content.strip()
+
+
+def _build_sft_assistant_message(
+    seed: Mapping[str, Any],
+    chosen_text: str,
+    sample_id: str,
+) -> dict[str, Any]:
+    """Build SFT assistant message, using OpenAI ``tool_calls`` format for tool invocations."""
+    task_type = str(seed.get("task_type") or "json_extract")
+    if task_type == "tool_call" and not seed.get("should_abstain"):
+        try:
+            parsed = json.loads(chosen_text)
+        except json.JSONDecodeError:
+            parsed = None
+        raw_tcs = parsed.get("tool_calls") if isinstance(parsed, Mapping) else None
+        if isinstance(raw_tcs, list) and raw_tcs:
+            openai_tool_calls: list[dict[str, Any]] = []
+            for idx, tc in enumerate(raw_tcs):
+                if not isinstance(tc, Mapping):
+                    continue
+                fn_name = tc.get("name") or (
+                    tc.get("function", {}).get("name")
+                    if isinstance(tc.get("function"), Mapping)
+                    else None
+                )
+                raw_args = tc.get("arguments")
+                if raw_args is None and isinstance(tc.get("function"), Mapping):
+                    raw_args = tc["function"].get("arguments")
+                if isinstance(raw_args, str):
+                    args_str = raw_args
+                else:
+                    args_str = json.dumps(
+                        raw_args if raw_args is not None else {},
+                        ensure_ascii=False,
+                    )
+                if isinstance(fn_name, str) and fn_name:
+                    call_id = f"call_{sample_id}" if len(raw_tcs) == 1 else f"call_{sample_id}_{idx}"
+                    openai_tool_calls.append(
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {
+                                "name": fn_name,
+                                "arguments": args_str,
+                            },
+                        }
+                    )
+            if openai_tool_calls:
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": openai_tool_calls,
+                }
+    return {"role": "assistant", "content": chosen_text}
 
 
 def synthesize_datasets(
@@ -451,10 +542,13 @@ def synthesize_datasets(
     held_out_path: Path | str,
     out_dir: Path | str,
     seeds_path: Path | str | None = None,
+    generate_seeds: int | None = None,
     teacher_url: str = DEFAULT_TEACHER_URL,
     teacher_model: str = DEFAULT_TEACHER_MODEL,
     api_key: str | None = None,
     limit: int | None = None,
+    delay_ms: int = 0,
+    max_retries: int = 4,
     dry_run: bool = False,
     similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
 ) -> dict[str, Any]:
@@ -462,10 +556,21 @@ def synthesize_datasets(
     if limit is not None:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise ValueError(f"limit must be a positive integer, got {limit!r}")
+    if seeds_path is not None and generate_seeds is not None:
+        raise ValueError("Cannot specify both seeds_path and generate_seeds")
+    if isinstance(delay_ms, bool) or not isinstance(delay_ms, int) or delay_ms < 0:
+        raise ValueError(f"delay_ms must be a non-negative integer, got {delay_ms!r}")
+    if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+        raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}")
     if not dry_run:
         validate_http_post_url(build_chat_completions_url(teacher_url), allow_loopback_http=True)
 
-    seeds = load_jsonl(seeds_path) if seeds_path is not None else [dict(r) for r in OFFLINE_SYNTH_FIXTURES]
+    if generate_seeds is not None:
+        seeds = generate_bilingual_seeds(generate_seeds)
+    elif seeds_path is not None:
+        seeds = load_jsonl(seeds_path)
+    else:
+        seeds = [dict(r) for r in OFFLINE_SYNTH_FIXTURES]
     if limit is not None:
         seeds = seeds[:limit]
 
@@ -481,6 +586,7 @@ def synthesize_datasets(
     raw_dpo: list[dict[str, Any]] = []
     repair_attempts = 0
     teacher_failures = 0
+    made_live_call = False
 
     for seed in seeds:
         base_messages = [dict(m) for m in (seed.get("messages") or [])]
@@ -497,6 +603,9 @@ def synthesize_datasets(
         else:
             schema = seed.get("json_schema") if isinstance(seed.get("json_schema"), Mapping) else None
             tools = seed.get("tools") if isinstance(seed.get("tools"), list) else None
+            if made_live_call and delay_ms > 0:
+                time.sleep(delay_ms / 1000.0)
+            made_live_call = True
             try:
                 resp1 = call_teacher_chat_completions(
                     teacher_url,
@@ -505,6 +614,7 @@ def synthesize_datasets(
                     json_schema=schema,
                     tools=tools,
                     api_key=api_key,
+                    max_retries=max_retries,
                 )
                 cand1 = _extract_teacher_text(resp1)
             except (RuntimeError, ValueError, json.JSONDecodeError):
@@ -517,6 +627,8 @@ def synthesize_datasets(
                 rejected_text, reject_reason = _synthesize_rejected_candidate(seed, chosen_text)
             else:
                 repair_attempts += 1
+                if delay_ms > 0:
+                    time.sleep(delay_ms / 1000.0)
                 repair_messages = base_messages + [
                     {"role": "assistant", "content": cand1},
                     {
@@ -535,6 +647,7 @@ def synthesize_datasets(
                         json_schema=schema,
                         tools=tools,
                         api_key=api_key,
+                        max_retries=max_retries,
                     )
                     cand2 = _extract_teacher_text(resp2)
                 except (RuntimeError, ValueError, json.JSONDecodeError):
@@ -551,11 +664,12 @@ def synthesize_datasets(
             source_tag = "teacher_synth"
 
         sample_id = str(seed.get("id") or f"synth-{len(raw_sft) + 1:04d}")
+        assistant_msg = _build_sft_assistant_message(seed, chosen_text, sample_id)
         raw_sft.append(
             {
                 "id": sample_id,
                 "task_type": seed.get("task_type", "json_extract"),
-                "messages": base_messages + [{"role": "assistant", "content": chosen_text}],
+                "messages": base_messages + [assistant_msg],
                 "json_schema": seed.get("json_schema"),
                 "tools": seed.get("tools"),
                 "should_abstain": bool(seed.get("should_abstain", False)),
@@ -624,9 +738,22 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--api-key", default=None)
     parser.add_argument("--seeds", default=None, help="Optional JSONL seed file (e.g. eval/dev.jsonl)")
+    parser.add_argument(
+        "--generate-seeds",
+        type=int,
+        default=None,
+        help="Generate N deterministic bilingual VN/EN seeds across 7 domains",
+    )
     parser.add_argument("--held-out", default="eval/held_out.jsonl")
     parser.add_argument("--out-dir", default="training/data")
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument(
+        "--delay-ms",
+        type=int,
+        default=0,
+        help="Delay in milliseconds between live Teacher requests",
+    )
+    parser.add_argument("--max-retries", type=int, default=4)
     parser.add_argument("--similarity-threshold", type=float, default=DEFAULT_SIMILARITY_THRESHOLD)
     parser.add_argument("--dry-run", action="store_true")
     return parser
@@ -638,10 +765,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         held_out_path=args.held_out,
         out_dir=args.out_dir,
         seeds_path=args.seeds,
+        generate_seeds=args.generate_seeds,
         teacher_url=args.teacher_url,
         teacher_model=args.teacher_model,
         api_key=args.api_key,
         limit=args.limit,
+        delay_ms=args.delay_ms,
+        max_retries=args.max_retries,
         dry_run=args.dry_run,
         similarity_threshold=args.similarity_threshold,
     )

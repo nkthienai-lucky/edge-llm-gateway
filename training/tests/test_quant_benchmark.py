@@ -808,6 +808,104 @@ class QuantBenchmarkTests(unittest.TestCase):
             srv.server_close()
             t.join(timeout=2)
 
+    def test_extra_body_json_cli_forwards_chat_template_kwargs_and_validates(self) -> None:
+        from gw_train.quant_benchmark import main as qb_main
+
+        rows = load_jsonl(HELD_OUT_PATH)[:2]
+        seen_bodies: list[dict[str, Any]] = []
+        resp_by_prompt = {
+            next(m["content"] for m in r["messages"] if m["role"] == "user"): _oracle_openai_response(r)
+            for r in rows
+        }
+
+        class CaptureHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                req_json = json.loads(self.rfile.read(length).decode("utf-8"))
+                seen_bodies.append(req_json)
+                user_text = next(
+                    (m["content"] for m in req_json.get("messages", []) if m.get("role") == "user"),
+                    "",
+                )
+                payload = resp_by_prompt[user_text]
+                encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), CaptureHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_port}/v1"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = qb_main(
+                    [
+                        "--held-out",
+                        str(HELD_OUT_PATH),
+                        "--baseline",
+                        str(BASELINE_PATH),
+                        "--endpoint",
+                        url,
+                        "--model",
+                        "Qwen/Qwen3.5-4B",
+                        "--variants",
+                        "fp16",
+                        "--limit",
+                        "2",
+                        "--extra-body-json",
+                        '{"chat_template_kwargs":{"enable_thinking":false}}',
+                        "--format",
+                        "json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(seen_bodies), 2)
+            for body in seen_bodies:
+                self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
+
+            # Also merges cleanly with --targets-json
+            with tempfile.TemporaryDirectory() as tmpdir:
+                cfg_path = Path(tmpdir) / "targets.json"
+                cfg_path.write_text(
+                    json.dumps([{"variant": "fp16", "endpoint_url": url, "model": "qwen35-4b"}]),
+                    encoding="utf-8",
+                )
+                seen_bodies.clear()
+                buf2 = io.StringIO()
+                with contextlib.redirect_stdout(buf2):
+                    rc2 = qb_main(
+                        [
+                            "--held-out",
+                            str(HELD_OUT_PATH),
+                            "--targets-json",
+                            str(cfg_path),
+                            "--limit",
+                            "1",
+                            "--extra-body-json",
+                            '{"chat_template_kwargs":{"enable_thinking":false}}',
+                            "--format",
+                            "json",
+                        ]
+                    )
+                self.assertEqual(rc2, 0)
+                self.assertEqual(seen_bodies[0]["chat_template_kwargs"], {"enable_thinking": False})
+
+            # Rejects malformed or non-object --extra-body-json
+            for bad_extra in ('["not-an-object"]', "{not-json"):
+                with self.assertRaises(ValueError):
+                    qb_main(["--dry-run", "--held-out", str(HELD_OUT_PATH), "--extra-body-json", bad_extra])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
+
 
 
 if __name__ == "__main__":

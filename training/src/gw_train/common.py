@@ -9,6 +9,7 @@ import json
 import math
 import re
 import struct
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -20,6 +21,9 @@ from typing import Any
 MAX_SCHEMA_DEPTH = 16
 DEFAULT_SIMILARITY_THRESHOLD = 0.85
 DEFAULT_MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024
+DEFAULT_HTTP_USER_AGENT = "edge-llm-gateway-train/0.1"
+_TRANSIENT_HTTP_STATUS_CODES = frozenset({429, 502, 503, 504})
+_MAX_RETRY_DELAY_S = 60.0
 
 CF_BYO_LORA_MODEL_TYPES = frozenset({"mistral", "gemma", "gemma2", "llama"})
 CF_BYO_LORA_MAX_RANK = 32
@@ -805,6 +809,22 @@ def validate_http_post_url(url: str, *, allow_loopback_http: bool = True) -> str
     return raw
 
 
+def _compute_retry_delay_s(
+    attempt: int,
+    retry_backoff_s: float,
+    retry_after_raw: str | None = None,
+) -> float:
+    """Compute bounded retry delay, honoring numeric Retry-After when provided."""
+    if isinstance(retry_after_raw, str) and retry_after_raw.strip():
+        try:
+            parsed = float(retry_after_raw.strip())
+        except ValueError:
+            parsed = float("nan")
+        if math.isfinite(parsed) and parsed >= 0.0:
+            return min(parsed, _MAX_RETRY_DELAY_S)
+    return min(float(retry_backoff_s) * (2**attempt), _MAX_RETRY_DELAY_S)
+
+
 def safe_http_post_json(
     url: str,
     payload: Mapping[str, Any],
@@ -813,8 +833,11 @@ def safe_http_post_json(
     timeout_s: float = 30.0,
     max_response_bytes: int = DEFAULT_MAX_HTTP_RESPONSE_BYTES,
     allow_loopback_http: bool = True,
+    extra_headers: Mapping[str, str] | None = None,
+    max_retries: int = 0,
+    retry_backoff_s: float = 1.0,
 ) -> dict[str, Any]:
-    """POST JSON safely with redirect blocking, size cap, loopback-only http, and clean HTTPError closing."""
+    """POST JSON safely with redirect blocking, size cap, User-Agent, and optional transient retries."""
     target_url = validate_http_post_url(url, allow_loopback_http=allow_loopback_http)
 
     if (
@@ -830,35 +853,66 @@ def safe_http_post_json(
             f"max_response_bytes must be a positive integer, got {max_response_bytes!r}"
         )
 
+    if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+        raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}")
+
+    if (
+        isinstance(retry_backoff_s, bool)
+        or not isinstance(retry_backoff_s, (int, float))
+        or not math.isfinite(float(retry_backoff_s))
+        or float(retry_backoff_s) < 0.0
+    ):
+        raise ValueError(f"retry_backoff_s must be a finite number >= 0, got {retry_backoff_s!r}")
+
     body = json.dumps(dict(payload), ensure_ascii=False).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
+    headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "User-Agent": DEFAULT_HTTP_USER_AGENT,
+    }
+    if extra_headers:
+        for k, v in extra_headers.items():
+            headers[str(k)] = str(v)
     if api_key and api_key.strip():
         headers["Authorization"] = f"Bearer {api_key.strip()}"
 
-    req = urllib.request.Request(target_url, data=body, headers=headers, method="POST")
     opener = urllib.request.build_opener(_NoRedirectHandler())
+    raw_text = ""
 
-    try:
-        with opener.open(req, timeout=float(timeout_s)) as resp:
-            raw_bytes = resp.read(max_response_bytes + 1)
-        if len(raw_bytes) > max_response_bytes:
-            raise RuntimeError(
-                f"HTTP response from {target_url} exceeded max_response_bytes ({max_response_bytes})"
-            )
-        raw_text = raw_bytes.decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        with exc:
-            err_bytes = exc.read(max_response_bytes + 1)
-            err_body = err_bytes[:max_response_bytes].decode("utf-8", errors="replace")
-        raise RuntimeError(f"HTTP {exc.code} from {target_url}: {err_body}") from exc
-    except (
-        urllib.error.URLError,
-        TimeoutError,
-        http.client.HTTPException,
-        UnicodeDecodeError,
-        OSError,
-    ) as exc:
-        raise RuntimeError(f"HTTP request to {target_url} failed: {exc}") from exc
+    for attempt in range(max_retries + 1):
+        req = urllib.request.Request(target_url, data=body, headers=headers, method="POST")
+        try:
+            with opener.open(req, timeout=float(timeout_s)) as resp:
+                raw_bytes = resp.read(max_response_bytes + 1)
+            if len(raw_bytes) > max_response_bytes:
+                raise RuntimeError(
+                    f"HTTP response from {target_url} exceeded max_response_bytes ({max_response_bytes})"
+                )
+            raw_text = raw_bytes.decode("utf-8")
+            break
+        except urllib.error.HTTPError as exc:
+            with exc:
+                retry_after_raw = exc.headers.get("Retry-After") if exc.headers else None
+                err_bytes = exc.read(max_response_bytes + 1)
+                err_body = err_bytes[:max_response_bytes].decode("utf-8", errors="replace")
+            if exc.code in _TRANSIENT_HTTP_STATUS_CODES and attempt < max_retries:
+                delay_s = _compute_retry_delay_s(attempt, float(retry_backoff_s), retry_after_raw)
+                if delay_s > 0.0:
+                    time.sleep(delay_s)
+                continue
+            raise RuntimeError(f"HTTP {exc.code} from {target_url}: {err_body}") from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            if attempt < max_retries:
+                delay_s = _compute_retry_delay_s(attempt, float(retry_backoff_s))
+                if delay_s > 0.0:
+                    time.sleep(delay_s)
+                continue
+            raise RuntimeError(f"HTTP request to {target_url} failed: {exc}") from exc
+        except (
+            http.client.HTTPException,
+            UnicodeDecodeError,
+            OSError,
+        ) as exc:
+            raise RuntimeError(f"HTTP request to {target_url} failed: {exc}") from exc
 
     parsed = json.loads(raw_text)
     if not isinstance(parsed, dict):
@@ -928,6 +982,115 @@ def extract_sft_messages(
             raise ValueError("SFT record is missing a non-empty assistant turn")
 
     return messages
+
+
+def _parse_tool_arguments_dict(raw_args: Any) -> dict[str, Any]:
+    """Coerce OpenAI JSON-string tool arguments into a mapping for Jinja chat templates."""
+    if isinstance(raw_args, Mapping):
+        return dict(raw_args)
+    if isinstance(raw_args, str):
+        text = raw_args.strip()
+        if not text:
+            return {}
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, Mapping):
+                return dict(parsed)
+        except json.JSONDecodeError:
+            pass
+        return {"_raw": raw_args}
+    return {}
+
+
+def _normalize_messages_for_chat_template(messages: Any) -> Any:
+    """Return a copy of chat messages with mapping ``tool_calls[].function.arguments``.
+
+    Qwen3.5 Jinja templates iterate ``tool_call.arguments|items``, which raises
+    ``TypeError: Can only get item pairs from a mapping`` if OpenAI JSON-string
+    arguments are passed verbatim.
+    """
+    if not isinstance(messages, Sequence) or isinstance(messages, (str, bytes)):
+        return messages
+
+    normalized: list[Any] = []
+    for msg in messages:
+        if not isinstance(msg, Mapping):
+            normalized.append(msg)
+            continue
+        msg_copy = dict(msg)
+        raw_tcs = msg_copy.get("tool_calls")
+        if isinstance(raw_tcs, Sequence) and not isinstance(raw_tcs, (str, bytes)):
+            tcs_copy: list[Any] = []
+            for tc in raw_tcs:
+                if not isinstance(tc, Mapping):
+                    tcs_copy.append(tc)
+                    continue
+                tc_copy = dict(tc)
+                fn = tc_copy.get("function")
+                if isinstance(fn, Mapping):
+                    fn_copy = dict(fn)
+                    if "arguments" in fn_copy:
+                        fn_copy["arguments"] = _parse_tool_arguments_dict(fn_copy.get("arguments"))
+                    tc_copy["function"] = fn_copy
+                elif "arguments" in tc_copy:
+                    tc_copy["arguments"] = _parse_tool_arguments_dict(tc_copy.get("arguments"))
+                tcs_copy.append(tc_copy)
+            msg_copy["tool_calls"] = tcs_copy
+        normalized.append(msg_copy)
+    return normalized
+
+
+def apply_chat_template_no_thinking(
+    tokenizer: Any,
+    messages: Any,
+    *,
+    tokenize: bool = False,
+    add_generation_prompt: bool = False,
+    tools: Sequence[Mapping[str, Any]] | None = None,
+) -> Any:
+    """Render chat messages while disabling Qwen3.5 thinking mode when supported."""
+    normalized_messages = _normalize_messages_for_chat_template(messages)
+    kwargs: dict[str, Any] = {
+        "tokenize": tokenize,
+        "add_generation_prompt": add_generation_prompt,
+    }
+    try:
+        params = inspect.signature(tokenizer.apply_chat_template).parameters
+        accepts_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        accepts_thinking = "enable_thinking" in params or accepts_var_kw
+        accepts_tools = "tools" in params or accepts_var_kw
+    except (TypeError, ValueError):
+        accepts_thinking = True
+        accepts_tools = bool(tools)
+
+    if tools and accepts_tools:
+        kwargs["tools"] = [dict(t) for t in tools]
+    if accepts_thinking:
+        kwargs["enable_thinking"] = False
+
+    def _is_kwarg_type_error(exc: TypeError) -> bool:
+        msg = str(exc).lower()
+        return (
+            "unexpected" in msg
+            or "keyword argument" in msg
+            or "multiple values" in msg
+        )
+
+    try:
+        return tokenizer.apply_chat_template(normalized_messages, **kwargs)
+    except TypeError as exc:
+        if not _is_kwarg_type_error(exc) or "enable_thinking" not in kwargs:
+            raise
+        kwargs.pop("enable_thinking", None)
+        try:
+            return tokenizer.apply_chat_template(normalized_messages, **kwargs)
+        except TypeError as exc2:
+            if not _is_kwarg_type_error(exc2) or "tools" not in kwargs:
+                raise
+            kwargs.pop("tools", None)
+            return tokenizer.apply_chat_template(normalized_messages, **kwargs)
 
 
 def build_sft_config(sft_config_cls: Any, *, max_seq_length: int, **kwargs: Any) -> Any:

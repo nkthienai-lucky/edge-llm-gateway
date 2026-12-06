@@ -1406,6 +1406,8 @@ async fn fetch_eval_row(
     let Ok(resp) = client
         .post(target)
         .bearer_auth(api_key)
+        .header("x-gw-cache", "bypass")
+        .header("cache-control", "no-store")
         .json(payload)
         .send()
         .await

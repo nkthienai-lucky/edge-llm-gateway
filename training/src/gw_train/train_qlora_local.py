@@ -20,6 +20,7 @@ from typing import Any
 
 from gw_train.common import (
     DEFAULT_SIMILARITY_THRESHOLD,
+    apply_chat_template_no_thinking,
     build_sft_config,
     extract_sft_messages,
     filter_training_leakage,
@@ -194,10 +195,16 @@ def _run_gpu_qlora_training(
     formatted_rows = []
     for row in clean_rows:
         messages = extract_sft_messages(row, require_assistant=True)
+        raw_tools = row.get("tools")
+        tools = [dict(t) for t in raw_tools] if isinstance(raw_tools, list) and raw_tools else None
         formatted_rows.append(
             {
-                "text": tokenizer.apply_chat_template(
-                    messages, tokenize=False, add_generation_prompt=False
+                "text": apply_chat_template_no_thinking(
+                    tokenizer,
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=False,
+                    tools=tools,
                 )
             }
         )

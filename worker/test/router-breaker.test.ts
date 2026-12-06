@@ -6,7 +6,11 @@ import {
   recordProviderOutcome,
 } from "../src/circuit-breaker";
 import { GatewayError } from "../src/errors";
-import { resolveRoutingContext, selectCandidates } from "../src/router";
+import {
+  defaultModelForProvider,
+  resolveRoutingContext,
+  selectCandidates,
+} from "../src/router";
 import type {
   AuthContext,
   ChatCompletionRequest,
@@ -709,6 +713,79 @@ describe("Task 4: Smart Router, Precedence Matrix, Filters & Circuit Breaker", (
         "gemini",
       ]);
       expect(distilled[1].model).toBe("default");
+    });
+
+    it("uses MODAL_VLLM_LORA_NAME when set and falls back to default when unset across auto:distilled and auto:quota", () => {
+      const req = new Request("https://gw.test/v1/chat/completions", {
+        method: "POST",
+      });
+      const unsetEnv = makeEnv({
+        MODAL_VLLM_BASE_URL: "https://modal.example.com",
+        MODAL_VLLM_LORA_NAME: undefined,
+      });
+      const blankEnv = makeEnv({
+        MODAL_VLLM_BASE_URL: "https://modal.example.com",
+        MODAL_VLLM_LORA_NAME: "   ",
+      });
+      const loraEnv = makeEnv({
+        MODAL_VLLM_BASE_URL: "https://modal.example.com",
+        MODAL_VLLM_LORA_NAME: " qwen35-4b-bf16-dpo ",
+      });
+      const health = makeHealthMap(
+        {
+          groq: { daily_requests: 10 },
+          gemini: { daily_requests: 10 },
+          mistral: { daily_requests: 10 },
+          sambanova: { daily_requests: 10 },
+          "nvidia-nim": { daily_requests: 10 },
+          openrouter: { daily_requests: 10 },
+          "workers-ai": { daily_requests: 10 },
+          "modal-vllm": { daily_requests: 0 },
+        },
+        nowSec,
+      );
+
+      for (const mode of ["auto:distilled", "auto:quota"] as const) {
+        expect(defaultModelForProvider("modal-vllm", mode, unsetEnv)).toBe(
+          "default",
+        );
+        expect(defaultModelForProvider("modal-vllm", mode, blankEnv)).toBe(
+          "default",
+        );
+        expect(defaultModelForProvider("modal-vllm", mode, loraEnv)).toBe(
+          "qwen35-4b-bf16-dpo",
+        );
+
+        const unsetCandidates = selectCandidates(
+          resolveRoutingContext(
+            req,
+            makeBody({ model: mode }),
+            makeAuth(),
+            unsetEnv,
+          ),
+          health,
+          unsetEnv,
+          nowSec,
+        );
+        expect(
+          unsetCandidates.find((c) => c.provider === "modal-vllm")?.model,
+        ).toBe("default");
+
+        const loraCandidates = selectCandidates(
+          resolveRoutingContext(
+            req,
+            makeBody({ model: mode }),
+            makeAuth(),
+            loraEnv,
+          ),
+          health,
+          loraEnv,
+          nowSec,
+        );
+        expect(
+          loraCandidates.find((c) => c.provider === "modal-vllm")?.model,
+        ).toBe("qwen35-4b-bf16-dpo");
+      }
     });
   });
 

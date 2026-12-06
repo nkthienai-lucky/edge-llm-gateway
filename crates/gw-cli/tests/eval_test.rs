@@ -1923,3 +1923,86 @@ async fn eval_stream_sse_error_framing_truncation_ttft_tool_calls_and_transport_
     assert!(out_transport.stderr.contains("provider"));
     let _ = std::fs::remove_dir_all(&pii_dir);
 }
+
+#[tokio::test]
+async fn eval_sends_cache_bypass_and_no_store_headers() {
+    let captured_headers = Arc::new(Mutex::new(None::<HeaderMap>));
+    let captured_clone = Arc::clone(&captured_headers);
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(
+            move |headers: HeaderMap, axum::Json(_body): axum::Json<Value>| {
+                let hdr_store = Arc::clone(&captured_clone);
+                async move {
+                    *hdr_store.lock().unwrap() = Some(headers);
+                    (
+                        StatusCode::OK,
+                        [("x-gw-provider", "modal-vllm")],
+                        axum::Json(json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "{\"ok\":true}"
+                                }
+                            }]
+                        })),
+                    )
+                }
+            },
+        ),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let ds_path = temp_path("eval_cache_headers", "jsonl");
+    let row = json!({
+        "id": "hdr_row_1",
+        "task_type": "json_extract",
+        "messages": [{"role": "user", "content": "ok"}],
+        "json_schema": {
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"],
+            "additionalProperties": false
+        },
+        "expected_json": { "ok": true },
+        "should_abstain": false
+    });
+    std::fs::write(&ds_path, format!("{row}\n")).unwrap();
+
+    let out = run_eval(&EvalConfig {
+        dataset: ds_path.clone(),
+        limit: None,
+        route: "modal-vllm".to_string(),
+        url: format!("http://{addr}"),
+        api_key: "gw_live_test_12345".to_string(),
+        baseline: None,
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.0,
+        min_f1_ratio: 0.90,
+        stream: false,
+        require_provider: Some("modal-vllm".to_string()),
+        out_metrics: None,
+    })
+    .await
+    .unwrap();
+    assert!(out.success, "eval failed: {}", out.stderr);
+
+    let captured = captured_headers
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("mock server received request");
+    assert_eq!(
+        captured.get("x-gw-cache").and_then(|v| v.to_str().ok()),
+        Some("bypass")
+    );
+    assert_eq!(
+        captured.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let _ = std::fs::remove_file(&ds_path);
+}

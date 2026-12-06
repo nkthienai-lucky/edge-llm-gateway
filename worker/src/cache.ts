@@ -247,6 +247,10 @@ export function evaluateCacheability(
   auth: AuthContext,
 ): CacheDecision {
   const cacheHeader = req.headers.get("x-gw-cache")?.trim().toLowerCase() ?? "";
+  const cacheControlHeader = req.headers.get("cache-control") ?? "";
+  const hasNoStoreDirective = cacheControlHeader
+    .split(",")
+    .some((directive) => directive.trim().toLowerCase() === "no-store");
   const bodyCache =
     typeof body.cache === "string" ? body.cache.trim().toLowerCase() : "";
   const privacyHeader =
@@ -258,7 +262,10 @@ export function evaluateCacheability(
       body.temperature < 0 ||
       body.temperature > 0.05);
   const isMultiN = body.n !== undefined && body.n !== 1;
-  const isBypass = cacheHeader === "bypass" || bodyCache === "bypass";
+  const isBypass =
+    cacheHeader === "bypass" ||
+    hasNoStoreDirective ||
+    bodyCache === "bypass";
   const isStrictPrivacy =
     privacyHeader === "strict" || auth.privacyMode === "strict";
   const hasNonCanonicalModifier = NON_CANONICAL_MODIFIERS.some(

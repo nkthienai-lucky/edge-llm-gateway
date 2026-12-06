@@ -18,7 +18,7 @@ import re
 import sys
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -970,6 +970,18 @@ def _parse_variant_list(raw: str | None) -> list[str] | None:
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
+def _parse_extra_body_json(raw: str | None) -> dict[str, Any] | None:
+    if raw is None or not raw.strip():
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"--extra-body-json must be valid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("--extra-body-json must decode to a JSON object")
+    return parsed
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Quantization Lab benchmark matrix & hard regression gate on eval/held_out.jsonl."
@@ -991,6 +1003,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--endpoint", default=None, help="Single OpenAI-compat endpoint URL")
     parser.add_argument("--model", default=None, help="Model name for --endpoint")
     parser.add_argument("--api-key", default=None)
+    parser.add_argument(
+        "--extra-body-json",
+        default=None,
+        help='Optional JSON object merged into /chat/completions request bodies (e.g. \'{"chat_template_kwargs":{"enable_thinking":false}}\')',
+    )
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--timeout-s", type=float, default=60.0)
     parser.add_argument("--dry-run", action="store_true")
@@ -1020,10 +1037,16 @@ def _write_text_output(path: str | None, content: str) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_arg_parser().parse_args(argv)
     variant_names = _parse_variant_list(args.variants)
+    extra_body = _parse_extra_body_json(args.extra_body_json)
 
     targets: list[BenchmarkVariantTarget] | None = None
     if args.targets_json:
         targets = _load_targets_from_json(args.targets_json)
+        if extra_body is not None:
+            targets = [
+                replace(t, extra_body={**extra_body, **(dict(t.extra_body) if t.extra_body else {})})
+                for t in targets
+            ]
     elif args.endpoint:
         selected = variant_names or ["fp16"]
         targets = [
@@ -1032,11 +1055,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 endpoint_url=args.endpoint,
                 model=args.model,
                 api_key=args.api_key,
+                extra_body=extra_body,
             )
             for v in selected
         ]
     elif variant_names:
-        targets = _build_default_targets(variant_names)
+        targets = [BenchmarkVariantTarget(variant=v, extra_body=extra_body) for v in variant_names]
 
     report = run_quantization_benchmark(
         held_out_path=args.held_out,

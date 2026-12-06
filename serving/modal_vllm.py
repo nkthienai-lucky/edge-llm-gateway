@@ -25,7 +25,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any
 
@@ -37,18 +37,20 @@ except ImportError:
 APP_NAME = "gw-modal-vllm"
 DEFAULT_MODEL = "Qwen/Qwen3.5-4B"
 DEFAULT_QUANTIZATION = "fp8"
-SUPPORTED_QUANTIZATIONS = frozenset({"fp8", "awq"})
+SUPPORTED_QUANTIZATIONS = frozenset({"none", "fp8", "awq"})
 DEFAULT_GPU = "L4"
 DEFAULT_MAX_CONTAINERS = 1
 DEFAULT_SCALEDOWN_WINDOW = 120
 DEFAULT_MAX_LORAS = 4
+DEFAULT_MAX_MODEL_LEN = 4096
+DEFAULT_TOOL_CALL_PARSER = "qwen3_coder"
 DEFAULT_STRUCTURED_OUTPUTS_BACKEND = "xgrammar"
 DEFAULT_GUIDED_DECODING_BACKEND = DEFAULT_STRUCTURED_OUTPUTS_BACKEND
 VLLM_HOST = "127.0.0.1"
 VLLM_PORT = 8000
 HF_CACHE_VOLUME_NAME = "gw-hf-cache"
 ARTIFACTS_VOLUME_NAME = "gw-train-artifacts"
-VLLM_READY_TIMEOUT_SEC = 300.0
+VLLM_READY_TIMEOUT_SEC = 480.0
 LOCAL_HEALTH_PROBE_TIMEOUT_SEC = 1.5
 MAX_REQUEST_BYTES = 1024 * 1024
 
@@ -58,6 +60,8 @@ def resolve_serving_config(
     quantization: str | None = None,
     max_loras: int = DEFAULT_MAX_LORAS,
     gpu: str | None = None,
+    max_model_len: int | None = None,
+    tool_call_parser: str | None = None,
 ) -> dict[str, Any]:
     """Resolve and validate Modal vLLM serving configuration."""
     resolved_model = (model or os.environ.get("MODAL_VLLM_MODEL") or DEFAULT_MODEL).strip()
@@ -80,6 +84,40 @@ def resolve_serving_config(
     if not resolved_gpu:
         raise ValueError("MODAL_VLLM_GPU must not be empty")
 
+    if max_model_len is None:
+        raw_max_model_len = os.environ.get("MODAL_VLLM_MAX_MODEL_LEN")
+        if raw_max_model_len is None or raw_max_model_len == "":
+            resolved_max_model_len = DEFAULT_MAX_MODEL_LEN
+        else:
+            try:
+                resolved_max_model_len = int(raw_max_model_len.strip())
+            except ValueError as exc:
+                raise ValueError(
+                    f"MODAL_VLLM_MAX_MODEL_LEN must be a positive integer, got {raw_max_model_len!r}"
+                ) from exc
+    else:
+        resolved_max_model_len = max_model_len
+
+    if (
+        isinstance(resolved_max_model_len, bool)
+        or not isinstance(resolved_max_model_len, int)
+        or resolved_max_model_len < 1
+    ):
+        raise ValueError(
+            f"max_model_len must be a positive integer, got {resolved_max_model_len!r}"
+        )
+
+    if tool_call_parser is None:
+        raw_parser = os.environ.get("MODAL_VLLM_TOOL_CALL_PARSER")
+        parser_val = DEFAULT_TOOL_CALL_PARSER if raw_parser is None else raw_parser.strip()
+    else:
+        parser_val = tool_call_parser.strip()
+    resolved_tool_call_parser: str | None
+    if not parser_val or parser_val.lower() == "none":
+        resolved_tool_call_parser = None
+    else:
+        resolved_tool_call_parser = parser_val
+
     secret_name = os.environ.get("MODAL_VLLM_SECRET_NAME", "").strip() or None
 
     return {
@@ -87,6 +125,8 @@ def resolve_serving_config(
         "quantization": resolved_quant,
         "max_loras": max_loras,
         "gpu": resolved_gpu,
+        "max_model_len": resolved_max_model_len,
+        "tool_call_parser": resolved_tool_call_parser,
         "secret_name": secret_name,
     }
 
@@ -97,6 +137,8 @@ def build_vllm_command(
     max_loras: int = DEFAULT_MAX_LORAS,
     lora_modules: list[str] | None = None,
     gpu: str | None = None,
+    max_model_len: int | None = None,
+    tool_call_parser: str | None = None,
 ) -> list[str]:
     """Build the ``vllm serve`` CLI command with sleep mode, LoRA, and XGrammar."""
     cfg = resolve_serving_config(
@@ -104,24 +146,34 @@ def build_vllm_command(
         quantization=quantization,
         max_loras=max_loras,
         gpu=gpu,
+        max_model_len=max_model_len,
+        tool_call_parser=tool_call_parser,
     )
     cmd = [
         "vllm",
         "serve",
         cfg["model"],
-        "--quantization",
-        cfg["quantization"],
-        "--enable-lora",
-        "--max-loras",
-        str(cfg["max_loras"]),
-        "--structured-outputs-config.backend",
-        DEFAULT_STRUCTURED_OUTPUTS_BACKEND,
-        "--enable-sleep-mode",
-        "--host",
-        VLLM_HOST,
-        "--port",
-        str(VLLM_PORT),
     ]
+    if cfg["quantization"] != "none":
+        cmd.extend(["--quantization", cfg["quantization"]])
+    cmd.extend(
+        [
+            "--max-model-len",
+            str(cfg["max_model_len"]),
+            "--enable-lora",
+            "--max-loras",
+            str(cfg["max_loras"]),
+            "--structured-outputs-config.backend",
+            DEFAULT_STRUCTURED_OUTPUTS_BACKEND,
+            "--enable-sleep-mode",
+            "--host",
+            VLLM_HOST,
+            "--port",
+            str(VLLM_PORT),
+        ]
+    )
+    if cfg["tool_call_parser"]:
+        cmd.extend(["--enable-auto-tool-choice", "--tool-call-parser", cfg["tool_call_parser"]])
     if lora_modules:
         cmd.extend(["--lora-modules", *lora_modules])
     return cmd
@@ -132,6 +184,8 @@ def get_serving_spec(
     quantization: str | None = None,
     max_loras: int = DEFAULT_MAX_LORAS,
     gpu: str | None = None,
+    max_model_len: int | None = None,
+    tool_call_parser: str | None = None,
 ) -> dict[str, Any]:
     """Return a pure-Python specification of the Modal vLLM GPU snapshot deployment."""
     cfg = resolve_serving_config(
@@ -139,12 +193,16 @@ def get_serving_spec(
         quantization=quantization,
         max_loras=max_loras,
         gpu=gpu,
+        max_model_len=max_model_len,
+        tool_call_parser=tool_call_parser,
     )
     vllm_cmd = build_vllm_command(
         model=cfg["model"],
         quantization=cfg["quantization"],
         max_loras=cfg["max_loras"],
         gpu=cfg["gpu"],
+        max_model_len=cfg["max_model_len"],
+        tool_call_parser=cfg["tool_call_parser"] or "none",
     )
     return {
         "app_name": APP_NAME,
@@ -161,8 +219,11 @@ def get_serving_spec(
         },
         "model": cfg["model"],
         "quantization": cfg["quantization"],
+        "max_model_len": cfg["max_model_len"],
         "enable_lora": True,
         "max_loras": cfg["max_loras"],
+        "enable_auto_tool_choice": bool(cfg["tool_call_parser"]),
+        "tool_call_parser": cfg["tool_call_parser"],
         "structured_outputs_backend": DEFAULT_STRUCTURED_OUTPUTS_BACKEND,
         "guided_decoding_backend": DEFAULT_STRUCTURED_OUTPUTS_BACKEND,
         "enable_sleep_mode": True,
@@ -224,11 +285,24 @@ def _wait_for_vllm_ready(proc: subprocess.Popen[Any], timeout_sec: float = VLLM_
 def _discover_lora_modules(
     artifacts_dir: Path = Path("/artifacts"),
     max_loras: int = DEFAULT_MAX_LORAS,
+    base_model: str | None = None,
 ) -> list[str]:
+    """Discover final PEFT LoRA adapters matching ``base_model`` (when given)."""
     if not artifacts_dir.is_dir() or max_loras < 1:
         return []
+    expected_base = (base_model or "").strip()
     modules: list[str] = []
     for cfg_path in sorted(artifacts_dir.glob("*/final/adapter_config.json")):
+        if expected_base:
+            try:
+                cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(cfg_data, dict):
+                continue
+            adapter_base = str(cfg_data.get("base_model_name_or_path") or "").strip()
+            if adapter_base != expected_base:
+                continue
         adapter_dir = cfg_path.parent
         name = adapter_dir.parent.name
         modules.append(f"{name}={adapter_dir}")
@@ -281,16 +355,31 @@ def create_fastapi_app(
     served_model: str,
     gpu: str = DEFAULT_GPU,
     is_vllm_alive: Callable[[], bool] | None = None,
+    available_loras: Collection[str] | None = None,
 ) -> Any:
     """Create the FastAPI ASGI proxy app (imports fastapi and httpx lazily)."""
+    import fastapi
     import httpx
     from fastapi import FastAPI, Request
     from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+    background_task_cls = getattr(fastapi, "BackgroundTask", None)
+    if background_task_cls is None:
+        try:
+            from starlette.background import BackgroundTask as _StarletteBackgroundTask
+
+            background_task_cls = _StarletteBackgroundTask
+        except ImportError:
+            background_task_cls = None
+
     fastapi_app = FastAPI(title="gw-modal-vllm", version="0.1.0")
     vllm_base_url = f"http://{VLLM_HOST}:{VLLM_PORT}"
+    pooled_client = httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
+    )
+    if hasattr(fastapi_app, "add_event_handler"):
+        fastapi_app.add_event_handler("shutdown", pooled_client.aclose)
 
-    @fastapi_app.get("/health")
     async def health() -> Response:
         status_code, body = await probe_local_vllm_health(
             vllm_base_url,
@@ -299,7 +388,6 @@ def create_fastapi_app(
         )
         return JSONResponse(status_code=status_code, content=body)
 
-    @fastapi_app.post("/v1/chat/completions")
     async def chat_completions(request: Request) -> Response:
         expected_token = os.environ.get("MODAL_VLLM_AUTH_TOKEN", "")
         if not verify_bearer_token(request.headers.get("authorization"), expected_token):
@@ -397,8 +485,16 @@ def create_fastapi_app(
                 },
             )
 
+        default_lora = os.environ.get("MODAL_VLLM_DEFAULT_LORA", "").strip()
         if payload.get("model") in (None, "", "default"):
-            payload["model"] = served_model
+            if default_lora and (available_loras is None or default_lora in available_loras):
+                payload["model"] = default_lora
+            else:
+                payload["model"] = served_model
+
+        disable_thinking = os.environ.get("MODAL_VLLM_DISABLE_THINKING", "true").strip().lower()
+        if disable_thinking not in ("false", "0", "no") and "chat_template_kwargs" not in payload:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
 
         is_stream = bool(payload.get("stream"))
         upstream_url = f"{vllm_base_url}/v1/chat/completions"
@@ -428,64 +524,71 @@ def create_fastapi_app(
             )
 
         if is_stream:
-            client = httpx.AsyncClient(
-                timeout=httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
-            )
-            stream_ctx = client.stream("POST", upstream_url, json=payload)
+            stream_ctx = pooled_client.stream("POST", upstream_url, json=payload)
             try:
                 upstream_resp = await stream_ctx.__aenter__()
             except httpx.TimeoutException:
-                await client.aclose()
                 return _timeout_response()
             except httpx.HTTPError:
-                await client.aclose()
                 return _bad_gateway_response()
-            except Exception:
-                await client.aclose()
-                raise
+
+            stream_closed = False
+
+            async def close_stream() -> None:
+                nonlocal stream_closed
+                if stream_closed:
+                    return
+                stream_closed = True
+                await stream_ctx.__aexit__(None, None, None)
 
             async def iter_sse() -> Any:
                 try:
                     async for chunk in upstream_resp.aiter_raw():
                         yield chunk
                 finally:
-                    try:
-                        await stream_ctx.__aexit__(None, None, None)
-                    finally:
-                        await client.aclose()
+                    await close_stream()
 
-            return StreamingResponse(
-                iter_sse(),
-                status_code=upstream_resp.status_code,
-                media_type=upstream_resp.headers.get("content-type", "text/event-stream"),
-            )
+            stream_kwargs: dict[str, Any] = {
+                "status_code": upstream_resp.status_code,
+                "media_type": upstream_resp.headers.get("content-type", "text/event-stream"),
+            }
+            if background_task_cls is not None:
+                stream_kwargs["background"] = background_task_cls(close_stream)
+
+            return StreamingResponse(iter_sse(), **stream_kwargs)
 
         try:
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
-            ) as client:
-                upstream_resp = await client.post(upstream_url, json=payload)
-                return Response(
-                    content=upstream_resp.content,
-                    status_code=upstream_resp.status_code,
-                    media_type=upstream_resp.headers.get("content-type", "application/json"),
-                )
+            upstream_resp = await pooled_client.post(upstream_url, json=payload)
+            return Response(
+                content=upstream_resp.content,
+                status_code=upstream_resp.status_code,
+                media_type=upstream_resp.headers.get("content-type", "application/json"),
+            )
         except httpx.TimeoutException:
             return _timeout_response()
         except httpx.HTTPError:
             return _bad_gateway_response()
+
+    # Bind concrete Request/Response annotations before route registration because
+    # `from __future__ import annotations` stringifies lazy local imports.
+    health.__annotations__ = {"return": Response}
+    chat_completions.__annotations__ = {"request": Request, "return": Response}
+    fastapi_app.get("/health")(health)
+    fastapi_app.post("/v1/chat/completions")(chat_completions)
 
     return fastapi_app
 
 
 if modal is not None:
     _module_cfg = resolve_serving_config()
-    app = modal.App(APP_NAME)
+    _app_name = os.environ.get("MODAL_VLLM_APP_NAME", "").strip() or APP_NAME
+    app = modal.App(_app_name)
     hf_cache_vol = modal.Volume.from_name(HF_CACHE_VOLUME_NAME, create_if_missing=True)
     artifacts_vol = modal.Volume.from_name(ARTIFACTS_VOLUME_NAME, create_if_missing=True)
 
     vllm_image = modal.Image.debian_slim(python_version="3.11").pip_install(
         "vllm>=0.12.0",
+        "transformers>=5.2.0",
         "xgrammar>=0.1.11",
         "fastapi>=0.115.0",
         "httpx>=0.28.0",
@@ -498,6 +601,19 @@ if modal is not None:
                 "VLLM_USE_V1": "1",
                 "VLLM_SERVER_DEV_MODE": "1",
                 "TORCHINDUCTOR_COMPILE_THREADS": "1",
+                "VLLM_CACHE_ROOT": "/root/.cache/huggingface/vllm_cache",
+                "TORCHINDUCTOR_CACHE_DIR": "/root/.cache/huggingface/torchinductor_cache",
+                "MODAL_VLLM_APP_NAME": _app_name,
+                "MODAL_VLLM_MODEL": _module_cfg["model"],
+                "MODAL_VLLM_QUANTIZATION": _module_cfg["quantization"],
+                "MODAL_VLLM_GPU": _module_cfg["gpu"],
+                "MODAL_VLLM_MAX_MODEL_LEN": str(_module_cfg["max_model_len"]),
+                "MODAL_VLLM_TOOL_CALL_PARSER": _module_cfg["tool_call_parser"] or "none",
+                "MODAL_VLLM_SECRET_NAME": _module_cfg["secret_name"] or "",
+                "MODAL_VLLM_DEFAULT_LORA": os.environ.get("MODAL_VLLM_DEFAULT_LORA", "").strip(),
+                "MODAL_VLLM_DISABLE_THINKING": (
+                    os.environ.get("MODAL_VLLM_DISABLE_THINKING", "true").strip() or "true"
+                ),
             }
         )
 
@@ -542,13 +658,19 @@ if modal is not None:
             cfg = resolve_serving_config()
             self._served_model = cfg["model"]
             self._gpu = cfg["gpu"]
-            lora_modules = _discover_lora_modules(max_loras=cfg["max_loras"])
+            lora_modules = _discover_lora_modules(
+                max_loras=cfg["max_loras"],
+                base_model=cfg["model"],
+            )
+            self._loaded_loras = tuple(m.split("=", 1)[0] for m in lora_modules)
             cmd = build_vllm_command(
                 model=cfg["model"],
                 quantization=cfg["quantization"],
                 max_loras=cfg["max_loras"],
                 lora_modules=lora_modules or None,
                 gpu=cfg["gpu"],
+                max_model_len=cfg["max_model_len"],
+                tool_call_parser=cfg["tool_call_parser"] or "none",
             )
             env = os.environ.copy()
             env.setdefault("VLLM_USE_V1", "1")
@@ -570,8 +692,21 @@ if modal is not None:
                 )
                 _local_http_request("POST", "/sleep?level=1", timeout_sec=30.0)
             except Exception:
-                self.shutdown_vllm()
+                self._terminate_vllm_proc()
                 raise
+
+        def _terminate_vllm_proc(self) -> None:
+            proc = getattr(self, "_vllm_proc", None)
+            if proc is None:
+                return
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+            self._vllm_proc = None
 
         @modal.enter()
         def wake_up_enter(self) -> None:
@@ -586,17 +721,7 @@ if modal is not None:
 
         @modal.exit()
         def shutdown_vllm(self) -> None:
-            proc = getattr(self, "_vllm_proc", None)
-            if proc is None:
-                return
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=10.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5.0)
-            self._vllm_proc = None
+            self._terminate_vllm_proc()
 
         @modal.asgi_app()
         def serve(self) -> Any:
@@ -608,6 +733,7 @@ if modal is not None:
                 getattr(self, "_served_model", DEFAULT_MODEL),
                 gpu=getattr(self, "_gpu", DEFAULT_GPU),
                 is_vllm_alive=is_alive,
+                available_loras=getattr(self, "_loaded_loras", None),
             )
 
 else:
@@ -641,6 +767,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Modal GPU type (default: {DEFAULT_GPU})",
     )
     parser.add_argument(
+        "--max-model-len",
+        type=int,
+        default=None,
+        help=f"Max sequence length for vLLM KV cache (default: {DEFAULT_MAX_MODEL_LEN})",
+    )
+    parser.add_argument(
+        "--tool-call-parser",
+        default=None,
+        help=f"vLLM tool-call parser or 'none' to disable (default: {DEFAULT_TOOL_CALL_PARSER})",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Print Modal GPU snapshot & vLLM CLI specification JSON offline without deploying.",
@@ -657,6 +794,8 @@ def main(argv: list[str] | None = None) -> int:
             quantization=args.quantization,
             max_loras=args.max_loras,
             gpu=args.gpu,
+            max_model_len=args.max_model_len,
+            tool_call_parser=args.tool_call_parser,
         )
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)

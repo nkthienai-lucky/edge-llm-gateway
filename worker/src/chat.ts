@@ -294,7 +294,18 @@ export async function executeChatPipeline(
     throw err;
   }
 
-  const resolved = await resolvePromptAndExperiment(req, rawBody, env, requestId);
+  const [resolvedSettled, healthSettled] = await Promise.allSettled([
+    resolvePromptAndExperiment(req, rawBody, env, requestId),
+    loadProviderHealth(env.DB, nowSec),
+  ]);
+  if (resolvedSettled.status === "rejected") {
+    throw resolvedSettled.reason;
+  }
+  if (healthSettled.status === "rejected") {
+    throw healthSettled.reason;
+  }
+  const resolved = resolvedSettled.value;
+  const healthMap = healthSettled.value;
   pipelineOpts?.onPromptResolved?.(resolved.prompt);
   const effectiveBody = resolved.effectiveBody;
   const promptDefaultRoute =
@@ -320,7 +331,6 @@ export async function executeChatPipeline(
       ? pipelineOpts.promptRef
       : (resolved.prompt?.promptRef ?? null);
 
-  let healthMap: Map<ProviderId, ProviderHealthRow> | null = null;
   let canaryCandidateSpec = resolved.canaryCandidateSpec;
   let canaryExperiment = resolved.canaryExperiment;
   if (canaryCandidateSpec) {
@@ -333,21 +343,18 @@ export async function executeChatPipeline(
     ) {
       canaryCandidateSpec = null;
       canaryExperiment = null;
-    } else {
-      healthMap = await loadProviderHealth(env.DB, nowSec);
-      if (
-        !isProviderEligible(
-          canaryCandidateSpec.provider,
-          routingCtx,
-          healthMap,
-          env,
-          nowSec,
-          true,
-        )
-      ) {
-        canaryCandidateSpec = null;
-        canaryExperiment = null;
-      }
+    } else if (
+      !isProviderEligible(
+        canaryCandidateSpec.provider,
+        routingCtx,
+        healthMap,
+        env,
+        nowSec,
+        true,
+      )
+    ) {
+      canaryCandidateSpec = null;
+      canaryExperiment = null;
     }
   }
 
@@ -548,8 +555,7 @@ export async function executeChatPipeline(
   ctx.waitUntil(telemetryDone);
 
   try {
-    const effectiveHealthMap =
-      healthMap ?? (await loadProviderHealth(env.DB, nowSec));
+    const effectiveHealthMap = healthMap;
     if (
       (routingCtx.routeMode === "auto:distilled" ||
         routingCtx.routeMode === "auto:quota") &&

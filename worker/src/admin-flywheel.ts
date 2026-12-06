@@ -395,6 +395,24 @@ export function enqueueFeedbackScoreWaitUntil(
   return configured;
 }
 
+const DEFAULT_PROMOTION_MAX_P95_TTFT_MS = 1200;
+
+function resolvePromotionMaxP95TtftMs(env: Env): number {
+  const raw = env.PROMOTION_MAX_P95_TTFT_MS?.trim();
+  if (!raw) {
+    return DEFAULT_PROMOTION_MAX_P95_TTFT_MS;
+  }
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 60000) {
+    throw new GatewayError(
+      500,
+      "internal_error",
+      "Invalid PROMOTION_MAX_P95_TTFT_MS configuration.",
+    );
+  }
+  return parsed;
+}
+
 /**
  * Strictly enforces all 4 Promotion Gate criteria (docs/06 §5) before
  * allowing a Student model to enter `canary` or `active` status.
@@ -408,6 +426,7 @@ function assertPromotionGatePasses(
     teacher_field_f1: number | null;
     p95_ttft_ms: number;
   },
+  maxP95TtftMs = DEFAULT_PROMOTION_MAX_P95_TTFT_MS,
 ): void {
   if (targetStatus !== "canary" && targetStatus !== "active") {
     return;
@@ -447,8 +466,13 @@ function assertPromotionGatePasses(
     );
   }
 
-  if (!Number.isFinite(metrics.p95_ttft_ms) || metrics.p95_ttft_ms > 1200) {
-    failures.push(`p95_ttft_ms (${metrics.p95_ttft_ms}) must be <= 1200`);
+  if (
+    !Number.isFinite(metrics.p95_ttft_ms) ||
+    metrics.p95_ttft_ms > maxP95TtftMs
+  ) {
+    failures.push(
+      `p95_ttft_ms (${metrics.p95_ttft_ms}) must be <= ${maxP95TtftMs}`,
+    );
   }
 
   if (failures.length > 0) {
@@ -1070,13 +1094,18 @@ async function createModelVersion(req: Request, env: Env): Promise<Response> {
       ? parseRequiredEnum(rawBody.status, VALID_MODEL_STATUSES, "status")
       : "candidate";
 
-  assertPromotionGatePasses(status, {
-    schema_pass_rate: schemaPassRate,
-    field_f1: fieldF1,
-    abstention_accuracy: abstentionAccuracy,
-    teacher_field_f1: teacherFieldF1,
-    p95_ttft_ms: p95TtftMs,
-  });
+  const maxP95TtftMs = resolvePromotionMaxP95TtftMs(env);
+  assertPromotionGatePasses(
+    status,
+    {
+      schema_pass_rate: schemaPassRate,
+      field_f1: fieldF1,
+      abstention_accuracy: abstentionAccuracy,
+      teacher_field_f1: teacherFieldF1,
+      p95_ttft_ms: p95TtftMs,
+    },
+    maxP95TtftMs,
+  );
 
   const createdAt = Math.floor(Date.now() / 1000);
   try {
@@ -1260,13 +1289,18 @@ async function patchModelVersion(
         : Number(existing.teacher_field_f1);
   const finalP95TtftMs = nextP95TtftMsInput ?? Number(existing.p95_ttft_ms);
 
-  assertPromotionGatePasses(finalStatus, {
-    schema_pass_rate: finalSchemaPassRate,
-    field_f1: finalFieldF1,
-    abstention_accuracy: finalAbstentionAccuracy,
-    teacher_field_f1: finalTeacherFieldF1,
-    p95_ttft_ms: finalP95TtftMs,
-  });
+  const maxP95TtftMs = resolvePromotionMaxP95TtftMs(env);
+  assertPromotionGatePasses(
+    finalStatus,
+    {
+      schema_pass_rate: finalSchemaPassRate,
+      field_f1: finalFieldF1,
+      abstention_accuracy: finalAbstentionAccuracy,
+      teacher_field_f1: finalTeacherFieldF1,
+      p95_ttft_ms: finalP95TtftMs,
+    },
+    maxP95TtftMs,
+  );
   assertValidModelTransition(
     existing.status as ModelVersionStatus,
     finalStatus,

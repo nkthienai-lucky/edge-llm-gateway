@@ -254,6 +254,43 @@ describe("Task 2: L1 Exact Cache, Streaming Capture <= 32 KB, /admin/cache/purge
       allowSemantic: false,
       cacheControl: "exact-only",
     });
+
+    // Cache-Control: no-store directive bypasses read & write; lookalikes do not
+    for (const headerVal of ["no-store", "private, no-store", "NO-STORE"]) {
+      expect(
+        evaluateCacheability(
+          new Request("http://gateway.local/v1/chat/completions", {
+            method: "POST",
+            headers: { "Cache-Control": headerVal },
+          }),
+          makeChatBody(),
+          auth,
+        ),
+      ).toEqual({
+        allowRead: false,
+        allowWrite: false,
+        allowSemantic: false,
+        cacheControl: "bypass",
+      });
+    }
+
+    for (const lookalikeVal of ["x-no-store", "no-store-extra"]) {
+      expect(
+        evaluateCacheability(
+          new Request("http://gateway.local/v1/chat/completions", {
+            method: "POST",
+            headers: { "Cache-Control": lookalikeVal },
+          }),
+          makeChatBody(),
+          auth,
+        ),
+      ).toEqual({
+        allowRead: true,
+        allowWrite: true,
+        allowSemantic: true,
+        cacheControl: "default",
+      });
+    }
   });
 
   it("2. isolates L1 cache across tenantId, response_format, and experimentVariant", async () => {
@@ -1270,5 +1307,77 @@ describe("Task 2: L1 Exact Cache, Streaming Capture <= 32 KB, /admin/cache/purge
         nowSec,
       }),
     ).toBe(false);
+
+    // I-10: Cache-Control: no-store bypasses L1 & L2 cache reads/writes cleanly
+    fetchMock.mockClear();
+    const noStoreReq = () =>
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+          "Cache-Control": "private, no-store",
+        },
+        body: JSON.stringify({
+          model: "auto:fastest",
+          temperature: 0,
+          messages: [{ role: "user", content: "Commercial safe cache isolation prompt" }],
+        }),
+      });
+    const ctxNoStore = createExecutionContext();
+    const rNoStore = await worker.fetch(
+      noStoreReq(),
+      { ...(env as unknown as Env), GROQ_API_KEY: "gsk_test" },
+      ctxNoStore,
+    );
+    await waitOnExecutionContext(ctxNoStore);
+    expect(rNoStore.headers.get("x-gw-cache-status")).toBe("BYPASS");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Fresh uncached prompt with Cache-Control: no-store must not populate L1 cache (allowWrite: false)
+    fetchMock.mockClear();
+    const freshPrompt = "Fresh uncached prompt for no-store allowWrite check";
+    const ctxFreshNoStore = createExecutionContext();
+    const rFreshNoStore = await worker.fetch(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+        },
+        body: JSON.stringify({
+          model: "auto:fastest",
+          temperature: 0,
+          messages: [{ role: "user", content: freshPrompt }],
+        }),
+      }),
+      { ...(env as unknown as Env), GROQ_API_KEY: "gsk_test" },
+      ctxFreshNoStore,
+    );
+    await waitOnExecutionContext(ctxFreshNoStore);
+    expect(rFreshNoStore.headers.get("x-gw-cache-status")).toBe("BYPASS");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const ctxFreshFollowup = createExecutionContext();
+    const rFreshFollowup = await worker.fetch(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "auto:fastest",
+          temperature: 0,
+          messages: [{ role: "user", content: freshPrompt }],
+        }),
+      }),
+      { ...(env as unknown as Env), GROQ_API_KEY: "gsk_test" },
+      ctxFreshFollowup,
+    );
+    await waitOnExecutionContext(ctxFreshFollowup);
+    expect(rFreshFollowup.headers.get("x-gw-cache-status")).toBe("MISS");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

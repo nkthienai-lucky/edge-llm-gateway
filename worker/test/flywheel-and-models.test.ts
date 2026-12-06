@@ -1292,4 +1292,109 @@ describe("M3 Task 1: Flywheel, Feedback, Model Registry, Prompt Toggle, X-GW-Ses
       nowSpy.mockRestore();
     }
   });
+
+  it("10. honors configurable PROMOTION_MAX_P95_TTFT_MS when present and defaults to 1200", async () => {
+    const regCustomOk = await callWorker(
+      new Request("http://gateway.local/admin/models", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          id: "mv_custom_ttft_ok",
+          base_model: "Qwen/Qwen3.5-4B",
+          method: "dpo",
+          quantization: "fp8",
+          serving_target: "modal-vllm",
+          artifact_uri: "hf://test/qwen35-4b-json@v2",
+          artifact_sha256: "sha256_artifact_2",
+          eval_dataset_sha256: "sha256_eval_2",
+          schema_pass_rate: 0.96,
+          field_f1: 0.87,
+          abstention_accuracy: 0.95,
+          teacher_field_f1: 0.9,
+          p95_ttft_ms: 2400,
+        }),
+      }),
+    );
+    expect(regCustomOk.status).toBe(201);
+
+    const defaultLimitFail = await callWorker(
+      new Request("http://gateway.local/admin/models/mv_custom_ttft_ok", {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ status: "canary" }),
+      }),
+    );
+    expect(defaultLimitFail.status).toBe(400);
+    const defaultFailJson = (await defaultLimitFail.json()) as {
+      error: { code: string; message: string };
+    };
+    expect(defaultFailJson.error.code).toBe("invalid_request");
+    expect(defaultFailJson.error.message).toContain("<= 1200");
+
+    for (const invalidTtft of ["0", "-10", "NaN", "1200.5", "60001"]) {
+      const invalidConfigRes = await callWorker(
+        new Request("http://gateway.local/admin/models/mv_custom_ttft_ok", {
+          method: "PATCH",
+          headers: {
+            Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ status: "canary" }),
+        }),
+        { PROMOTION_MAX_P95_TTFT_MS: invalidTtft },
+      );
+      expect(invalidConfigRes.status).toBe(500);
+      const invalidJson = (await invalidConfigRes.json()) as {
+        error: { code: string; message: string };
+      };
+      expect(invalidJson.error.code).toBe("internal_error");
+    }
+
+    const canaryPass = await callWorker(
+      new Request("http://gateway.local/admin/models/mv_custom_ttft_ok", {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ status: "canary" }),
+      }),
+      { PROMOTION_MAX_P95_TTFT_MS: "2500" },
+    );
+    expect(canaryPass.status).toBe(200);
+
+    const promotePass = await callWorker(
+      new Request("http://gateway.local/admin/models/mv_custom_ttft_ok", {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ status: "active" }),
+      }),
+      { PROMOTION_MAX_P95_TTFT_MS: "2500" },
+    );
+    expect(promotePass.status).toBe(200);
+
+    const promoteFail = await callWorker(
+      new Request("http://gateway.local/admin/models/mv_custom_ttft_ok", {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ p95_ttft_ms: 2501, status: "active" }),
+      }),
+      { PROMOTION_MAX_P95_TTFT_MS: "2500" },
+    );
+    expect(promoteFail.status).toBe(400);
+    const failJson = (await promoteFail.json()) as { error: { message: string } };
+    expect(failJson.error.message).toContain("<= 2500");
+  });
 });

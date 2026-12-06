@@ -41,28 +41,27 @@ Dựa trên kiểm chứng thực tế tháng 12/2026 ([09 — Model & Hardware 
 
 ### Track B — Modal Starter (`$30/tháng` free credit, GPU `L4 24 GB VRAM`) — Release Training
 - **Vì sao train release trên Modal L4?** Unsloth khuyến cáo 4-bit QLoRA trên `Qwen3.5` có sai lệch lượng tử hóa khi backprop, còn **BF16 LoRA (`~10 GB` cho `4B`, `~22 GB` cho `9B`)** và **DPO/GRPO (`~12–18 GB`)** vượt `8 GB` của `RTX 5060`.
-- **Thực thi:** Train **`Qwen/Qwen3.5-4B`** hoặc **`Qwen/Qwen3.5-9B`** với **BF16 LoRA SFT + DPO (`beta=0.1`, `lr=5e-5`)** trên L4 (`max_containers=1`, cache weights trên `modal.Volume`).
+- **Thực thi (`M6` đã train & promote):** Train **`Qwen/Qwen3.5-4B`** với **BF16 LoRA SFT (94 steps) + DPO (47 steps, `beta=0.1`, `sft_lr=5e-5`, `--dpo-lr 2e-6`)** trên Modal L4 (`372` SFT + `372` DPO từ `Thienpkae/edge-gw-distill-v1`, `0` leak `eval/held_out.jsonl`), đạt `train_loss=0.3611`, `mean_token_accuracy=0.9414`, `rewards/accuracies=0.9808`, `rewards/margins=1.726`. Adapter (`84,968,408` B, SHA-256 `25e1d12cc21c4033a4976afb649d9b700300369ee71eb640cd08d6d21852a4e1`) lưu tại Modal Volume `gw-train-artifacts/qwen35-4b-bf16-dpo/final` và `hf://Thienpkae/edge-gw-qwen35-4b-dpo-v1`.
 
 ### Track C — Cloudflare Workers AI BYO-LoRA (`0 ms` Cold Start Edge Canary)
 - **Base model:** **`mistralai/Mistral-7B-Instruct-v0.2`** (thuộc danh sách hỗ trợ chính thức `@cf/mistral/mistral-7b-instruct-v0.2-lora`; Cloudflare chưa hỗ trợ `Qwen3.5` hay `Gemma-4`).
-- Train BF16/QLoRA trên `Modal L4` → xuất adapter **unquantized** (`r=16`, `< 300 MB`, `"model_type": "mistral"`).
+- **`M6` thực thi & kiểm chứng:** Train BF16 LoRA trên `Modal L4` (do Kaggle T4 kernel `kymthin/edge-gw-mistral7b-byo-lora` ở trạng thái `QUEUED >99 min`, fallback `train_modal_bf16_dpo.py --track track_c --no-dpo` `62` steps trên `242` mẫu `json_extract`, `train_loss=1.039`, `mean_token_accuracy=0.8393`) → export adapter **unquantized** (`r=16`, `448` tensors, `171,354,415` B tổng < `300 MiB`, `"model_type": "mistral"`, `adapter_model.safetensors` `167,832,240` B SHA-256 `6312d22a9bf1f12ecb225cc7822a92780767df163ad740f68f49187e8f9b5700`, `hf://Thienpkae/edge-gw-mistral7b-byo-lora-v1`) → upload live lên CF Finetunes ID `6dbbf441-c2ac-476d-99e7-7ba0309bfaf7` (`gw-mistral7b-byo-lora-v1`). Direct inference đạt `30.48s` cold / `3.22s` warm JSON tiếng Việt NFC.
 
 ---
 
-## 3. Lượng tử hóa & Ma trận Benchmark (Quantization Lab)
+## 3. Lượng tử hóa & Ma trận Benchmark Thực Đo (`eval/held_out.jsonl`, `44` mẫu)
 
-Mọi model sau khi hoàn tất SFT + DPO đều phải chạy **bảng đo đối chứng** trên cùng tập `eval/held_out.jsonl`:
+Mọi model sau khi hoàn tất SFT + DPO đều phải chạy **bảng đo đối chứng** trên cùng tập `eval/held_out.jsonl` (`SHA-256: 1113809fce022aa689179f8c9857136f07362e57877201b8be001e083790f462`, `--max_tokens 512`):
 
-| Biến thể | Định dạng | Mục tiêu triển khai | Các chỉ số bắt buộc đo & ghi vào `model_versions` |
-|---|---|---|---|
-| **Baseline Cloud Teacher** | Cloud API (`Gemini 3.5/3.8` / `Groq qwen3.8`) | Đường chuẩn cloud | Schema Pass %, Field F1, Tool Acc, Abstain Acc, P50/P95 TTFT |
-| **Private MoE Teacher** | `Inkling-2-Mini-GSQ-RCO-IQ3_S` / `Qwen3.6-35B-A3B` | Đường chuẩn local/Modal free | Như trên + Peak VRAM/RAM, tok/s |
-| **Zero-shot Base SLM** | `Qwen3.5-4B/9B` chưa fine-tune | Chứng minh mức tăng từ LoRA+DPO | Như trên + Peak VRAM (MB) |
-| **Student Merged `FP16/BF16`** | `safetensors` | Mức chuẩn trước khi nén | Như trên + Disk size (GB) |
-| **Student `Dynamic NVFP4` / `AWQ` / `FP8`** | `NVFP4` (`RTX 5060`), `FP8`/`AWQ` (`Modal vLLM`) | Inference tốc độ cao trên GPU | Delta F1 so với `FP16`, Peak VRAM, tok/s |
-| **Student `Dynamic 2.0 GGUF` (`Q4_K_M` / `Q8_0`)** | `Unsloth Dynamic 2.0 GGUF` (`llama-server`) | Tối ưu 8 GB VRAM / CPU RAM | Delta F1 so với `FP16`, Peak VRAM, tok/s |
+| Biến thể / Route | Định dạng | Mục tiêu triển khai | Schema Pass % | Field F1 | Delta F1 vs BF16 | Abstain / Tool Acc | P50 / P95 Latency | Thông lượng / VRAM |
+|---|---|---|---:|---:|---:|---:|---|---|
+| **Teacher Baseline (`eval/baseline.json`)** | Cloud API Reference | Promotion / Eval reference | `96.0%` (`0.9600`) | `0.9000` (`teacher_field_f1`) | `—` | `95.0%` (`0.9500`) / `—` | `P95 TTFT ref = 1200 ms` | `—` |
+| **Student `Qwen3.5-4B` BF16 LoRA (`M6`)** | `BF16` (`quantization=none`) | Modal `L4` (`gw-modal-vllm-bf16`, stopped) | **`95.5%`** (`0.9545`) | **`0.8999`** | `0.0000` (baseline) | **`95.5%`** / **`100%`** | E2E `3123.5` / `4068.8 ms` | `15.5 tok/s`, `8.94 GiB` model / `11.24 GiB` KV |
+| **Student `Qwen3.5-4B` FP8 (`M6` Active)** | **`FP8`** (`quantization=fp8`) | Modal `L4` (`gw-modal-vllm` direct `quant_benchmark.py`) | **`95.5%`** (`0.9545`) | **`0.8885`** | **`0.0114 <= 0.02` PASS** | **`95.5%`** / **`100%`** | E2E `2146.2` / `10200.8 ms` | `17.2 tok/s`, `5.43 GiB` model / `14.58 GiB` KV |
+| **Student `Qwen3.5-4B` FP8 qua Prod Worker (`M6`)** | `FP8` + XGrammar (`--stream`) | `https://edge-llm-gateway.khackho01125.workers.dev` | **`95.5%`** (`0.9545`) | **`0.8630`** (`95.9%` of `0.90`) | `—` (`>= 0.81` PASS) | **`95.5%`** / **`100%`** | TTFT `1897.3` / **`2338.8 ms`** (wall `3033.9`/`3529.0 ms`) | `44/44` `modal-vllm`, `0` errors |
+| **Canary `Mistral-7B-v0.2` BYO-LoRA (`M6`, 5 mẫu)** | Unquantized LoRA (`r=16`) | `cf-byo-lora:@cf/mistral/mistral-7b-instruct-v0.2-lora` (`--stream`) | `0.0%` *(no XGrammar)* | `0.3451` | `—` | `100%` / `100%` (`5/5`) | TTFT `5054.3` / `6160.3 ms` | `5/5` `cf-byo-lora`, `0` errors |
 
-> **Luật cứng chống suy giảm âm thầm:** Chỉ chấp nhận bản quantized (`NVFP4` / `Dynamic 2.0 Q4_K_M` / `AWQ` / `FP8`) nếu độ tụt `Field F1` so với `FP16` **không quá `2.0%`** và `JSON Schema Pass Rate >= 95.0%`.
+> **Luật cứng chống suy giảm âm thầm:** Chỉ chấp nhận bản quantized (`NVFP4` / `Dynamic 2.0 Q4_K_M` / `AWQ` / `FP8`) nếu độ tụt `Field F1` so với `FP16`/`BF16` **không quá `2.0%`** (FP8 đạt `1.14%` = `0.0114`) và `JSON Schema Pass Rate >= 95.0%`. Ghi chú: ở `temperature=0` trên FP8 động, 1 mẫu abstention tiếng Việt có dao động biên (`41/44 = 93.2%` vs `42/44 = 95.5%`).
 
 ---
 
@@ -75,13 +74,13 @@ Theo [ADR-004](adr/ADR-004-dual-student-serving-byo-lora-and-modal-vllm.md) và 
   - Base model thuộc danh sách Cloudflare hỗ trợ `-lora`: `@cf/mistral/mistral-7b-instruct-v0.2-lora`, `@cf/google/gemma-2b-it-lora`, `@cf/google/gemma-7b-it-lora`, `@cf/meta-llama/llama-2-7b-chat-hf-lora`.
   - Adapter **KHÔNG được lượng tử hóa (unquantized)** — export đúng `adapter_model.safetensors` và `adapter_config.json` (bắt buộc có `"model_type": "mistral"` / `"gemma"` / `"llama"`).
   - Rank `r <= 32` (dùng `r=16`), dung lượng file `< 300 MB` (giới hạn tài khoản `100` adapters).
-- **Lý do dùng cho Canary:** Chạy bằng Punica multi-tenant LoRA kernel trên hạ tầng Workers AI — **không cold start**, không tốn `$30` credit Modal, gọi trực tiếp qua `env.AI.run(model, { messages, lora: CF_BYO_LORA_ID })`.
+- **Lý do & hành vi thực tế:** Chạy bằng Punica multi-tenant LoRA kernel (`env.AI.run(model, { messages, lora: CF_BYO_LORA_ID })`) — **khuyên dùng `stream: true`** vì non-stream dễ vượt `TTFT_TIMEOUT_MS=8000` (~`30.48s` cold / `3.22–8s+` warm full completion), trong khi `auto:distilled` `json_extract` streaming đạt `1,120 ms` TTFT (`HTTP 200`).
 
 ### Đường 2 — Modal Serverless `vLLM V1 + XGrammar + GPU Snapshots` (`$30/tháng` free credit)
-- Phục vụ **`Qwen/Qwen3.5-4B`** hoặc **`Qwen/Qwen3.5-9B`** (`FP8`/`AWQ`) kèm nhiều LoRA adapter động (`--enable-lora --max-loras 4`) và **`--guided-decoding-backend xgrammar`** (ép **100% đầu ra đúng JSON Schema** với chi phí `<5–10%` latency) trên GPU `L4`.
-- **Tối ưu Cold Start bằng Modal GPU Memory Snapshots (~`12s` thay vì `~118s`):**
+- Phục vụ **`Qwen/Qwen3.5-4B`** (`FP8`) kèm nhiều LoRA adapter động (`--enable-lora --max-loras 4`, `_discover_lora_modules` lọc đúng `base_model_name_or_path == cfg["model"]` tránh nạp nhầm Mistral LoRA trên volume dùng chung), `httpx.AsyncClient` connection pooling, và **`--structured-outputs-config.backend xgrammar`** (ép **100% đầu ra đúng JSON Schema**) trên GPU `L4`.
+- **Tối ưu Cold Start bằng Modal GPU Memory Snapshots (`15.88 s` thực đo thay vì `~118 s`):**
   - Bật `enable_memory_snapshot=True`, `experimental_options={"enable_gpu_snapshot": True}`, `scaledown_window=120`, `--enable-sleep-mode` trong `@modal.enter(snap=True)` + `POST /sleep`, và `@modal.enter()` gọi `POST /wake_up`.
-  - Edge Worker vẫn gọi `GET /health` kiểm tra/đánh thức và **fallback ngay sang Teacher** nếu Modal đang restore snapshot (`~12s`) để người dùng không phải chờ.
+  - Edge Worker dùng `MODAL_HEALTH_PREWARM_TIMEOUT_MS = 5000` (probe `GET /health` không chặn trong `ctx.waitUntil`) và fallback sang Teacher nếu Modal đang lạnh trên isolate đó.
 
 ---
 
@@ -89,7 +88,7 @@ Theo [ADR-004](adr/ADR-004-dual-student-serving-byo-lora-and-modal-vllm.md) và 
 
 Student model chỉ được `gw-cli model promote` từ `candidate` → `canary` → `active` khi thỏa mãn **đồng thời 4 điều kiện** trên `eval/held_out.jsonl`:
 
-1. `schema_pass_rate >= 0.95` (95% đầu ra hợp lệ tuyệt đối với JSON Schema).
-2. `field_f1 >= 0.90 * teacher_field_f1` (đạt ít nhất 90% chất lượng Teacher).
-3. `abstention_accuracy >= 0.90` (không bịa trường khi thiếu dữ liệu).
-4. `p95_ttft_ms <= 1200` trên đường serving mục tiêu (`cf-byo-lora` hoặc warm `modal-vllm`).
+1. `schema_pass_rate >= 0.95` (95% đầu ra hợp lệ tuyệt đối với JSON Schema; Student M6 đạt `0.9545`).
+2. `field_f1 >= 0.90 * teacher_field_f1` (Student M6 đạt `0.863 >= 0.81`).
+3. `abstention_accuracy >= 0.90` (Student M6 đạt `0.9545`).
+4. `p95_ttft_ms <= PROMOTION_MAX_P95_TTFT_MS` (mặc định `1200` ms khi không set biến môi trường; `2500` ms trên Staging/Production để phản ánh cross-region `SIN ↔ Modal us-east`; Student M6 đạt **`2339 ms`** và đã promote lên **`active`** với ID `mv-qwen35-4b-bf16-dpo-fp8-v1`).

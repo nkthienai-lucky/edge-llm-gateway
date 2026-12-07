@@ -18,8 +18,8 @@ use axum::middleware;
 use axum::routing::{any, get};
 use reqwest::redirect::Policy;
 
-use crate::auth::auth_and_request_id_middleware;
-use crate::cache::{AuthCache, PromptCache, ResponseCache};
+use crate::auth::{auth_and_request_id_middleware, non_empty_trimmed};
+use crate::cache::{AuthCache, BodyMemoCache, PromptCache, RateLimitStore, ResponseCache};
 use crate::db::LocalDb;
 
 pub const DEFAULT_SQLITE_PATH: &str = "./.wrangler/gw-local.db";
@@ -113,10 +113,14 @@ pub struct AppState {
     pub response_cache: ResponseCache,
     pub auth_cache: AuthCache,
     pub prompt_cache: PromptCache,
+    pub rate_limits: RateLimitStore,
+    pub body_memo_cache: BodyMemoCache,
+    pub pepper_hmac_key: Option<ring::hmac::Key>,
 }
 
 impl AppState {
-    /// Executes a synchronous closure against the Mutex-guarded SQLite connection.
+    /// Flushes queued async writes and executes a synchronous closure against
+    /// the SQLite connection, invalidating in-memory caches on mutation.
     pub fn with_db<T, F>(&self, f: F) -> rusqlite::Result<T>
     where
         F: FnOnce(&mut rusqlite::Connection) -> rusqlite::Result<T>,
@@ -128,6 +132,8 @@ impl AppState {
                 self.auth_cache.clear();
                 self.prompt_cache.clear();
                 self.response_cache.purge(None, None);
+                self.rate_limits.clear();
+                self.body_memo_cache.clear();
             }
             res
         })
@@ -156,6 +162,9 @@ pub fn build_app(config: LocalConfig) -> Result<(Router, Arc<AppState>)> {
         .build()
         .context("failed to build rustls HTTP client")?;
 
+    let pepper_hmac_key = non_empty_trimmed(&config.key_pepper)
+        .map(|pepper| ring::hmac::Key::new(ring::hmac::HMAC_SHA256, pepper.as_bytes()));
+
     let state = Arc::new(AppState {
         config,
         db,
@@ -164,6 +173,9 @@ pub fn build_app(config: LocalConfig) -> Result<(Router, Arc<AppState>)> {
         response_cache: ResponseCache::new(),
         auth_cache: AuthCache::new(),
         prompt_cache: PromptCache::new(),
+        rate_limits: RateLimitStore::new(),
+        body_memo_cache: BodyMemoCache::new(),
+        pepper_hmac_key,
     });
 
     let router = Router::new()

@@ -1,7 +1,14 @@
 import { GatewayError } from "./errors";
 import type { RateLimitSnapshot } from "./ratelimit";
-import { TEXT_ENCODER, bytesToHex, setBoundedMapEntry } from "./utils";
+import {
+  TEXT_ENCODER,
+  bytesToHex,
+  getUtcDayCompact,
+  setBoundedMapEntry,
+} from "./utils";
 import type { AuthContext, Env, PrivacyMode, TenantPlan } from "./types";
+
+export type PrefetchedRateLimitState = RateLimitSnapshot;
 
 const SECONDS_PER_MINUTE = 60;
 const SECONDS_PER_DAY = 86400;
@@ -252,9 +259,17 @@ export async function verifyVirtualKey(
   return mapApiKeyRowToAuthContext(row);
 }
 
+interface ApiKeyAuthWithRateLimitRow extends ApiKeyAuthRow {
+  current_rpm: number | null;
+  current_rpd: number | null;
+  current_tpm: number | null;
+  window_micro_usd: number | null;
+}
+
 /**
  * Verifies virtual key credentials and prefetches the tenant/key's current
- * RPD, TPM, and daily shadow cost counters in one D1 `batch` round-trip.
+ * RPM, RPD, TPM, and daily shadow cost counters in a single D1 scalar-subquery
+ * `SELECT` round-trip.
  */
 export async function verifyVirtualKeyWithRateLimit(
   req: Request,
@@ -282,57 +297,59 @@ export async function verifyVirtualKeyWithRateLimit(
   const keyHash = await hmacKeyHash(env.KEY_PEPPER, rawKey);
   const ts = Number.isFinite(nowSec) ? Math.floor(nowSec) : Math.floor(Date.now() / 1000);
   const minuteBucket = Math.floor(ts / SECONDS_PER_MINUTE);
-  const dayBucket = Math.floor(ts / SECONDS_PER_DAY);
-  const utcDay = new Date(dayBucket * SECONDS_PER_DAY * 1000)
-    .toISOString()
-    .slice(0, 10)
-    .replace(/-/g, "");
+  const utcDay = getUtcDayCompact(ts);
 
-  const batchResults = await env.DB.batch([
-    env.DB.prepare(
-      `SELECT
-         k.id AS api_key_id,
-         k.tenant_id,
-         k.scopes,
-         k.allowed_routes,
-         k.rpm_limit,
-         k.rpd_limit,
-         k.tpm_limit,
-         k.is_active AS key_active,
-         k.expires_at,
-         t.plan AS tenant_plan,
-         t.privacy_mode,
-         t.daily_budget_usd,
-         t.is_active AS tenant_active
-       FROM api_keys k
-       JOIN tenants t ON t.id = k.tenant_id
-       WHERE k.key_hash = ?1
-       LIMIT 1`,
-    ).bind(keyHash),
-    env.DB.prepare(
-      `SELECT w.count
-       FROM rate_limit_windows w
-       JOIN api_keys k ON w.scope_key = ('rpd:' || k.id || ':' || ?2) AND w.window_type = 'rpd'
-       WHERE k.key_hash = ?1
-       LIMIT 1`,
-    ).bind(keyHash, utcDay),
-    env.DB.prepare(
-      `SELECT w.count
-       FROM rate_limit_windows w
-       JOIN api_keys k ON w.scope_key = ('tpm:' || k.id || ':' || ?2) AND w.window_type = 'tpm'
-       WHERE k.key_hash = ?1
-       LIMIT 1`,
-    ).bind(keyHash, String(minuteBucket)),
-    env.DB.prepare(
-      `SELECT w.count
-       FROM rate_limit_windows w
-       JOIN api_keys k ON w.scope_key = ('cost:' || k.tenant_id || ':' || ?2) AND w.window_type = 'cost'
-       WHERE k.key_hash = ?1
-       LIMIT 1`,
-    ).bind(keyHash, utcDay),
-  ]);
+  const row = await env.DB.prepare(
+    `SELECT
+       k.id AS api_key_id,
+       k.tenant_id,
+       k.scopes,
+       k.allowed_routes,
+       k.rpm_limit,
+       k.rpd_limit,
+       k.tpm_limit,
+       k.is_active AS key_active,
+       k.expires_at,
+       t.plan AS tenant_plan,
+       t.privacy_mode,
+       t.daily_budget_usd,
+       t.is_active AS tenant_active,
+       COALESCE(
+         (SELECT w.count
+          FROM rate_limit_windows w
+          WHERE w.scope_key = ('rpm:' || k.id || ':' || ?3) AND w.window_type = 'rpm'
+          LIMIT 1),
+         0
+       ) AS current_rpm,
+       COALESCE(
+         (SELECT w.count
+          FROM rate_limit_windows w
+          WHERE w.scope_key = ('rpd:' || k.id || ':' || ?2) AND w.window_type = 'rpd'
+          LIMIT 1),
+         0
+       ) AS current_rpd,
+       COALESCE(
+         (SELECT w.count
+          FROM rate_limit_windows w
+          WHERE w.scope_key = ('tpm:' || k.id || ':' || ?3) AND w.window_type = 'tpm'
+          LIMIT 1),
+         0
+       ) AS current_tpm,
+       COALESCE(
+         (SELECT w.count
+          FROM rate_limit_windows w
+          WHERE w.scope_key = ('cost:' || k.tenant_id || ':' || ?2) AND w.window_type = 'cost'
+          LIMIT 1),
+         0
+       ) AS window_micro_usd
+     FROM api_keys k
+     JOIN tenants t ON t.id = k.tenant_id
+     WHERE k.key_hash = ?1
+     LIMIT 1`,
+  )
+    .bind(keyHash, utcDay, String(minuteBucket))
+    .first<ApiKeyAuthWithRateLimitRow>();
 
-  const row = batchResults[0]?.results?.[0] as ApiKeyAuthRow | undefined;
   if (!row || row.key_active !== 1 || row.tenant_active !== 1) {
     throw unauthorizedError();
   }
@@ -346,15 +363,10 @@ export async function verifyVirtualKeyWithRateLimit(
     rateLimitSnapshot: {
       minuteBucket,
       utcDay,
-      currentRpd: Number(
-        (batchResults[1]?.results?.[0] as { count?: number } | undefined)?.count ?? 0,
-      ),
-      currentTpm: Number(
-        (batchResults[2]?.results?.[0] as { count?: number } | undefined)?.count ?? 0,
-      ),
-      windowMicroUsd: Number(
-        (batchResults[3]?.results?.[0] as { count?: number } | undefined)?.count ?? 0,
-      ),
+      currentRpm: Number(row.current_rpm ?? 0),
+      currentRpd: Number(row.current_rpd ?? 0),
+      currentTpm: Number(row.current_tpm ?? 0),
+      windowMicroUsd: Number(row.window_micro_usd ?? 0),
     },
   };
 }

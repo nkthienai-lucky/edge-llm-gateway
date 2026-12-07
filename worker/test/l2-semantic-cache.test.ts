@@ -5,7 +5,7 @@ import {
 } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearHealthCacheForTest } from "../src/circuit-breaker";
-import { storeExactCache } from "../src/cache";
+import { clearL0CacheForDb, storeExactCache } from "../src/cache";
 import { canonicalCacheKey } from "../src/canonical";
 import worker from "../src/index";
 import { computeSchemaHash } from "../src/schema-check";
@@ -138,6 +138,7 @@ async function createVirtualKey(opts: {
 describe("Task 3: L2 Semantic Cache & /v1/chat/completions L1/L2 Integration", () => {
   beforeEach(async () => {
     clearHealthCacheForTest();
+    clearL0CacheForDb(env.DB);
     await env.DB.batch([
       env.DB.prepare("DELETE FROM exact_cache"),
       env.DB.prepare("DELETE FROM request_logs"),
@@ -405,7 +406,7 @@ describe("Task 3: L2 Semantic Cache & /v1/chat/completions L1/L2 Integration", (
     };
     expect(jsonBody.choices[0].message.content).toBe(cachedContent);
 
-    // Streaming HIT-L2 also synthesizes OpenAI SSE cleanly
+    // Streaming HIT-L2 (distinct paraphrase) also synthesizes OpenAI SSE cleanly
     const { res: streamRes, text: streamText } = await callWorkerStream(
       new Request("http://gateway.local/v1/chat/completions", {
         method: "POST",
@@ -419,7 +420,7 @@ describe("Task 3: L2 Semantic Cache & /v1/chat/completions L1/L2 Integration", (
           stream: true,
           response_format: responseFormat,
           messages: [
-            { role: "user", content: "Lam on kiem tra giup toi trang thai don hang 9988." },
+            { role: "user", content: "Vui long kiem tra trang thai don hang 9988 cho toi." },
           ],
         }),
       }),

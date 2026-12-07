@@ -9,6 +9,7 @@ bytes = "1"
 clap = { version = "4.5", features = ["derive", "env"] }
 gw-core = { path = "../gw-core" }
 memchr = "2.8"
+mimalloc = { version = "0.1", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

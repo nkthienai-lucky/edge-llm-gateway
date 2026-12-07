@@ -6,24 +6,24 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use gw_core::scrub_pii_cow;
-use serde::Deserialize;
 use serde::de::IgnoredAny;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use unicode_normalization::UnicodeNormalization;
 use url::Url;
 
 use crate::AppState;
-use crate::auth::{AuthContext, GatewayError};
+use crate::auth::{AuthContext, GatewayError, RequestId};
 use crate::cache::CachedCompletionEntry;
 use crate::db::{
-    CachedCompletion, DEFAULT_EXACT_CACHE_TTL_SEC, MAX_CACHE_RESPONSE_BYTES, StoreExactCacheInput,
-    TelemetryInput, store_exact_cache_and_telemetry, unix_now_sec, write_telemetry_best_effort,
+    CachedCompletion, DEFAULT_EXACT_CACHE_TTL_SEC, MAX_CACHE_RESPONSE_BYTES, QueuedCacheStore,
+    QueuedTelemetry, unix_now_sec,
 };
 
 const MAX_SCHEMA_DEPTH: usize = 16;
@@ -483,13 +483,31 @@ fn validate_completion_against_response_format(
 }
 
 #[derive(Deserialize)]
-struct UsageOnlyResponse {
+struct UsageNumbers {
     #[serde(default)]
-    usage: Option<Value>,
+    prompt_tokens: Option<i64>,
+    #[serde(default)]
+    completion_tokens: Option<i64>,
 }
 
-fn extract_usage_from_opt(usage_val: Option<&Value>) -> (i64, i64) {
-    let Some(usage) = usage_val.and_then(Value::as_object) else {
+#[derive(Deserialize)]
+struct UsageOnlyResponse {
+    #[serde(default)]
+    usage: Option<UsageNumbers>,
+}
+
+fn extract_usage_numbers(usage: Option<&UsageNumbers>) -> (i64, i64) {
+    let Some(u) = usage else {
+        return (0, 0);
+    };
+    (
+        u.prompt_tokens.unwrap_or(0).max(0),
+        u.completion_tokens.unwrap_or(0).max(0),
+    )
+}
+
+fn extract_usage(val: &Value) -> (i64, i64) {
+    let Some(usage) = val.get("usage").and_then(Value::as_object) else {
         return (0, 0);
     };
     let p = usage
@@ -505,8 +523,130 @@ fn extract_usage_from_opt(usage_val: Option<&Value>) -> (i64, i64) {
     (p, c)
 }
 
-fn extract_usage(val: &Value) -> (i64, i64) {
-    extract_usage_from_opt(val.get("usage"))
+static HDR_CONTENT_TYPE: HeaderName = HeaderName::from_static("content-type");
+static HDR_CACHE_CONTROL: HeaderName = HeaderName::from_static("cache-control");
+static HDR_X_GW_PROVIDER: HeaderName = HeaderName::from_static("x-gw-provider");
+static HDR_X_GW_MODEL_USED: HeaderName = HeaderName::from_static("x-gw-model-used");
+static HDR_X_GW_CACHE_STATUS: HeaderName = HeaderName::from_static("x-gw-cache-status");
+static HDR_X_GW_TTFT_MS: HeaderName = HeaderName::from_static("x-gw-ttft-ms");
+static HDR_X_GW_PROMPT_VERSION: HeaderName = HeaderName::from_static("x-gw-prompt-version");
+
+static VAL_APP_JSON: HeaderValue = HeaderValue::from_static("application/json; charset=utf-8");
+static VAL_TEXT_SSE: HeaderValue = HeaderValue::from_static("text/event-stream; charset=utf-8");
+static VAL_NO_CACHE: HeaderValue = HeaderValue::from_static("no-cache");
+static VAL_PROV_CACHE: HeaderValue = HeaderValue::from_static("cache");
+static VAL_PROV_LOCAL_MOCK: HeaderValue = HeaderValue::from_static("local-mock");
+static VAL_PROV_LOCAL_LLM: HeaderValue = HeaderValue::from_static("local-llm");
+static VAL_CACHE_HIT_L1: HeaderValue = HeaderValue::from_static("HIT-L1");
+static VAL_CACHE_MISS: HeaderValue = HeaderValue::from_static("MISS");
+static VAL_CACHE_BYPASS: HeaderValue = HeaderValue::from_static("BYPASS");
+
+static TTFT_HEADER_VALUES: [HeaderValue; 64] = [
+    HeaderValue::from_static("0"),
+    HeaderValue::from_static("1"),
+    HeaderValue::from_static("2"),
+    HeaderValue::from_static("3"),
+    HeaderValue::from_static("4"),
+    HeaderValue::from_static("5"),
+    HeaderValue::from_static("6"),
+    HeaderValue::from_static("7"),
+    HeaderValue::from_static("8"),
+    HeaderValue::from_static("9"),
+    HeaderValue::from_static("10"),
+    HeaderValue::from_static("11"),
+    HeaderValue::from_static("12"),
+    HeaderValue::from_static("13"),
+    HeaderValue::from_static("14"),
+    HeaderValue::from_static("15"),
+    HeaderValue::from_static("16"),
+    HeaderValue::from_static("17"),
+    HeaderValue::from_static("18"),
+    HeaderValue::from_static("19"),
+    HeaderValue::from_static("20"),
+    HeaderValue::from_static("21"),
+    HeaderValue::from_static("22"),
+    HeaderValue::from_static("23"),
+    HeaderValue::from_static("24"),
+    HeaderValue::from_static("25"),
+    HeaderValue::from_static("26"),
+    HeaderValue::from_static("27"),
+    HeaderValue::from_static("28"),
+    HeaderValue::from_static("29"),
+    HeaderValue::from_static("30"),
+    HeaderValue::from_static("31"),
+    HeaderValue::from_static("32"),
+    HeaderValue::from_static("33"),
+    HeaderValue::from_static("34"),
+    HeaderValue::from_static("35"),
+    HeaderValue::from_static("36"),
+    HeaderValue::from_static("37"),
+    HeaderValue::from_static("38"),
+    HeaderValue::from_static("39"),
+    HeaderValue::from_static("40"),
+    HeaderValue::from_static("41"),
+    HeaderValue::from_static("42"),
+    HeaderValue::from_static("43"),
+    HeaderValue::from_static("44"),
+    HeaderValue::from_static("45"),
+    HeaderValue::from_static("46"),
+    HeaderValue::from_static("47"),
+    HeaderValue::from_static("48"),
+    HeaderValue::from_static("49"),
+    HeaderValue::from_static("50"),
+    HeaderValue::from_static("51"),
+    HeaderValue::from_static("52"),
+    HeaderValue::from_static("53"),
+    HeaderValue::from_static("54"),
+    HeaderValue::from_static("55"),
+    HeaderValue::from_static("56"),
+    HeaderValue::from_static("57"),
+    HeaderValue::from_static("58"),
+    HeaderValue::from_static("59"),
+    HeaderValue::from_static("60"),
+    HeaderValue::from_static("61"),
+    HeaderValue::from_static("62"),
+    HeaderValue::from_static("63"),
+];
+
+#[inline]
+fn ttft_header_value(ttft_ms: i64) -> HeaderValue {
+    let clamped = ttft_ms.max(0);
+    if (clamped as usize) < TTFT_HEADER_VALUES.len() {
+        return TTFT_HEADER_VALUES[clamped as usize].clone();
+    }
+    let mut buf = itoa::Buffer::new();
+    HeaderValue::from_bytes(buf.format(clamped).as_bytes())
+        .unwrap_or_else(|_| TTFT_HEADER_VALUES[0].clone())
+}
+
+#[inline]
+fn cache_status_header_value(cache_status: &str) -> HeaderValue {
+    match cache_status {
+        "HIT-L1" => VAL_CACHE_HIT_L1.clone(),
+        "MISS" => VAL_CACHE_MISS.clone(),
+        "BYPASS" => VAL_CACHE_BYPASS.clone(),
+        other => HeaderValue::from_str(other).unwrap_or_else(|_| VAL_CACHE_MISS.clone()),
+    }
+}
+
+#[inline]
+fn apply_gw_headers_prebuilt(
+    headers: &mut HeaderMap,
+    provider: HeaderValue,
+    model_used: HeaderValue,
+    cache_status: HeaderValue,
+    ttft_ms: i64,
+    prompt_ref: Option<&str>,
+) {
+    headers.insert(HDR_X_GW_PROVIDER.clone(), provider);
+    headers.insert(HDR_X_GW_MODEL_USED.clone(), model_used);
+    headers.insert(HDR_X_GW_CACHE_STATUS.clone(), cache_status);
+    headers.insert(HDR_X_GW_TTFT_MS.clone(), ttft_header_value(ttft_ms));
+    if let Some(pr) = prompt_ref
+        && let Ok(v) = HeaderValue::from_str(pr)
+    {
+        headers.insert(HDR_X_GW_PROMPT_VERSION.clone(), v);
+    }
 }
 
 fn apply_gw_headers(
@@ -517,23 +657,16 @@ fn apply_gw_headers(
     ttft_ms: i64,
     prompt_ref: Option<&str>,
 ) {
-    if let Ok(v) = HeaderValue::from_str(provider) {
-        headers.insert("x-gw-provider", v);
-    }
-    if let Ok(v) = HeaderValue::from_str(model_used) {
-        headers.insert("x-gw-model-used", v);
-    }
-    if let Ok(v) = HeaderValue::from_str(cache_status) {
-        headers.insert("x-gw-cache-status", v);
-    }
-    if let Ok(v) = HeaderValue::from_str(&ttft_ms.max(0).to_string()) {
-        headers.insert("x-gw-ttft-ms", v);
-    }
-    if let Some(pr) = prompt_ref
-        && let Ok(v) = HeaderValue::from_str(pr)
-    {
-        headers.insert("x-gw-prompt-version", v);
-    }
+    let prov_hdr = match provider {
+        "cache" => VAL_PROV_CACHE.clone(),
+        "local-mock" => VAL_PROV_LOCAL_MOCK.clone(),
+        "local-llm" => VAL_PROV_LOCAL_LLM.clone(),
+        other => HeaderValue::from_str(other).unwrap_or_else(|_| VAL_PROV_LOCAL_LLM.clone()),
+    };
+    let model_hdr =
+        HeaderValue::from_str(model_used).unwrap_or_else(|_| HeaderValue::from_static("unknown"));
+    let cache_hdr = cache_status_header_value(cache_status);
+    apply_gw_headers_prebuilt(headers, prov_hdr, model_hdr, cache_hdr, ttft_ms, prompt_ref);
 }
 
 fn synthesize_sse_bytes(
@@ -650,7 +783,7 @@ fn synthesize_sse_bytes(
 }
 
 /// Builds a `200` JSON or synthesized OpenAI SSE response from an in-memory L1
-/// `CachedCompletionEntry` using zero-copy `Bytes` refcount cloning.
+/// `CachedCompletionEntry` using zero-copy `Bytes` refcount cloning and prebuilt headers.
 pub fn build_memory_cache_hit_response(
     cached: &CachedCompletionEntry,
     is_stream: bool,
@@ -659,16 +792,14 @@ pub fn build_memory_cache_hit_response(
     prompt_ref: Option<&str>,
 ) -> Response {
     if !is_stream {
-        let mut res = Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "application/json; charset=utf-8")
-            .body(Body::from(cached.response_json.clone()))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-        apply_gw_headers(
-            res.headers_mut(),
-            "cache",
-            &cached.model_used,
-            "HIT-L1",
+        let mut res = Response::new(Body::from(cached.response_json.clone()));
+        let headers = res.headers_mut();
+        headers.insert(HDR_CONTENT_TYPE.clone(), VAL_APP_JSON.clone());
+        apply_gw_headers_prebuilt(
+            headers,
+            VAL_PROV_CACHE.clone(),
+            cached.model_used_header.clone(),
+            VAL_CACHE_HIT_L1.clone(),
             ttft_ms,
             prompt_ref,
         );
@@ -693,17 +824,15 @@ pub fn build_memory_cache_hit_response(
         }
     };
 
-    let mut res = Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "text/event-stream; charset=utf-8")
-        .header("cache-control", "no-cache")
-        .body(body)
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-    apply_gw_headers(
-        res.headers_mut(),
-        "cache",
-        &cached.model_used,
-        "HIT-L1",
+    let mut res = Response::new(body);
+    let headers = res.headers_mut();
+    headers.insert(HDR_CONTENT_TYPE.clone(), VAL_TEXT_SSE.clone());
+    headers.insert(HDR_CACHE_CONTROL.clone(), VAL_NO_CACHE.clone());
+    apply_gw_headers_prebuilt(
+        headers,
+        VAL_PROV_CACHE.clone(),
+        cached.model_used_header.clone(),
+        VAL_CACHE_HIT_L1.clone(),
         ttft_ms,
         prompt_ref,
     );
@@ -821,18 +950,49 @@ fn build_mock_reply_content(body: &Value) -> String {
     format!("local-mock: {preview}")
 }
 
+#[derive(Serialize)]
+struct MockMessage<'a> {
+    role: &'static str,
+    content: &'a str,
+}
+
+#[derive(Serialize)]
+struct MockChoice<'a> {
+    index: u8,
+    message: MockMessage<'a>,
+    finish_reason: &'static str,
+}
+
+#[derive(Serialize)]
+struct MockUsage {
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    total_tokens: i64,
+}
+
+#[derive(Serialize)]
+struct MockCompletion<'a> {
+    id: &'a str,
+    object: &'static str,
+    created: i64,
+    model: &'a str,
+    choices: [MockChoice<'a>; 1],
+    usage: MockUsage,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn call_upstream_and_respond(
     state: Arc<AppState>,
     auth: &AuthContext,
-    request_id: &str,
-    route_mode: &str,
+    request_id: RequestId,
+    route_mode: Cow<'static, str>,
     model_used: &str,
     body: &Value,
-    cache_key: &str,
-    cache_status: &str,
+    cache_key_digest: [u8; 32],
+    cache_key_hex: Option<Arc<str>>,
+    cache_status: &'static str,
     allow_cache_write: bool,
-    prompt_ref: Option<&str>,
+    prompt_ref: Option<Arc<str>>,
     est_prompt_tokens: i64,
     start: Instant,
 ) -> Result<Response, GatewayError> {
@@ -845,101 +1005,107 @@ pub async fn call_upstream_and_respond(
         let completion_id = format!("chatcmpl-local-mock-{hit_num}");
         let prompt_tokens = 12i64;
         let completion_tokens = (reply_text.len() as i64 / 4).max(1);
-        let completion = json!({
-            "id": completion_id,
-            "object": "chat.completion",
-            "created": now_sec,
-            "model": model_used,
-            "choices": [{
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": reply_text
+        let usage = MockUsage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens + completion_tokens,
+        };
+        let completion = MockCompletion {
+            id: &completion_id,
+            object: "chat.completion",
+            created: now_sec,
+            model: model_used,
+            choices: [MockChoice {
+                index: 0,
+                message: MockMessage {
+                    role: "assistant",
+                    content: &reply_text,
                 },
-                "finish_reason": "stop"
+                finish_reason: "stop",
             }],
-            "usage": {
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens + completion_tokens
-            }
-        });
+            usage,
+        };
         let response_json = serde_json::to_string(&completion)
             .map_err(|_| GatewayError::internal("Failed to serialize mock completion."))?;
 
         let total_ms = start.elapsed().as_millis() as i64;
         let valid_schema =
-            validate_completion_against_response_format(&completion, body.get("response_format"));
+            match extract_json_schema_from_response_format(body.get("response_format")) {
+                Some(schema) => serde_json::from_str::<Value>(&reply_text)
+                    .ok()
+                    .is_some_and(|v| validate_json_against_schema(&v, schema, 0).is_ok()),
+                None => true,
+            };
         let should_cache =
             allow_cache_write && valid_schema && response_json.len() <= MAX_CACHE_RESPONSE_BYTES;
-        let cache_entry = should_cache.then(|| StoreExactCacheInput {
-            cache_key,
-            tenant_id: &auth.tenant_id,
-            model_used,
-            provider: "local-mock",
-            response_json: &response_json,
-            prompt_tokens,
-            completion_tokens,
-            now_sec,
-            ttl_sec: DEFAULT_EXACT_CACHE_TTL_SEC,
-        });
-
-        let _ = state.db.with_conn_gw(|conn| {
-            store_exact_cache_and_telemetry(
-                conn,
-                cache_entry.as_ref(),
-                &TelemetryInput {
-                    request_id,
-                    tenant_id: &auth.tenant_id,
-                    api_key_id: &auth.api_key_id,
-                    route_mode,
-                    provider: "local-mock",
-                    model_used,
-                    prompt_ref,
-                    experiment_ref: None,
-                    cache_status,
-                    status_code: 200,
-                    error_code: None,
-                    ttft_ms: Some(total_ms),
-                    total_ms,
-                    prompt_tokens,
-                    completion_tokens,
-                    created_at: now_sec,
-                },
-            );
-            Ok(())
-        });
-
         let resp_bytes = Bytes::from(response_json);
-        if should_cache {
-            state.response_cache.insert(
-                cache_key,
-                &auth.tenant_id,
-                Arc::new(CachedCompletionEntry {
-                    model_used: Arc::from(model_used),
-                    provider: Arc::from("local-mock"),
-                    response_json: resp_bytes.clone(),
+        let model_arc: Arc<str> = Arc::from(model_used);
+
+        state.rate_limits.record_tokens(
+            &auth.api_key_id,
+            prompt_tokens.saturating_add(completion_tokens),
+            now_sec,
+        );
+
+        if should_cache && let Some(ref ck_hex) = cache_key_hex {
+            state.db.enqueue_store_exact_cache(QueuedCacheStore {
+                cache_key: Arc::clone(ck_hex),
+                tenant_id: Arc::clone(&auth.tenant_id),
+                model_used: Arc::clone(&model_arc),
+                provider: "local-mock",
+                response_json: resp_bytes.clone(),
+                prompt_tokens,
+                completion_tokens,
+                now_sec,
+                ttl_sec: DEFAULT_EXACT_CACHE_TTL_SEC,
+            });
+            state.response_cache.insert_digest(
+                cache_key_digest,
+                Arc::clone(&auth.tenant_id),
+                Arc::new(CachedCompletionEntry::new(
+                    Arc::clone(ck_hex),
+                    Arc::clone(&model_arc),
+                    Arc::from("local-mock"),
+                    resp_bytes.clone(),
                     prompt_tokens,
                     completion_tokens,
-                    expires_at: now_sec + DEFAULT_EXACT_CACHE_TTL_SEC,
-                    sse_bytes: std::sync::OnceLock::new(),
-                }),
+                    now_sec + DEFAULT_EXACT_CACHE_TTL_SEC,
+                )),
             );
         }
 
+        state.db.enqueue_telemetry(QueuedTelemetry {
+            request_id: request_id.0,
+            tenant_id: Arc::clone(&auth.tenant_id),
+            api_key_id: Arc::clone(&auth.api_key_id),
+            route_mode,
+            provider: "local-mock",
+            model_used: model_arc,
+            prompt_ref: prompt_ref.clone(),
+            experiment_ref: None,
+            cache_status,
+            status_code: 200,
+            error_code: None,
+            ttft_ms: Some(total_ms),
+            total_ms,
+            prompt_tokens,
+            completion_tokens,
+            created_at: now_sec,
+        });
+
+        let prompt_ref_str = prompt_ref.as_deref();
         if !is_stream {
-            let mut res = Response::builder()
-                .status(StatusCode::OK)
-                .header("content-type", "application/json; charset=utf-8")
-                .body(Body::from(resp_bytes))
-                .map_err(|_| GatewayError::internal("Failed to build response."))?;
-            apply_gw_headers(
-                res.headers_mut(),
-                "local-mock",
-                model_used,
-                cache_status,
+            let mut res = Response::new(Body::from(resp_bytes));
+            let headers = res.headers_mut();
+            headers.insert(HDR_CONTENT_TYPE.clone(), VAL_APP_JSON.clone());
+            apply_gw_headers_prebuilt(
+                headers,
+                VAL_PROV_LOCAL_MOCK.clone(),
+                HeaderValue::from_str(model_used)
+                    .unwrap_or_else(|_| HeaderValue::from_static("unknown")),
+                cache_status_header_value(cache_status),
                 total_ms,
-                prompt_ref,
+                prompt_ref_str,
             );
             return Ok(res);
         }
@@ -951,7 +1117,7 @@ pub async fn call_upstream_and_respond(
             "model": model_used,
             "choices": [{
                 "index": 0,
-                "delta": { "role": "assistant", "content": completion["choices"][0]["message"]["content"] },
+                "delta": { "role": "assistant", "content": reply_text },
                 "finish_reason": null
             }]
         });
@@ -968,22 +1134,25 @@ pub async fn call_upstream_and_respond(
             "created": now_sec,
             "model": model_used,
             "choices": [],
-            "usage": completion["usage"]
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens
+            }
         });
         let sse = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: {chunk3}\n\ndata: [DONE]\n\n");
-        let mut res = Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "text/event-stream; charset=utf-8")
-            .header("cache-control", "no-cache")
-            .body(Body::from(sse))
-            .map_err(|_| GatewayError::internal("Failed to build SSE response."))?;
-        apply_gw_headers(
-            res.headers_mut(),
-            "local-mock",
-            model_used,
-            cache_status,
+        let mut res = Response::new(Body::from(sse));
+        let headers = res.headers_mut();
+        headers.insert(HDR_CONTENT_TYPE.clone(), VAL_TEXT_SSE.clone());
+        headers.insert(HDR_CACHE_CONTROL.clone(), VAL_NO_CACHE.clone());
+        apply_gw_headers_prebuilt(
+            headers,
+            VAL_PROV_LOCAL_MOCK.clone(),
+            HeaderValue::from_str(model_used)
+                .unwrap_or_else(|_| HeaderValue::from_static("unknown")),
+            cache_status_header_value(cache_status),
             total_ms,
-            prompt_ref,
+            prompt_ref_str,
         );
         return Ok(res);
     }
@@ -1003,6 +1172,8 @@ pub async fn call_upstream_and_respond(
     } else {
         "application/json"
     };
+    let model_arc: Arc<str> = Arc::from(model_used);
+    let prompt_ref_str = prompt_ref.as_deref();
 
     if !is_stream {
         let state_ref = &state;
@@ -1026,9 +1197,9 @@ pub async fn call_upstream_and_respond(
                         state_ref,
                         auth,
                         request_id,
-                        route_mode,
-                        model_used,
-                        prompt_ref,
+                        route_mode.clone(),
+                        Arc::clone(&model_arc),
+                        prompt_ref.clone(),
                         cache_status,
                         status_code,
                         code,
@@ -1049,9 +1220,9 @@ pub async fn call_upstream_and_respond(
                     state_ref,
                     auth,
                     request_id,
-                    route_mode,
-                    model_used,
-                    prompt_ref,
+                    route_mode.clone(),
+                    Arc::clone(&model_arc),
+                    prompt_ref.clone(),
                     cache_status,
                     status.as_u16() as i64,
                     "upstream_error",
@@ -1075,9 +1246,9 @@ pub async fn call_upstream_and_respond(
                         state_ref,
                         auth,
                         request_id,
-                        route_mode,
-                        model_used,
-                        prompt_ref,
+                        route_mode.clone(),
+                        Arc::clone(&model_arc),
+                        prompt_ref.clone(),
                         cache_status,
                         502,
                         err.code,
@@ -1095,7 +1266,7 @@ pub async fn call_upstream_and_respond(
                     auth,
                     request_id,
                     route_mode,
-                    model_used,
+                    model_arc,
                     prompt_ref,
                     cache_status,
                     504,
@@ -1116,9 +1287,9 @@ pub async fn call_upstream_and_respond(
                 &state,
                 auth,
                 request_id,
-                route_mode,
-                model_used,
-                prompt_ref,
+                route_mode.clone(),
+                Arc::clone(&model_arc),
+                prompt_ref.clone(),
                 cache_status,
                 502,
                 "upstream_error",
@@ -1139,9 +1310,9 @@ pub async fn call_upstream_and_respond(
                     &state,
                     auth,
                     request_id,
-                    route_mode,
-                    model_used,
-                    prompt_ref,
+                    route_mode.clone(),
+                    Arc::clone(&model_arc),
+                    prompt_ref.clone(),
                     cache_status,
                     502,
                     "upstream_error",
@@ -1164,9 +1335,9 @@ pub async fn call_upstream_and_respond(
                     &state,
                     auth,
                     request_id,
-                    route_mode,
-                    model_used,
-                    prompt_ref,
+                    route_mode.clone(),
+                    Arc::clone(&model_arc),
+                    prompt_ref.clone(),
                     cache_status,
                     502,
                     "upstream_error",
@@ -1179,79 +1350,77 @@ pub async fn call_upstream_and_respond(
                     "Local upstream returned malformed JSON.",
                 )
             })?;
-            let (pt, ct) = extract_usage_from_opt(parsed.usage.as_ref());
+            let (pt, ct) = extract_usage_numbers(parsed.usage.as_ref());
             (pt, ct, true)
         };
         let total_ms = start.elapsed().as_millis() as i64;
         let should_cache =
             allow_cache_write && valid_schema && bytes.len() <= MAX_CACHE_RESPONSE_BYTES;
-        let cache_entry = should_cache.then(|| StoreExactCacheInput {
-            cache_key,
-            tenant_id: &auth.tenant_id,
-            model_used,
-            provider: "local-llm",
-            response_json: text,
-            prompt_tokens,
-            completion_tokens,
-            now_sec,
-            ttl_sec: DEFAULT_EXACT_CACHE_TTL_SEC,
-        });
-
-        let _ = state.db.with_conn_gw(|conn| {
-            store_exact_cache_and_telemetry(
-                conn,
-                cache_entry.as_ref(),
-                &TelemetryInput {
-                    request_id,
-                    tenant_id: &auth.tenant_id,
-                    api_key_id: &auth.api_key_id,
-                    route_mode,
-                    provider: "local-llm",
-                    model_used,
-                    prompt_ref,
-                    experiment_ref: None,
-                    cache_status,
-                    status_code: 200,
-                    error_code: None,
-                    ttft_ms: Some(total_ms),
-                    total_ms,
-                    prompt_tokens,
-                    completion_tokens,
-                    created_at: now_sec,
-                },
-            );
-            Ok(())
-        });
-
         let resp_bytes = Bytes::from(bytes);
-        if should_cache {
-            state.response_cache.insert(
-                cache_key,
-                &auth.tenant_id,
-                Arc::new(CachedCompletionEntry {
-                    model_used: Arc::from(model_used),
-                    provider: Arc::from("local-llm"),
-                    response_json: resp_bytes.clone(),
+
+        state.rate_limits.record_tokens(
+            &auth.api_key_id,
+            prompt_tokens.saturating_add(completion_tokens),
+            now_sec,
+        );
+
+        if should_cache && let Some(ref ck_hex) = cache_key_hex {
+            state.db.enqueue_store_exact_cache(QueuedCacheStore {
+                cache_key: Arc::clone(ck_hex),
+                tenant_id: Arc::clone(&auth.tenant_id),
+                model_used: Arc::clone(&model_arc),
+                provider: "local-llm",
+                response_json: resp_bytes.clone(),
+                prompt_tokens,
+                completion_tokens,
+                now_sec,
+                ttl_sec: DEFAULT_EXACT_CACHE_TTL_SEC,
+            });
+            state.response_cache.insert_digest(
+                cache_key_digest,
+                Arc::clone(&auth.tenant_id),
+                Arc::new(CachedCompletionEntry::new(
+                    Arc::clone(ck_hex),
+                    Arc::clone(&model_arc),
+                    Arc::from("local-llm"),
+                    resp_bytes.clone(),
                     prompt_tokens,
                     completion_tokens,
-                    expires_at: now_sec + DEFAULT_EXACT_CACHE_TTL_SEC,
-                    sse_bytes: std::sync::OnceLock::new(),
-                }),
+                    now_sec + DEFAULT_EXACT_CACHE_TTL_SEC,
+                )),
             );
         }
 
-        let mut res = Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "application/json; charset=utf-8")
-            .body(Body::from(resp_bytes))
-            .map_err(|_| GatewayError::internal("Failed to build response."))?;
-        apply_gw_headers(
-            res.headers_mut(),
-            "local-llm",
-            model_used,
+        state.db.enqueue_telemetry(QueuedTelemetry {
+            request_id: request_id.0,
+            tenant_id: Arc::clone(&auth.tenant_id),
+            api_key_id: Arc::clone(&auth.api_key_id),
+            route_mode,
+            provider: "local-llm",
+            model_used: model_arc,
+            prompt_ref: prompt_ref.clone(),
+            experiment_ref: None,
             cache_status,
+            status_code: 200,
+            error_code: None,
+            ttft_ms: Some(total_ms),
             total_ms,
-            prompt_ref,
+            prompt_tokens,
+            completion_tokens,
+            created_at: now_sec,
+        });
+
+        let mut res = Response::new(Body::from(resp_bytes));
+        let headers = res.headers_mut();
+        headers.insert(HDR_CONTENT_TYPE.clone(), VAL_APP_JSON.clone());
+        apply_gw_headers_prebuilt(
+            headers,
+            VAL_PROV_LOCAL_LLM.clone(),
+            HeaderValue::from_str(model_used)
+                .unwrap_or_else(|_| HeaderValue::from_static("unknown")),
+            cache_status_header_value(cache_status),
+            total_ms,
+            prompt_ref_str,
         );
         return Ok(res);
     }
@@ -1278,9 +1447,9 @@ pub async fn call_upstream_and_respond(
                     state_ref,
                     auth,
                     request_id,
-                    route_mode,
-                    model_used,
-                    prompt_ref,
+                    route_mode.clone(),
+                    Arc::clone(&model_arc),
+                    prompt_ref.clone(),
                     cache_status,
                     status_code,
                     code,
@@ -1301,9 +1470,9 @@ pub async fn call_upstream_and_respond(
                 state_ref,
                 auth,
                 request_id,
-                route_mode,
-                model_used,
-                prompt_ref,
+                route_mode.clone(),
+                Arc::clone(&model_arc),
+                prompt_ref.clone(),
                 cache_status,
                 status.as_u16() as i64,
                 "upstream_error",
@@ -1334,9 +1503,9 @@ pub async fn call_upstream_and_respond(
                         state_ref,
                         auth,
                         request_id,
-                        route_mode,
-                        model_used,
-                        prompt_ref,
+                        route_mode.clone(),
+                        Arc::clone(&model_arc),
+                        prompt_ref.clone(),
                         cache_status,
                         502,
                         "upstream_error",
@@ -1356,9 +1525,9 @@ pub async fn call_upstream_and_respond(
             state_ref,
             auth,
             request_id,
-            route_mode,
-            model_used,
-            prompt_ref,
+            route_mode.clone(),
+            Arc::clone(&model_arc),
+            prompt_ref.clone(),
             cache_status,
             502,
             "upstream_error",
@@ -1380,7 +1549,7 @@ pub async fn call_upstream_and_respond(
                 auth,
                 request_id,
                 route_mode,
-                model_used,
+                model_arc,
                 prompt_ref,
                 cache_status,
                 504,
@@ -1401,18 +1570,15 @@ pub async fn call_upstream_and_respond(
     let (tx, rx) = mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(16);
 
     let state_bg = Arc::clone(&state);
-    let tenant_id = auth.tenant_id.clone();
-    let api_key_id = auth.api_key_id.clone();
-    let request_id_owned = request_id.to_string();
-    let route_mode_owned = route_mode.to_string();
+    let tenant_id = Arc::clone(&auth.tenant_id);
+    let api_key_id = Arc::clone(&auth.api_key_id);
     let model_used_owned = model_used.to_string();
-    let cache_key_owned = cache_key.to_string();
-    let cache_status_owned = cache_status.to_string();
-    let prompt_ref_owned = prompt_ref.map(ToOwned::to_owned);
+    let model_arc_bg = Arc::clone(&model_arc);
+    let prompt_ref_bg = prompt_ref.clone();
     let response_format_owned = body.get("response_format").cloned();
 
     tokio::spawn(async move {
-        let mut capture = SseCacheCollector::new(allow_cache_write, model_used_owned.clone());
+        let mut capture = SseCacheCollector::new(allow_cache_write, model_used_owned);
         let mut stream_error_code: Option<&'static str> = None;
 
         let first_for_capture = first_chunk.clone();
@@ -1441,7 +1607,7 @@ pub async fn call_upstream_and_respond(
                             "code": "upstream_stream_error",
                             "message": format!("Upstream stream terminated unexpectedly: {msg}"),
                             "type": "gateway_error",
-                            "request_id": request_id_owned,
+                            "request_id": request_id.as_str(),
                         }
                     });
                     let _ = tx
@@ -1460,7 +1626,7 @@ pub async fn call_upstream_and_respond(
                             "code": "upstream_timeout",
                             "message": "Upstream stream timed out waiting for next chunk.",
                             "type": "gateway_error",
-                            "request_id": request_id_owned,
+                            "request_id": request_id.as_str(),
                         }
                     });
                     let _ = tx
@@ -1497,6 +1663,14 @@ pub async fn call_upstream_and_respond(
             (0, 0)
         };
 
+        if ok {
+            state_bg.rate_limits.record_tokens(
+                &api_key_id,
+                prompt_tokens.saturating_add(completion_tokens),
+                now_sec,
+            );
+        }
+
         let cached_json = if ok
             && let Some(completion_val) = collected.completion.take()
             && validate_completion_against_response_format(
@@ -1506,80 +1680,72 @@ pub async fn call_upstream_and_respond(
             && let Ok(json_str) = serde_json::to_string(&completion_val)
             && json_str.len() <= MAX_CACHE_RESPONSE_BYTES
         {
-            Some(json_str)
+            Some(Bytes::from(json_str))
         } else {
             None
         };
 
-        let _ = state_bg.db.with_conn_gw(|conn| {
-            let cache_entry = cached_json.as_deref().map(|json_str| StoreExactCacheInput {
-                cache_key: &cache_key_owned,
-                tenant_id: &tenant_id,
-                model_used: &model_used_owned,
+        if let Some(resp_bytes) = cached_json
+            && let Some(ref ck_hex) = cache_key_hex
+        {
+            state_bg.db.enqueue_store_exact_cache(QueuedCacheStore {
+                cache_key: Arc::clone(ck_hex),
+                tenant_id: Arc::clone(&tenant_id),
+                model_used: Arc::clone(&model_arc_bg),
                 provider: "local-llm",
-                response_json: json_str,
+                response_json: resp_bytes.clone(),
                 prompt_tokens,
                 completion_tokens,
                 now_sec,
                 ttl_sec: DEFAULT_EXACT_CACHE_TTL_SEC,
             });
-
-            store_exact_cache_and_telemetry(
-                conn,
-                cache_entry.as_ref(),
-                &TelemetryInput {
-                    request_id: &request_id_owned,
-                    tenant_id: &tenant_id,
-                    api_key_id: &api_key_id,
-                    route_mode: &route_mode_owned,
-                    provider: "local-llm",
-                    model_used: &model_used_owned,
-                    prompt_ref: prompt_ref_owned.as_deref(),
-                    experiment_ref: None,
-                    cache_status: &cache_status_owned,
-                    status_code,
-                    error_code: stream_error_code,
-                    ttft_ms: Some(ttft_ms),
-                    total_ms,
+            state_bg.response_cache.insert_digest(
+                cache_key_digest,
+                Arc::clone(&tenant_id),
+                Arc::new(CachedCompletionEntry::new(
+                    Arc::clone(ck_hex),
+                    Arc::clone(&model_arc_bg),
+                    Arc::from("local-llm"),
+                    resp_bytes,
                     prompt_tokens,
                     completion_tokens,
-                    created_at: now_sec,
-                },
-            );
-            Ok(())
-        });
-
-        if let Some(json_str) = cached_json {
-            state_bg.response_cache.insert(
-                &cache_key_owned,
-                &tenant_id,
-                Arc::new(CachedCompletionEntry {
-                    model_used: Arc::from(model_used_owned.as_str()),
-                    provider: Arc::from("local-llm"),
-                    response_json: Bytes::from(json_str),
-                    prompt_tokens,
-                    completion_tokens,
-                    expires_at: now_sec + DEFAULT_EXACT_CACHE_TTL_SEC,
-                    sse_bytes: std::sync::OnceLock::new(),
-                }),
+                    now_sec + DEFAULT_EXACT_CACHE_TTL_SEC,
+                )),
             );
         }
+
+        state_bg.db.enqueue_telemetry(QueuedTelemetry {
+            request_id: request_id.0,
+            tenant_id,
+            api_key_id,
+            route_mode,
+            provider: "local-llm",
+            model_used: model_arc_bg,
+            prompt_ref: prompt_ref_bg,
+            experiment_ref: None,
+            cache_status,
+            status_code,
+            error_code: stream_error_code,
+            ttft_ms: Some(ttft_ms),
+            total_ms,
+            prompt_tokens,
+            completion_tokens,
+            created_at: now_sec,
+        });
     });
 
     let body_stream = tokio_stream_from_mpsc(rx);
-    let mut res = Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "text/event-stream; charset=utf-8")
-        .header("cache-control", "no-cache")
-        .body(Body::from_stream(body_stream))
-        .map_err(|_| GatewayError::internal("Failed to build SSE stream response."))?;
-    apply_gw_headers(
-        res.headers_mut(),
-        "local-llm",
-        model_used,
-        cache_status,
+    let mut res = Response::new(Body::from_stream(body_stream));
+    let headers = res.headers_mut();
+    headers.insert(HDR_CONTENT_TYPE.clone(), VAL_TEXT_SSE.clone());
+    headers.insert(HDR_CACHE_CONTROL.clone(), VAL_NO_CACHE.clone());
+    apply_gw_headers_prebuilt(
+        headers,
+        VAL_PROV_LOCAL_LLM.clone(),
+        HeaderValue::from_str(model_used).unwrap_or_else(|_| HeaderValue::from_static("unknown")),
+        cache_status_header_value(cache_status),
         ttft_ms,
-        prompt_ref,
+        prompt_ref_str,
     );
     Ok(res)
 }
@@ -1649,40 +1815,34 @@ async fn read_bounded_upstream_bytes(resp: reqwest::Response) -> Result<Vec<u8>,
 fn record_upstream_error(
     state: &AppState,
     auth: &AuthContext,
-    request_id: &str,
-    route_mode: &str,
-    model_used: &str,
-    prompt_ref: Option<&str>,
-    cache_status: &str,
+    request_id: RequestId,
+    route_mode: Cow<'static, str>,
+    model_used: Arc<str>,
+    prompt_ref: Option<Arc<str>>,
+    cache_status: &'static str,
     status_code: i64,
-    error_code: &str,
+    error_code: &'static str,
     start: Instant,
     now_sec: i64,
 ) {
     let total_ms = start.elapsed().as_millis() as i64;
-    let _ = state.db.with_conn_gw(|conn| {
-        write_telemetry_best_effort(
-            conn,
-            &TelemetryInput {
-                request_id,
-                tenant_id: &auth.tenant_id,
-                api_key_id: &auth.api_key_id,
-                route_mode,
-                provider: "local-llm",
-                model_used,
-                prompt_ref,
-                experiment_ref: None,
-                cache_status,
-                status_code,
-                error_code: Some(error_code),
-                ttft_ms: None,
-                total_ms,
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                created_at: now_sec,
-            },
-        );
-        Ok(())
+    state.db.enqueue_telemetry(QueuedTelemetry {
+        request_id: request_id.0,
+        tenant_id: Arc::clone(&auth.tenant_id),
+        api_key_id: Arc::clone(&auth.api_key_id),
+        route_mode,
+        provider: "local-llm",
+        model_used,
+        prompt_ref,
+        experiment_ref: None,
+        cache_status,
+        status_code,
+        error_code: Some(error_code),
+        ttft_ms: None,
+        total_ms,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        created_at: now_sec,
     });
 }
 
@@ -1767,6 +1927,7 @@ struct SseLineBuffer {
     buf: Vec<u8>,
     cursor: usize,
     frame_data: String,
+    pending_single: Option<(usize, usize)>,
     has_data_line: bool,
 }
 
@@ -1775,10 +1936,19 @@ impl SseLineBuffer {
         self.buf.len().saturating_sub(self.cursor)
     }
 
+    fn materialize_pending_if_needed(&mut self) {
+        if let Some((ps, pe)) = self.pending_single.take()
+            && let Ok(text) = std::str::from_utf8(&self.buf[ps..pe])
+        {
+            self.frame_data.push_str(text);
+        }
+    }
+
     fn compact_if_needed(&mut self) {
         if self.cursor == 0 {
             return;
         }
+        self.materialize_pending_if_needed();
         if self.cursor >= self.buf.len() {
             self.buf.clear();
             self.cursor = 0;
@@ -1827,6 +1997,7 @@ impl SseLineBuffer {
         self.buf.clear();
         self.cursor = 0;
         self.frame_data.clear();
+        self.pending_single = None;
         self.has_data_line = false;
     }
 }
@@ -2045,24 +2216,40 @@ impl SseCacheCollector {
         if line.is_empty() {
             if self.line_buf.has_data_line {
                 self.line_buf.has_data_line = false;
-                self.state.dispatch_payload(&self.line_buf.frame_data);
-                self.line_buf.frame_data.clear();
+                if let Some((ps, pe)) = self.line_buf.pending_single.take() {
+                    if let Ok(payload) = std::str::from_utf8(&self.line_buf.buf[ps..pe]) {
+                        self.state.dispatch_payload(payload);
+                    }
+                } else {
+                    self.state.dispatch_payload(&self.line_buf.frame_data);
+                    self.line_buf.frame_data.clear();
+                }
             }
             return;
         }
         if let Some(rest) = line.strip_prefix("data:") {
-            let data = rest.strip_prefix(' ').unwrap_or(rest);
-            if self.line_buf.frame_data.len().saturating_add(data.len())
-                > MAX_CACHE_RESPONSE_BYTES * 4
-            {
+            let data_offset = start + 5 + usize::from(rest.starts_with(' '));
+            let data_len = end.saturating_sub(data_offset);
+            let existing_len = self
+                .line_buf
+                .pending_single
+                .map_or(self.line_buf.frame_data.len(), |(ps, pe)| {
+                    pe.saturating_sub(ps)
+                });
+            if existing_len.saturating_add(data_len) > MAX_CACHE_RESPONSE_BYTES * 4 {
                 self.disable_all();
                 return;
             }
-            if self.line_buf.has_data_line {
+            if !self.line_buf.has_data_line {
+                self.line_buf.pending_single = Some((data_offset, end));
+                self.line_buf.has_data_line = true;
+            } else {
+                self.line_buf.materialize_pending_if_needed();
                 self.line_buf.frame_data.push('\n');
+                if let Ok(data) = std::str::from_utf8(&self.line_buf.buf[data_offset..end]) {
+                    self.line_buf.frame_data.push_str(data);
+                }
             }
-            self.line_buf.frame_data.push_str(data);
-            self.line_buf.has_data_line = true;
         }
     }
 
@@ -2099,8 +2286,14 @@ impl SseCacheCollector {
         }
         if self.state.parse_enabled && self.line_buf.has_data_line {
             self.line_buf.has_data_line = false;
-            self.state.dispatch_payload(&self.line_buf.frame_data);
-            self.line_buf.frame_data.clear();
+            if let Some((ps, pe)) = self.line_buf.pending_single.take() {
+                if let Ok(payload) = std::str::from_utf8(&self.line_buf.buf[ps..pe]) {
+                    self.state.dispatch_payload(payload);
+                }
+            } else {
+                self.state.dispatch_payload(&self.line_buf.frame_data);
+                self.line_buf.frame_data.clear();
+            }
         }
 
         let state = self.state;

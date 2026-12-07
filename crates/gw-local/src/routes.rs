@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -9,8 +10,8 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_util::StreamExt;
-use gw_core::{CanonicalCacheInputView, canonical_cache_key_ref, scrub_pii_cow};
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use gw_core::{CanonicalCacheInputView, canonical_cache_key_digest_ref, scrub_pii_cow};
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -18,11 +19,10 @@ use crate::AppState;
 use crate::auth::{
     AuthContext, GatewayError, RequestId, generate_base62_secret, hmac_key_hash, parse_csv_list,
 };
-use crate::cache::{CachedCompletionEntry, LoadedPrompt};
+use crate::cache::{BodyMemoEntry, CachedCompletionEntry, LoadedPrompt, fast_hash_bytes};
 use crate::db::{
-    TelemetryInput, bump_exact_cache_hit_and_telemetry, check_and_increment_rate_limit,
-    estimate_input_tokens_from_len, load_provider_health, unix_now_sec,
-    write_telemetry_best_effort,
+    QueuedTelemetry, estimate_input_tokens_from_len, load_provider_health,
+    lookup_exact_cache_readonly, unix_now_sec,
 };
 use crate::upstream::{
     build_memory_cache_hit_response, call_upstream_and_respond, validate_json_against_schema,
@@ -50,7 +50,7 @@ async fn read_bounded_bytes(
     headers: &HeaderMap,
     body: Body,
     max_bytes: usize,
-) -> Result<Vec<u8>, GatewayError> {
+) -> Result<Bytes, GatewayError> {
     let mut initial_cap = 0usize;
     if let Some(len_header) = headers.get("content-length") {
         let len_str = len_header
@@ -71,7 +71,33 @@ async fn read_bounded_bytes(
     }
 
     let mut stream = body.into_data_stream();
-    let mut buf = Vec::with_capacity(initial_cap);
+    let Some(first_res) = stream.next().await else {
+        return Ok(Bytes::new());
+    };
+    let first = first_res.map_err(|_| GatewayError::bad_request("Failed to read request body."))?;
+    if first.len() > max_bytes {
+        return Err(GatewayError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            format!("Request body exceeds maximum size of {max_bytes} bytes."),
+        ));
+    }
+    let Some(second_res) = stream.next().await else {
+        return Ok(first);
+    };
+    let second =
+        second_res.map_err(|_| GatewayError::bad_request("Failed to read request body."))?;
+    if first.len().saturating_add(second.len()) > max_bytes {
+        return Err(GatewayError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            format!("Request body exceeds maximum size of {max_bytes} bytes."),
+        ));
+    }
+
+    let mut buf = Vec::with_capacity(initial_cap.max(first.len() + second.len()));
+    buf.extend_from_slice(&first);
+    buf.extend_from_slice(&second);
     while let Some(chunk_res) = stream.next().await {
         let chunk =
             chunk_res.map_err(|_| GatewayError::bad_request("Failed to read request body."))?;
@@ -84,7 +110,7 @@ async fn read_bounded_bytes(
         }
         buf.extend_from_slice(&chunk);
     }
-    Ok(buf)
+    Ok(Bytes::from(buf))
 }
 
 async fn read_bounded_json_with_len(
@@ -158,13 +184,13 @@ pub async fn health() -> Response {
     )
 }
 
-pub async fn not_found_handler(Extension(RequestId(request_id)): Extension<RequestId>) -> Response {
-    GatewayError::not_found("Route not found.").into_response_with_id(&request_id)
+pub async fn not_found_handler(Extension(request_id): Extension<RequestId>) -> Response {
+    GatewayError::not_found("Route not found.").into_response_with_id(request_id.as_str())
 }
 
 pub async fn route_admin_keys(
     State(state): State<Arc<AppState>>,
-    Extension(RequestId(request_id)): Extension<RequestId>,
+    Extension(request_id): Extension<RequestId>,
     Query(query): Query<HashMap<String, String>>,
     method: Method,
     headers: HeaderMap,
@@ -177,12 +203,12 @@ pub async fn route_admin_keys(
             "Method {other} is not allowed on /admin/keys."
         ))),
     };
-    respond(res, &request_id)
+    respond(res, request_id.as_str())
 }
 
 pub async fn route_admin_key_by_id(
     State(state): State<Arc<AppState>>,
-    Extension(RequestId(request_id)): Extension<RequestId>,
+    Extension(request_id): Extension<RequestId>,
     Path(key_id): Path<String>,
     method: Method,
 ) -> Response {
@@ -193,7 +219,7 @@ pub async fn route_admin_key_by_id(
             "Method {method} is not allowed on /admin/keys/:id."
         )))
     };
-    respond(res, &request_id)
+    respond(res, request_id.as_str())
 }
 
 fn parse_string_list_field(
@@ -402,7 +428,7 @@ fn handle_list_keys(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let keys = state.db.with_conn_gw(|conn| {
+    let keys = state.db.with_read_conn_gw(|conn| {
         let mut out = Vec::new();
         let sql = if tenant_filter.is_some() {
             "SELECT id, tenant_id, name, key_prefix, scopes, allowed_routes,
@@ -455,6 +481,7 @@ fn handle_list_keys(
 }
 
 fn handle_revoke_key(state: &AppState, key_id: &str) -> Result<Response, GatewayError> {
+    state.db.flush();
     let changed = state.db.with_conn_gw(|conn| {
         let exists: Option<String> = {
             let mut stmt = conn
@@ -475,6 +502,7 @@ fn handle_revoke_key(state: &AppState, key_id: &str) -> Result<Response, Gateway
     })?;
     let _ = changed;
     state.auth_cache.invalidate_by_key_id(key_id);
+    state.rate_limits.invalidate_key(key_id);
 
     Ok(json_ok(
         StatusCode::OK,
@@ -488,21 +516,22 @@ fn handle_revoke_key(state: &AppState, key_id: &str) -> Result<Response, Gateway
 
 pub async fn route_admin_overview(
     State(state): State<Arc<AppState>>,
-    Extension(RequestId(request_id)): Extension<RequestId>,
+    Extension(request_id): Extension<RequestId>,
     method: Method,
 ) -> Response {
     if method != Method::GET {
         return GatewayError::method_not_allowed(format!(
             "Method {method} is not allowed on /admin/overview."
         ))
-        .into_response_with_id(&request_id);
+        .into_response_with_id(request_id.as_str());
     }
 
+    state.db.flush();
     let now_sec = unix_now_sec();
     let since_sec = now_sec - 86_400;
     let local_provider = state.local_provider_name();
 
-    let res = state.db.with_conn_gw(|conn| {
+    let res = state.db.with_read_conn_gw(|conn| {
         let (total_requests, error_count, hit_l1, hit_l2, miss, bypass): (i64, i64, i64, i64, i64, i64) = {
             let mut stmt = conn
                 .prepare_cached(
@@ -588,12 +617,12 @@ pub async fn route_admin_overview(
         ))
     });
 
-    respond(res, &request_id)
+    respond(res, request_id.as_str())
 }
 
 pub async fn route_admin_logs(
     State(state): State<Arc<AppState>>,
-    Extension(RequestId(request_id)): Extension<RequestId>,
+    Extension(request_id): Extension<RequestId>,
     Query(query): Query<HashMap<String, String>>,
     method: Method,
 ) -> Response {
@@ -601,8 +630,10 @@ pub async fn route_admin_logs(
         return GatewayError::method_not_allowed(format!(
             "Method {method} is not allowed on /admin/logs."
         ))
-        .into_response_with_id(&request_id);
+        .into_response_with_id(request_id.as_str());
     }
+
+    state.db.flush();
 
     let res = (|| -> Result<Response, GatewayError> {
         let tenant_id = query
@@ -686,7 +717,7 @@ pub async fn route_admin_logs(
             binds.len()
         );
 
-        let logs = state.db.with_conn_gw(|conn| {
+        let logs = state.db.with_read_conn_gw(|conn| {
             let mut stmt = conn
                 .prepare(&sql)
                 .map_err(|_| GatewayError::internal("Failed to prepare request_logs query."))?;
@@ -728,12 +759,12 @@ pub async fn route_admin_logs(
         ))
     })();
 
-    respond(res, &request_id)
+    respond(res, request_id.as_str())
 }
 
 pub async fn route_admin_cache_purge(
     State(state): State<Arc<AppState>>,
-    Extension(RequestId(request_id)): Extension<RequestId>,
+    Extension(request_id): Extension<RequestId>,
     method: Method,
     headers: HeaderMap,
     body: Body,
@@ -742,10 +773,11 @@ pub async fn route_admin_cache_purge(
         return GatewayError::method_not_allowed(format!(
             "Method {method} is not allowed on /admin/cache/purge."
         ))
-        .into_response_with_id(&request_id);
+        .into_response_with_id(request_id.as_str());
     }
 
     let res = async {
+        state.db.flush();
         let raw =
             read_bounded_optional_json(&headers, body, state.config.max_request_bytes).await?;
         let obj = raw
@@ -841,7 +873,7 @@ pub async fn route_admin_cache_purge(
     }
     .await;
 
-    respond(res, &request_id)
+    respond(res, request_id.as_str())
 }
 
 fn parse_prompt_spec(spec: &str) -> Result<(String, Option<i64>), GatewayError> {
@@ -940,7 +972,7 @@ fn load_prompt_by_spec(
         .filter(|v| v.is_object());
 
     Ok(LoadedPrompt {
-        prompt_ref: format!("{slug}@v{version}"),
+        prompt_ref: Arc::from(format!("{slug}@v{version}")),
         slug,
         version,
         system_template,
@@ -957,7 +989,7 @@ fn load_prompt_cached(state: &AppState, spec: &str) -> Result<Arc<LoadedPrompt>,
     let loaded = Arc::new(
         state
             .db
-            .with_conn_gw(|conn| load_prompt_by_spec(conn, trimmed))?,
+            .with_read_conn_gw(|conn| load_prompt_by_spec(conn, trimmed))?,
     );
     state.prompt_cache.insert(trimmed, Arc::clone(&loaded));
     Ok(loaded)
@@ -965,7 +997,7 @@ fn load_prompt_cached(state: &AppState, spec: &str) -> Result<Arc<LoadedPrompt>,
 
 pub async fn route_admin_prompts(
     State(state): State<Arc<AppState>>,
-    Extension(RequestId(request_id)): Extension<RequestId>,
+    Extension(request_id): Extension<RequestId>,
     Query(query): Query<HashMap<String, String>>,
     method: Method,
     headers: HeaderMap,
@@ -978,7 +1010,7 @@ pub async fn route_admin_prompts(
             "Method {other} is not allowed on /admin/prompts."
         ))),
     };
-    respond(res, &request_id)
+    respond(res, request_id.as_str())
 }
 
 fn handle_list_prompts(
@@ -1023,7 +1055,7 @@ fn handle_list_prompts(
          FROM prompts {where_clause} ORDER BY slug ASC, version DESC"
     );
 
-    let prompts = state.db.with_conn_gw(|conn| {
+    let prompts = state.db.with_read_conn_gw(|conn| {
         let mut stmt = conn
             .prepare(&sql)
             .map_err(|_| GatewayError::internal("Failed to query prompts."))?;
@@ -1226,7 +1258,7 @@ async fn handle_create_prompt(
 
 pub async fn route_admin_prompt_by_id(
     State(state): State<Arc<AppState>>,
-    Extension(RequestId(request_id)): Extension<RequestId>,
+    Extension(request_id): Extension<RequestId>,
     Path(prompt_id): Path<String>,
     method: Method,
     headers: HeaderMap,
@@ -1239,7 +1271,7 @@ pub async fn route_admin_prompt_by_id(
             "Method {method} is not allowed on /admin/prompts/:id."
         )))
     };
-    respond(res, &request_id)
+    respond(res, request_id.as_str())
 }
 
 async fn handle_patch_prompt(
@@ -1349,7 +1381,7 @@ async fn handle_patch_prompt(
 
 pub async fn route_v1_models(
     State(state): State<Arc<AppState>>,
-    Extension(RequestId(request_id)): Extension<RequestId>,
+    Extension(request_id): Extension<RequestId>,
     Extension(auth): Extension<Arc<AuthContext>>,
     method: Method,
 ) -> Response {
@@ -1357,12 +1389,14 @@ pub async fn route_v1_models(
         return GatewayError::method_not_allowed(format!(
             "Method {method} is not allowed on /v1/models."
         ))
-        .into_response_with_id(&request_id);
+        .into_response_with_id(request_id.as_str());
     }
 
     let now_sec = unix_now_sec();
-    let res = state.db.with_conn_gw(|conn| {
-        check_and_increment_rate_limit(conn, &auth, 0, now_sec)?;
+    let res = (|| -> Result<Response, GatewayError> {
+        state
+            .rate_limits
+            .check_and_increment(&state.db, &auth, 0, now_sec)?;
         let mut data = Vec::new();
         for &route in VIRTUAL_ROUTE_MODELS {
             if auth.allows_route(route) {
@@ -1387,9 +1421,9 @@ pub async fn route_v1_models(
                 "data": data,
             }),
         ))
-    });
+    })();
 
-    respond(res, &request_id)
+    respond(res, request_id.as_str())
 }
 
 fn validate_chat_body(raw: &Value) -> Result<(), GatewayError> {
@@ -1521,13 +1555,25 @@ fn apply_prompt_to_body(
     Ok(body)
 }
 
+#[inline]
+fn static_route_cow(route: &str) -> Cow<'static, str> {
+    match route {
+        "auto:fastest" => Cow::Borrowed("auto:fastest"),
+        "auto:smart" => Cow::Borrowed("auto:smart"),
+        "auto:quota" => Cow::Borrowed("auto:quota"),
+        "auto:distilled" => Cow::Borrowed("auto:distilled"),
+        "explicit" => Cow::Borrowed("explicit"),
+        other => Cow::Owned(other.to_string()),
+    }
+}
+
 fn resolve_route_and_model(
     headers: &HeaderMap,
     body: &Value,
     auth: &AuthContext,
     prompt_default_route: Option<&str>,
     default_local_model: &str,
-) -> Result<(String, String, String), GatewayError> {
+) -> Result<(Cow<'static, str>, String, String), GatewayError> {
     if let Some(m) = body.get("model")
         && !m.is_string()
     {
@@ -1563,9 +1609,9 @@ fn resolve_route_and_model(
                 ));
             }
             let clean_em = format!("{trimmed_prov}:{trimmed_model}");
-            ("explicit".to_string(), Some(clean_em))
-        } else if VIRTUAL_ROUTE_MODELS.contains(&hr) {
-            (hr.to_string(), None)
+            (Cow::Borrowed("explicit"), Some(clean_em))
+        } else if let Some(&static_r) = VIRTUAL_ROUTE_MODELS.iter().find(|&&r| r == hr) {
+            (Cow::Borrowed(static_r), None)
         } else {
             return Err(GatewayError::bad_request(format!(
                 "Invalid X-GW-Route value '{hr}'."
@@ -1573,16 +1619,16 @@ fn resolve_route_and_model(
         }
     } else if let Some(bm) = body_model {
         if bm.starts_with("auto:") {
-            if !VIRTUAL_ROUTE_MODELS.contains(&bm) {
+            let Some(&static_r) = VIRTUAL_ROUTE_MODELS.iter().find(|&&r| r == bm) else {
                 return Err(GatewayError::bad_request(format!(
                     "Invalid auto route mode '{bm}'."
                 )));
-            }
-            (bm.to_string(), None)
+            };
+            (Cow::Borrowed(static_r), None)
         } else if matches!(bm, "gpt-4o") {
-            ("auto:smart".to_string(), None)
+            (Cow::Borrowed("auto:smart"), None)
         } else if matches!(bm, "gpt-4o-mini" | "gpt-3.5-turbo") {
-            ("auto:fastest".to_string(), None)
+            (Cow::Borrowed("auto:fastest"), None)
         } else if let Some((prov, model_part)) = bm.split_once(':') {
             let trimmed_prov = prov.trim();
             let trimmed_model = model_part.trim();
@@ -1592,22 +1638,22 @@ fn resolve_route_and_model(
                 )));
             }
             let clean_em = format!("{trimmed_prov}:{trimmed_model}");
-            ("explicit".to_string(), Some(clean_em))
+            (Cow::Borrowed("explicit"), Some(clean_em))
         } else if let Some(pdr) = prompt_default_route
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            (pdr.to_string(), Some(bm.trim().to_string()))
+            (static_route_cow(pdr), Some(bm.trim().to_string()))
         } else {
-            ("auto:fastest".to_string(), Some(bm.trim().to_string()))
+            (Cow::Borrowed("auto:fastest"), Some(bm.trim().to_string()))
         }
     } else if let Some(pdr) = prompt_default_route
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        (pdr.to_string(), None)
+        (static_route_cow(pdr), None)
     } else {
-        ("auto:fastest".to_string(), None)
+        (Cow::Borrowed("auto:fastest"), None)
     };
 
     if !auth.allows_route(&route_mode) {
@@ -1624,7 +1670,7 @@ fn resolve_route_and_model(
     } else if let Some(ref em) = explicit_model {
         format!("{route_mode}:{}", em.trim())
     } else {
-        route_mode.clone()
+        route_mode.as_ref().to_string()
     };
 
     let upstream_model = match explicit_model {
@@ -1703,36 +1749,236 @@ fn evaluate_cacheability(headers: &HeaderMap, body: &Value, auth: &AuthContext) 
     }
 }
 
-async fn execute_chat_pipeline(
+fn parse_and_validate_chat_bytes(raw_bytes: &[u8]) -> Result<Value, GatewayError> {
+    let text = std::str::from_utf8(raw_bytes)
+        .map_err(|_| GatewayError::bad_request("Request body must be valid UTF-8."))?;
+    if text.trim().is_empty() {
+        return Err(GatewayError::bad_request("Request body is empty."));
+    }
+    let val = serde_json::from_str::<Value>(text)
+        .map_err(|_| GatewayError::bad_request("Malformed JSON request body."))?;
+    validate_chat_body(&val)?;
+    Ok(val)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_l1_or_l2_hit(
+    state: &AppState,
+    auth: &AuthContext,
+    request_id: RequestId,
+    route_mode: Cow<'static, str>,
+    prompt_ref: Option<&Arc<str>>,
+    cache_key_digest: [u8; 32],
+    cache_key_hex: Option<&Arc<str>>,
+    is_stream: bool,
+    start: Instant,
+    now_sec: i64,
+) -> Result<(Option<Response>, Option<Arc<str>>), GatewayError> {
+    if let Some(mem_hit) =
+        state
+            .response_cache
+            .get_digest(cache_key_digest, &auth.tenant_id, now_sec)
+    {
+        let total_ms = start.elapsed().as_millis() as i64;
+        state.db.enqueue_bump_cache_hit(
+            Arc::clone(&mem_hit.cache_key_hex),
+            Arc::clone(&auth.tenant_id),
+        );
+        state.db.enqueue_telemetry(QueuedTelemetry {
+            request_id: request_id.0,
+            tenant_id: Arc::clone(&auth.tenant_id),
+            api_key_id: Arc::clone(&auth.api_key_id),
+            route_mode: route_mode.clone(),
+            provider: "cache",
+            model_used: Arc::clone(&mem_hit.model_used),
+            prompt_ref: prompt_ref.cloned(),
+            experiment_ref: None,
+            cache_status: "HIT-L1",
+            status_code: 200,
+            error_code: None,
+            ttft_ms: Some(total_ms),
+            total_ms,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            created_at: now_sec,
+        });
+        let resp = build_memory_cache_hit_response(
+            &mem_hit,
+            is_stream,
+            request_id.as_str(),
+            total_ms,
+            prompt_ref.map(|p| p.as_ref()),
+        );
+        return Ok((Some(resp), Some(mem_hit.cache_key_hex.clone())));
+    }
+
+    let ck_hex: Arc<str> = match cache_key_hex {
+        Some(h) => Arc::clone(h),
+        None => Arc::from(hex::encode(cache_key_digest)),
+    };
+
+    if let Some(cached) = state.db.with_read_conn_gw(|conn| {
+        lookup_exact_cache_readonly(conn, &ck_hex, &auth.tenant_id, now_sec)
+    })? {
+        let total_ms = start.elapsed().as_millis() as i64;
+        let entry = Arc::new(CachedCompletionEntry::new(
+            Arc::clone(&ck_hex),
+            Arc::from(cached.model_used.as_str()),
+            Arc::from(cached.provider.as_str()),
+            Bytes::from(cached.response_json),
+            cached.prompt_tokens,
+            cached.completion_tokens,
+            cached.expires_at,
+        ));
+        state.response_cache.insert_digest(
+            cache_key_digest,
+            Arc::clone(&auth.tenant_id),
+            Arc::clone(&entry),
+        );
+        state
+            .db
+            .enqueue_bump_cache_hit(Arc::clone(&ck_hex), Arc::clone(&auth.tenant_id));
+        state.db.enqueue_telemetry(QueuedTelemetry {
+            request_id: request_id.0,
+            tenant_id: Arc::clone(&auth.tenant_id),
+            api_key_id: Arc::clone(&auth.api_key_id),
+            route_mode: route_mode.clone(),
+            provider: "cache",
+            model_used: Arc::clone(&entry.model_used),
+            prompt_ref: prompt_ref.cloned(),
+            experiment_ref: None,
+            cache_status: "HIT-L1",
+            status_code: 200,
+            error_code: None,
+            ttft_ms: Some(total_ms),
+            total_ms,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            created_at: now_sec,
+        });
+        let resp = build_memory_cache_hit_response(
+            &entry,
+            is_stream,
+            request_id.as_str(),
+            total_ms,
+            prompt_ref.map(|p| p.as_ref()),
+        );
+        return Ok((Some(resp), Some(ck_hex)));
+    }
+
+    Ok((None, Some(ck_hex)))
+}
+
+async fn execute_chat_pipeline_bytes(
     state: Arc<AppState>,
     headers: &HeaderMap,
-    raw_body: Value,
-    raw_byte_len: usize,
+    raw_bytes: Bytes,
     auth: &AuthContext,
-    request_id: &str,
+    request_id: RequestId,
 ) -> Result<Response, GatewayError> {
     let start = Instant::now();
     let now_sec = unix_now_sec();
-    let est_tokens = estimate_input_tokens_from_len(raw_byte_len);
+
+    let route_hdr = header_str(headers, "x-gw-route");
+    let model_hdr = header_str(headers, "x-gw-model");
+    let cache_hdr = header_str(headers, "x-gw-cache");
+    let privacy_hdr = header_str(headers, "x-data-privacy");
+    let prompt_hdr = header_str(headers, "x-gw-prompt");
+    let prompt_mode_hdr = header_str(headers, "x-gw-prompt-mode");
+    let prompt_gen = state.prompt_cache.generation();
+    let auth_privacy_strict = auth.privacy_mode == "strict";
+    let body_hash = fast_hash_bytes(&raw_bytes);
+
+    if let Some(memo) = state.body_memo_cache.get(
+        body_hash,
+        &raw_bytes,
+        &auth.tenant_id,
+        route_hdr,
+        model_hdr,
+        cache_hdr,
+        privacy_hdr,
+        prompt_hdr,
+        prompt_mode_hdr,
+        auth_privacy_strict,
+        prompt_gen,
+    ) {
+        state
+            .rate_limits
+            .check_and_increment(&state.db, auth, memo.est_tokens, now_sec)?;
+
+        if !auth.allows_route(&memo.route_mode) {
+            return Err(GatewayError::forbidden(format!(
+                "Route mode '{}' is not allowed for this API key.",
+                memo.route_mode
+            )));
+        }
+
+        if memo.allow_read
+            && let (Some(resp), _) = serve_l1_or_l2_hit(
+                &state,
+                auth,
+                request_id,
+                memo.route_mode.clone(),
+                memo.prompt_ref.as_ref(),
+                memo.cache_key,
+                Some(&memo.cache_key_hex),
+                memo.is_stream,
+                start,
+                now_sec,
+            )?
+        {
+            return Ok(resp);
+        }
+
+        let raw_body = parse_and_validate_chat_bytes(&raw_bytes)?;
+        let effective_body = if let Some(spec) = prompt_hdr {
+            let prompt = load_prompt_cached(&state, spec)?;
+            apply_prompt_to_body(raw_body, &prompt, prompt_mode_hdr)?
+        } else {
+            raw_body
+        };
+
+        let cache_status = if memo.allow_read { "MISS" } else { "BYPASS" };
+        let ck_hex = (memo.allow_read || memo.allow_write).then_some(memo.cache_key_hex);
+        return call_upstream_and_respond(
+            state,
+            auth,
+            request_id,
+            memo.route_mode,
+            &memo.model_used,
+            &effective_body,
+            memo.cache_key,
+            ck_hex,
+            cache_status,
+            memo.allow_write,
+            memo.prompt_ref,
+            memo.est_tokens,
+            start,
+        )
+        .await;
+    }
+
+    let raw_len = raw_bytes.len();
+    let raw_body = parse_and_validate_chat_bytes(&raw_bytes)?;
+    let est_tokens = estimate_input_tokens_from_len(raw_len);
 
     state
-        .db
-        .with_conn_gw(|conn| check_and_increment_rate_limit(conn, auth, est_tokens, now_sec))?;
+        .rate_limits
+        .check_and_increment(&state.db, auth, est_tokens, now_sec)?;
 
-    let prompt_spec = header_str(headers, "x-gw-prompt");
-    let loaded_prompt = if let Some(spec) = prompt_spec {
+    let loaded_prompt = if let Some(spec) = prompt_hdr {
         Some(load_prompt_cached(&state, spec)?)
     } else {
         None
     };
 
     let effective_body = if let Some(ref prompt) = loaded_prompt {
-        apply_prompt_to_body(raw_body, prompt, header_str(headers, "x-gw-prompt-mode"))?
+        apply_prompt_to_body(raw_body, prompt, prompt_mode_hdr)?
     } else {
         raw_body
     };
 
-    let prompt_ref = loaded_prompt.as_ref().map(|p| p.prompt_ref.as_str());
+    let prompt_ref: Option<Arc<str>> = loaded_prompt.as_ref().map(|p| Arc::clone(&p.prompt_ref));
     let prompt_default_route = loaded_prompt.as_ref().map(|p| p.default_route.as_str());
 
     let (route_mode, model_group, model_used) = resolve_route_and_model(
@@ -1743,11 +1989,36 @@ async fn execute_chat_pipeline(
         &state.config.llm_model,
     )?;
 
+    let (allow_read, allow_write) = evaluate_cacheability(headers, &effective_body, auth);
+    let is_stream = effective_body
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if !allow_read && !allow_write {
+        return call_upstream_and_respond(
+            state,
+            auth,
+            request_id,
+            route_mode,
+            &model_used,
+            &effective_body,
+            [0u8; 32],
+            None,
+            "BYPASS",
+            false,
+            prompt_ref,
+            est_tokens,
+            start,
+        )
+        .await;
+    }
+
     let canonical_view = CanonicalCacheInputView {
         tenant_scope: Some(&auth.tenant_id),
-        route_mode: Some(&route_mode),
+        route_mode: Some(route_mode.as_ref()),
         model_group: Some(&model_group),
-        prompt_ref,
+        prompt_ref: prompt_ref.as_deref(),
         experiment_variant: Some("none"),
         temperature: effective_body.get("temperature").and_then(Value::as_f64),
         max_tokens: effective_body
@@ -1766,129 +2037,54 @@ async fn execute_chat_pipeline(
             .and_then(Value::as_array)
             .map(Vec::as_slice),
     };
-    let cache_key = canonical_cache_key_ref(&canonical_view)
+    let cache_key_digest = canonical_cache_key_digest_ref(&canonical_view)
         .map_err(|e| GatewayError::bad_request(format!("Invalid cache key input: {e}")))?;
 
-    let (allow_read, allow_write) = evaluate_cacheability(headers, &effective_body, auth);
-    let is_stream = effective_body
-        .get("stream")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let (maybe_hit, maybe_hex) = if allow_read {
+        serve_l1_or_l2_hit(
+            &state,
+            auth,
+            request_id,
+            route_mode.clone(),
+            prompt_ref.as_ref(),
+            cache_key_digest,
+            None,
+            is_stream,
+            start,
+            now_sec,
+        )?
+    } else {
+        (None, None)
+    };
 
-    if allow_read {
-        if let Some(mem_hit) = state
-            .response_cache
-            .get(&cache_key, &auth.tenant_id, now_sec)
-        {
-            let total_ms = start.elapsed().as_millis() as i64;
-            let _ = state.db.with_conn_gw(|conn| {
-                bump_exact_cache_hit_and_telemetry(
-                    conn,
-                    &cache_key,
-                    &auth.tenant_id,
-                    &TelemetryInput {
-                        request_id,
-                        tenant_id: &auth.tenant_id,
-                        api_key_id: &auth.api_key_id,
-                        route_mode: &route_mode,
-                        provider: "cache",
-                        model_used: &mem_hit.model_used,
-                        prompt_ref,
-                        experiment_ref: None,
-                        cache_status: "HIT-L1",
-                        status_code: 200,
-                        error_code: None,
-                        ttft_ms: Some(total_ms),
-                        total_ms,
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        created_at: now_sec,
-                    },
-                );
-                Ok(())
-            });
-            return Ok(build_memory_cache_hit_response(
-                &mem_hit, is_stream, request_id, total_ms, prompt_ref,
-            ));
-        }
+    let cache_key_hex: Arc<str> =
+        maybe_hex.unwrap_or_else(|| Arc::from(hex::encode(cache_key_digest)));
+    state.body_memo_cache.insert(BodyMemoEntry {
+        body_hash,
+        raw_bytes,
+        tenant_id: Arc::clone(&auth.tenant_id),
+        route_hdr: route_hdr.map(Box::from),
+        model_hdr: model_hdr.map(Box::from),
+        cache_hdr: cache_hdr.map(Box::from),
+        privacy_hdr: privacy_hdr.map(Box::from),
+        prompt_hdr: prompt_hdr.map(Box::from),
+        prompt_mode_hdr: prompt_mode_hdr.map(Box::from),
+        auth_privacy_strict,
+        prompt_gen,
+        route_mode: route_mode.clone(),
+        model_group: Arc::from(model_group.as_str()),
+        model_used: Arc::from(model_used.as_str()),
+        prompt_ref: prompt_ref.clone(),
+        allow_read,
+        allow_write,
+        is_stream,
+        est_tokens,
+        cache_key: cache_key_digest,
+        cache_key_hex: Arc::clone(&cache_key_hex),
+    });
 
-        let hit = state.db.with_conn_gw(|conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|_| GatewayError::internal("Failed to begin cache lookup transaction."))?;
-            let mut stmt = tx
-                .prepare_cached(
-                    "SELECT cache_key, tenant_id, vector_id, model_used, provider,
-                            response_json, prompt_tokens, completion_tokens, expires_at
-                     FROM exact_cache
-                     WHERE cache_key = ?1 AND tenant_id = ?2 AND expires_at > ?3
-                     LIMIT 1",
-                )
-                .map_err(|_| GatewayError::internal("Failed to prepare exact_cache query."))?;
-            let row = stmt
-                .query_row(params![cache_key, auth.tenant_id, now_sec], |r| {
-                    Ok(crate::db::CachedCompletion {
-                        cache_key: r.get(0)?,
-                        tenant_id: r.get(1)?,
-                        vector_id: r.get(2)?,
-                        model_used: r.get(3)?,
-                        provider: r.get(4)?,
-                        response_json: r.get(5)?,
-                        prompt_tokens: r.get(6)?,
-                        completion_tokens: r.get(7)?,
-                        expires_at: r.get(8)?,
-                    })
-                })
-                .optional()
-                .map_err(|_| GatewayError::internal("Failed to query exact_cache."))?;
-            drop(stmt);
-            if let Some(ref cached) = row {
-                let total_ms = start.elapsed().as_millis() as i64;
-                crate::db::bump_exact_cache_hit(&tx, &cache_key, &auth.tenant_id);
-                let _ = tx.commit();
-                let entry = Arc::new(CachedCompletionEntry {
-                    model_used: Arc::from(cached.model_used.as_str()),
-                    provider: Arc::from(cached.provider.as_str()),
-                    response_json: Bytes::from(cached.response_json.clone()),
-                    prompt_tokens: cached.prompt_tokens,
-                    completion_tokens: cached.completion_tokens,
-                    expires_at: cached.expires_at,
-                    sse_bytes: std::sync::OnceLock::new(),
-                });
-                state
-                    .response_cache
-                    .insert(&cache_key, &auth.tenant_id, Arc::clone(&entry));
-                write_telemetry_best_effort(
-                    conn,
-                    &TelemetryInput {
-                        request_id,
-                        tenant_id: &auth.tenant_id,
-                        api_key_id: &auth.api_key_id,
-                        route_mode: &route_mode,
-                        provider: "cache",
-                        model_used: &entry.model_used,
-                        prompt_ref,
-                        experiment_ref: None,
-                        cache_status: "HIT-L1",
-                        status_code: 200,
-                        error_code: None,
-                        ttft_ms: Some(total_ms),
-                        total_ms,
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        created_at: now_sec,
-                    },
-                );
-                return Ok(Some((entry, total_ms)));
-            }
-            Ok(None)
-        })?;
-
-        if let Some((entry, total_ms)) = hit {
-            return Ok(build_memory_cache_hit_response(
-                &entry, is_stream, request_id, total_ms, prompt_ref,
-            ));
-        }
+    if let Some(resp) = maybe_hit {
+        return Ok(resp);
     }
 
     let cache_status = if allow_read { "MISS" } else { "BYPASS" };
@@ -1896,10 +2092,142 @@ async fn execute_chat_pipeline(
         state,
         auth,
         request_id,
-        &route_mode,
+        route_mode,
         &model_used,
         &effective_body,
-        &cache_key,
+        cache_key_digest,
+        Some(cache_key_hex),
+        cache_status,
+        allow_write,
+        prompt_ref,
+        est_tokens,
+        start,
+    )
+    .await
+}
+
+async fn execute_chat_pipeline_value(
+    state: Arc<AppState>,
+    headers: &HeaderMap,
+    raw_body: Value,
+    raw_byte_len: usize,
+    auth: &AuthContext,
+    request_id: RequestId,
+) -> Result<Response, GatewayError> {
+    let start = Instant::now();
+    let now_sec = unix_now_sec();
+    let est_tokens = estimate_input_tokens_from_len(raw_byte_len);
+
+    state
+        .rate_limits
+        .check_and_increment(&state.db, auth, est_tokens, now_sec)?;
+
+    let prompt_spec = header_str(headers, "x-gw-prompt");
+    let loaded_prompt = if let Some(spec) = prompt_spec {
+        Some(load_prompt_cached(&state, spec)?)
+    } else {
+        None
+    };
+
+    let effective_body = if let Some(ref prompt) = loaded_prompt {
+        apply_prompt_to_body(raw_body, prompt, header_str(headers, "x-gw-prompt-mode"))?
+    } else {
+        raw_body
+    };
+
+    let prompt_ref: Option<Arc<str>> = loaded_prompt.as_ref().map(|p| Arc::clone(&p.prompt_ref));
+    let prompt_default_route = loaded_prompt.as_ref().map(|p| p.default_route.as_str());
+
+    let (route_mode, model_group, model_used) = resolve_route_and_model(
+        headers,
+        &effective_body,
+        auth,
+        prompt_default_route,
+        &state.config.llm_model,
+    )?;
+
+    let (allow_read, allow_write) = evaluate_cacheability(headers, &effective_body, auth);
+    let is_stream = effective_body
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if !allow_read && !allow_write {
+        return call_upstream_and_respond(
+            state,
+            auth,
+            request_id,
+            route_mode,
+            &model_used,
+            &effective_body,
+            [0u8; 32],
+            None,
+            "BYPASS",
+            false,
+            prompt_ref,
+            est_tokens,
+            start,
+        )
+        .await;
+    }
+
+    let canonical_view = CanonicalCacheInputView {
+        tenant_scope: Some(&auth.tenant_id),
+        route_mode: Some(route_mode.as_ref()),
+        model_group: Some(&model_group),
+        prompt_ref: prompt_ref.as_deref(),
+        experiment_variant: Some("none"),
+        temperature: effective_body.get("temperature").and_then(Value::as_f64),
+        max_tokens: effective_body
+            .get("max_tokens")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                effective_body
+                    .get("max_completion_tokens")
+                    .and_then(Value::as_u64)
+            }),
+        response_format: effective_body.get("response_format"),
+        tools: effective_body.get("tools"),
+        tool_choice: effective_body.get("tool_choice"),
+        messages: effective_body
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice),
+    };
+    let cache_key_digest = canonical_cache_key_digest_ref(&canonical_view)
+        .map_err(|e| GatewayError::bad_request(format!("Invalid cache key input: {e}")))?;
+
+    let ck_hex = if allow_read {
+        let (maybe_hit, maybe_hex) = serve_l1_or_l2_hit(
+            &state,
+            auth,
+            request_id,
+            route_mode.clone(),
+            prompt_ref.as_ref(),
+            cache_key_digest,
+            None,
+            is_stream,
+            start,
+            now_sec,
+        )?;
+        if let Some(resp) = maybe_hit {
+            return Ok(resp);
+        }
+        maybe_hex
+    } else {
+        Some(Arc::from(hex::encode(cache_key_digest)))
+    };
+
+    let cache_status = if allow_read { "MISS" } else { "BYPASS" };
+    call_upstream_and_respond(
+        state,
+        auth,
+        request_id,
+        route_mode,
+        &model_used,
+        &effective_body,
+        cache_key_digest,
+        ck_hex,
         cache_status,
         allow_write,
         prompt_ref,
@@ -1911,7 +2239,7 @@ async fn execute_chat_pipeline(
 
 pub async fn route_v1_chat_completions(
     State(state): State<Arc<AppState>>,
-    Extension(RequestId(request_id)): Extension<RequestId>,
+    Extension(request_id): Extension<RequestId>,
     Extension(auth): Extension<Arc<AuthContext>>,
     method: Method,
     headers: HeaderMap,
@@ -1921,7 +2249,7 @@ pub async fn route_v1_chat_completions(
         return GatewayError::method_not_allowed(format!(
             "Method {method} is not allowed on /v1/chat/completions."
         ))
-        .into_response_with_id(&request_id);
+        .into_response_with_id(request_id.as_str());
     }
 
     let res = async {
@@ -1930,23 +2258,24 @@ pub async fn route_v1_chat_completions(
                 "API key does not have required 'chat' scope.",
             ));
         }
-        let (raw_body, raw_len) =
-            read_bounded_json_with_len(&headers, body, state.config.max_request_bytes).await?;
-        validate_chat_body(&raw_body)?;
-        execute_chat_pipeline(state, &headers, raw_body, raw_len, &auth, &request_id).await
+        let raw_bytes = read_bounded_bytes(&headers, body, state.config.max_request_bytes).await?;
+        if raw_bytes.is_empty() {
+            return Err(GatewayError::bad_request("Request body is required."));
+        }
+        execute_chat_pipeline_bytes(state, &headers, raw_bytes, &auth, request_id).await
     }
     .await;
 
-    respond(res, &request_id)
+    respond(res, request_id.as_str())
 }
 
-pub async fn route_sse(Extension(RequestId(request_id)): Extension<RequestId>) -> Response {
+pub async fn route_sse(Extension(request_id): Extension<RequestId>) -> Response {
     GatewayError::new(
         StatusCode::GONE,
         "gone",
         "Legacy GET /sse endpoint is removed; use POST /mcp for Stateless Streamable HTTP.",
     )
-    .into_response_with_id(&request_id)
+    .into_response_with_id(request_id.as_str())
 }
 
 fn json_rpc_result(id: Value, result: Value) -> Response {
@@ -2036,7 +2365,7 @@ async fn run_mcp_chat_tool(
     state: Arc<AppState>,
     source_headers: &HeaderMap,
     auth: &AuthContext,
-    request_id: &str,
+    request_id: RequestId,
     chat_body: Value,
     route: Option<&str>,
     prompt_spec: Option<&str>,
@@ -2075,7 +2404,7 @@ async fn run_mcp_chat_tool(
     }
 
     let raw_byte_len = serde_json::to_string(&effective_body).map_or(0, |s| s.len());
-    let res = execute_chat_pipeline(
+    let res = execute_chat_pipeline_value(
         state,
         &synthetic_headers,
         effective_body,
@@ -2151,7 +2480,7 @@ fn validate_extracted_json(
 
 pub async fn route_mcp(
     State(state): State<Arc<AppState>>,
-    Extension(RequestId(request_id)): Extension<RequestId>,
+    Extension(request_id): Extension<RequestId>,
     Extension(auth): Extension<Arc<AuthContext>>,
     method: Method,
     headers: HeaderMap,
@@ -2161,12 +2490,12 @@ pub async fn route_mcp(
         return GatewayError::method_not_allowed(
             "Method not allowed; use POST /mcp for Stateless Streamable HTTP.",
         )
-        .into_response_with_id(&request_id);
+        .into_response_with_id(request_id.as_str());
     }
 
     if !auth.has_scope("mcp") {
         return GatewayError::forbidden("API key does not have required 'mcp' scope.")
-            .into_response_with_id(&request_id);
+            .into_response_with_id(request_id.as_str());
     }
 
     let raw = match read_bounded_json(&headers, body, state.config.max_request_bytes).await {
@@ -2174,7 +2503,7 @@ pub async fn route_mcp(
         Err(err) if err.code == "invalid_request" => {
             return json_rpc_error(Value::Null, -32700, "Parse error");
         }
-        Err(err) => return err.into_response_with_id(&request_id),
+        Err(err) => return err.into_response_with_id(request_id.as_str()),
     };
 
     let Some(obj) = raw.as_object() else {
@@ -2224,7 +2553,7 @@ pub async fn route_mcp(
         ),
         "tools/list" => json_rpc_result(safe_id, json!({ "tools": mcp_tools_list() })),
         "prompts/list" => {
-            let res = state.db.with_conn_gw(|conn| {
+            let res = state.db.with_read_conn_gw(|conn| {
                 let mut stmt = conn
                     .prepare_cached(
                         "SELECT slug, version, default_route, json_schema
@@ -2261,7 +2590,7 @@ pub async fn route_mcp(
             });
             match res {
                 Ok(prompts) => json_rpc_result(safe_id, json!({ "prompts": prompts })),
-                Err(err) => err.into_response_with_id(&request_id),
+                Err(err) => err.into_response_with_id(request_id.as_str()),
             }
         }
         "prompts/get" => {
@@ -2283,7 +2612,7 @@ pub async fn route_mcp(
                 Ok(prompt) => json_rpc_result(
                     safe_id,
                     json!({
-                        "description": prompt.prompt_ref,
+                        "description": &*prompt.prompt_ref,
                         "messages": [{
                             "role": "user",
                             "content": { "type": "text", "text": prompt.system_template }
@@ -2301,7 +2630,7 @@ pub async fn route_mcp(
                 Err(err) if err.status == StatusCode::NOT_FOUND => {
                     json_rpc_error(safe_id, -32004, err.message)
                 }
-                Err(err) => err.into_response_with_id(&request_id),
+                Err(err) => err.into_response_with_id(request_id.as_str()),
             }
         }
         "tools/call" => {
@@ -2311,7 +2640,7 @@ pub async fn route_mcp(
                 obj.get("params"),
                 &headers,
                 &auth,
-                &request_id,
+                request_id,
             )
             .await
         }
@@ -2325,7 +2654,7 @@ async fn handle_mcp_tools_call(
     params: Option<&Value>,
     headers: &HeaderMap,
     auth: &AuthContext,
-    request_id: &str,
+    request_id: RequestId,
 ) -> Response {
     let Some(params_obj) = params.and_then(Value::as_object) else {
         return json_rpc_error(rpc_id, -32602, "Invalid params: expected an object.");
@@ -2531,10 +2860,13 @@ async fn handle_mcp_tools_call(
             let now_sec = unix_now_sec();
             let local_provider = state.local_provider_name();
             state
-                .db
-                .with_conn_gw(|conn| {
-                    check_and_increment_rate_limit(conn, auth, 0, now_sec)?;
-                    load_provider_health(conn, now_sec, local_provider)
+                .rate_limits
+                .check_and_increment(&state.db, auth, 0, now_sec)
+                .and_then(|()| {
+                    state.db.flush();
+                    state.db.with_read_conn_gw(|conn| {
+                        load_provider_health(conn, now_sec, local_provider)
+                    })
                 })
                 .map(|providers| {
                     let payload = json!({ "providers": providers });
@@ -2646,7 +2978,7 @@ async fn handle_mcp_tools_call(
                 let (valid, data, schema_error) =
                     validate_extracted_json(&raw_out, effective_schema);
                 let payload = json!({
-                    "prompt_ref": prompt_version.unwrap_or_else(|| loaded.prompt_ref.clone()),
+                    "prompt_ref": prompt_version.unwrap_or_else(|| loaded.prompt_ref.to_string()),
                     "schema_valid": valid,
                     "data": data,
                     "raw": raw_out,

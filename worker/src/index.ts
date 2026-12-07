@@ -14,6 +14,7 @@ import {
   verifyVirtualKey,
   verifyVirtualKeyWithRateLimit,
 } from "./auth";
+import { invalidateL0Cache } from "./cache";
 import {
   handleAdminLogs,
   handleAdminOverview,
@@ -21,9 +22,22 @@ import {
   handleListModels,
 } from "./chat";
 import { handleEmbeddings } from "./embeddings";
-import { GatewayError, errorResponse } from "./errors";
+import { GatewayError, errorResponse, parseJsonBodyWithLength } from "./errors";
 import { handleMcpRequest } from "./mcp";
+import { getUtcDayIso } from "./utils";
 import type { Env } from "./types";
+
+const DEFAULT_MAX_REQUEST_BYTES = 65536;
+
+function parseMaxRequestBytes(raw: string | undefined): number {
+  if (typeof raw !== "string") {
+    return DEFAULT_MAX_REQUEST_BYTES;
+  }
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0
+    ? Math.floor(parsed)
+    : DEFAULT_MAX_REQUEST_BYTES;
+}
 
 function hasRequiredSecrets(env: Env): boolean {
   const hasAdminToken =
@@ -193,11 +207,22 @@ export default {
           );
         }
 
-        // Enforce 401 before 404 on all /v1/* and /mcp routes.
+        // Enforce 401 before 404/400/413 on all /v1/* and /mcp routes.
         const isPrefetchRoute =
           pathname === "/v1/chat/completions" ||
           pathname === "/v1/embeddings" ||
           pathname === "/v1/models";
+        const preReadBodyPromise =
+          pathname === "/v1/chat/completions" &&
+          req.method === "POST" &&
+          (req.headers.has("authorization") || req.headers.has("x-internal-token"))
+            ? parseJsonBodyWithLength<unknown>(
+                req,
+                parseMaxRequestBytes(env.MAX_REQUEST_BYTES),
+              )
+            : undefined;
+        preReadBodyPromise?.catch(() => {});
+
         const { auth, rateLimitSnapshot } = isPrefetchRoute
           ? await verifyVirtualKeyWithRateLimit(req, env)
           : { auth: await verifyVirtualKey(req, env), rateLimitSnapshot: undefined };
@@ -217,6 +242,7 @@ export default {
             auth,
             requestId,
             rateLimitSnapshot,
+            preReadBodyPromise,
           );
           return withRequestId(res, requestId);
         }
@@ -296,7 +322,7 @@ export default {
     const nowSec = Math.floor(Date.now() / 1000);
     const retentionCutoffSec = nowSec - 7 * 86400;
     const flywheelRetentionCutoffSec = nowSec - 14 * 86400;
-    const todayUtc = new Date(nowSec * 1000).toISOString().slice(0, 10);
+    const todayUtc = getUtcDayIso(nowSec);
 
     // Purge expired L2 Vectorize entries + over-50k LRU rows before deleting
     // those exact rows from D1 so Vectorize never retains orphaned IDs.
@@ -385,6 +411,9 @@ export default {
       );
     }
 
+    if (cacheKeysToDelete.length > 0) {
+      invalidateL0Cache(env.DB, { cacheKeys: cacheKeysToDelete });
+    }
     await env.DB.batch(batchStatements);
   },
 };

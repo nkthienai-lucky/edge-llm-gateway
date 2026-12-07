@@ -38,7 +38,7 @@ const MAX_USAGE_TAIL_BYTES = 4096;
 
 const NEEDLE_RESPONSE = TEXT_ENCODER.encode('"response"');
 const NEEDLE_CHOICES = TEXT_ENCODER.encode('"choices"');
-const NEEDLE_USAGE = TEXT_ENCODER.encode('"usage"');
+const NEEDLE_USAGE = TEXT_ENCODER.encode('"prompt_tokens"');
 const DONE_ONLY_BYTES = TEXT_ENCODER.encode("data: [DONE]\n\n");
 const NL_DONE_BYTES = TEXT_ENCODER.encode("\ndata: [DONE]\n\n");
 const NL2_DONE_BYTES = TEXT_ENCODER.encode("\n\ndata: [DONE]\n\n");
@@ -253,23 +253,63 @@ async function readFirstNonEmptyWithSignal(
   }
 }
 
-async function readWithIdleTimeout(
+interface IdleStreamReader {
+  read(): Promise<ReadableStreamReadResult<Uint8Array>>;
+  dispose(): void;
+}
+
+function createIdleStreamReader(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   idleChunkTimeoutMs: number,
-): Promise<ReadableStreamReadResult<Uint8Array>> {
+): IdleStreamReader {
+  let lastChunkAt = Date.now();
+  let timedOut = false;
+  let closed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        reject(new Error("idle_chunk_timeout"));
-      }, idleChunkTimeoutMs);
-    });
-    return await Promise.race([reader.read(), timeoutPromise]);
-  } finally {
-    if (timer !== undefined) {
-      clearTimeout(timer);
+
+  const scheduleTimer = (delayMs: number) => {
+    if (closed || timedOut) {
+      return;
     }
-  }
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (closed || timedOut) {
+        return;
+      }
+      const elapsed = Date.now() - lastChunkAt;
+      if (elapsed >= idleChunkTimeoutMs) {
+        timedOut = true;
+        void reader.cancel().catch(() => {});
+      } else {
+        scheduleTimer(Math.max(1, idleChunkTimeoutMs - elapsed));
+      }
+    }, delayMs);
+  };
+
+  scheduleTimer(idleChunkTimeoutMs);
+
+  return {
+    async read(): Promise<ReadableStreamReadResult<Uint8Array>> {
+      if (timedOut) {
+        throw new Error("idle_chunk_timeout");
+      }
+      const result = await reader.read();
+      if (timedOut) {
+        throw new Error("idle_chunk_timeout");
+      }
+      if (!result.done && result.value && result.value.byteLength > 0) {
+        lastChunkAt = Date.now();
+      }
+      return result;
+    },
+    dispose(): void {
+      closed = true;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    },
+  };
 }
 
 async function readAllRestWithIdleTimeout(
@@ -289,13 +329,11 @@ async function readAllRestWithIdleTimeout(
 
   const chunks: Uint8Array[] = [firstChunk];
   let totalBytes = firstChunk.byteLength;
+  const idleReader = createIdleStreamReader(reader, idleChunkTimeoutMs);
 
   try {
     while (true) {
-      const { done, value } = await readWithIdleTimeout(
-        reader,
-        idleChunkTimeoutMs,
-      );
+      const { done, value } = await idleReader.read();
       if (done) {
         break;
       }
@@ -314,6 +352,8 @@ async function readAllRestWithIdleTimeout(
   } catch (err) {
     await reader.cancel().catch(() => {});
     throw err;
+  } finally {
+    idleReader.dispose();
   }
 
   return combineChunks(chunks, totalBytes);
@@ -406,10 +446,17 @@ function extractSseFrames(
   buffer: string,
   flush: boolean,
 ): { frames: string[]; rest: string } {
-  const hasTrailingCr = !flush && buffer.endsWith("\r");
-  const head = hasTrailingCr ? buffer.slice(0, -1) : buffer;
-  const normalizedHead = head.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-  const normalized = hasTrailingCr ? `${normalizedHead}\r` : normalizedHead;
+  let normalized = buffer;
+  if (buffer.indexOf("\r") !== -1) {
+    const hasTrailingCr = !flush && buffer.endsWith("\r");
+    const head = hasTrailingCr ? buffer.slice(0, -1) : buffer;
+    const normalizedHead = head.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    normalized = hasTrailingCr ? `${normalizedHead}\r` : normalizedHead;
+  }
+
+  if (!flush && normalized.indexOf("\n\n") === -1) {
+    return { frames: [], rest: normalized };
+  }
 
   const parts = normalized.split("\n\n");
   if (flush) {
@@ -439,33 +486,39 @@ function processSseFrame(
   parsedChunk: Record<string, unknown> | null;
   shouldAbortCapture: boolean;
 } {
-  const dataLines: string[] = [];
   let hasErrorEvent = false;
-  for (const line of frame.split("\n")) {
-    const trimmed = line.trim();
-    if (
-      trimmed.length > 0 &&
-      /^event:\s*error$/i.test(trimmed)
-    ) {
-      hasErrorEvent = true;
-    }
-    if (line.startsWith("data:")) {
-      const content = line.slice(5);
-      dataLines.push(content.startsWith(" ") ? content.slice(1) : content);
-    }
-  }
+  let joined: string;
 
-  if (dataLines.length === 0) {
-    return {
-      outFrame: `${frame}\n\n`,
-      isDone: false,
-      usage: null,
-      parsedChunk: null,
-      shouldAbortCapture: hasErrorEvent,
-    };
-  }
+  if (frame.startsWith("data: ") && frame.indexOf("\n") === -1) {
+    joined = frame.slice(6).trim();
+  } else {
+    const dataLines: string[] = [];
+    for (const line of frame.split("\n")) {
+      const trimmed = line.trim();
+      if (
+        trimmed.length > 0 &&
+        /^event:\s*error$/i.test(trimmed)
+      ) {
+        hasErrorEvent = true;
+      }
+      if (line.startsWith("data:")) {
+        const content = line.slice(5);
+        dataLines.push(content.startsWith(" ") ? content.slice(1) : content);
+      }
+    }
 
-  const joined = dataLines.join("\n").trim();
+    if (dataLines.length === 0) {
+      return {
+        outFrame: `${frame}\n\n`,
+        isDone: false,
+        usage: null,
+        parsedChunk: null,
+        shouldAbortCapture: hasErrorEvent,
+      };
+    }
+
+    joined = dataLines.join("\n").trim();
+  }
   if (joined === "[DONE]") {
     return {
       outFrame: "data: [DONE]\n\n",
@@ -614,8 +667,10 @@ function buildDiagnosticHeaders(
   cacheStatus: CacheStatus,
   ttftMs: number,
   contentType: string,
+  promptRef: string | null = null,
+  experimentRef: string | null = null,
 ): Headers {
-  return new Headers({
+  const headers = new Headers({
     "Content-Type": contentType,
     "X-GW-Request-Id": requestId,
     "X-GW-Provider": candidate.provider,
@@ -623,6 +678,13 @@ function buildDiagnosticHeaders(
     "X-GW-Cache-Status": cacheStatus,
     "X-GW-TTFT-Ms": String(Math.max(0, Math.round(ttftMs))),
   });
+  if (promptRef) {
+    headers.set("X-GW-Prompt-Version", promptRef);
+  }
+  if (experimentRef) {
+    headers.set("X-GW-Experiment", experimentRef);
+  }
+  return headers;
 }
 
 function normalizeWorkersAiJson(
@@ -831,6 +893,8 @@ export async function executeWithFailover(
             cacheStatus,
             ttftMs,
             "application/json; charset=utf-8",
+            promptRef,
+            experimentRef,
           );
 
           opts.onComplete({
@@ -924,6 +988,8 @@ export async function executeWithFailover(
               cacheStatus,
               ttftMs,
               "text/event-stream; charset=utf-8",
+              promptRef,
+              experimentRef,
             );
           } catch (err) {
             await reader.cancel().catch(() => {});
@@ -1138,6 +1204,8 @@ export async function executeWithFailover(
           cacheStatus,
           ttftMs,
           "application/json; charset=utf-8",
+          promptRef,
+          experimentRef,
         );
 
         opts.onComplete({
@@ -1198,6 +1266,8 @@ export async function executeWithFailover(
           cacheStatus,
           ttftMs,
           "text/event-stream; charset=utf-8",
+          promptRef,
+          experimentRef,
         );
       } catch (err) {
         await reader.cancel().catch(() => {});
@@ -1362,14 +1432,18 @@ function appendBoundedChunkPreview(
   return total;
 }
 
-function containsNeedle(haystack: Uint8Array, needle: Uint8Array): boolean {
+function containsNeedle(
+  haystack: Uint8Array,
+  needle: Uint8Array,
+  haystackLen = haystack.byteLength,
+): boolean {
   const nLen = needle.byteLength;
-  if (haystack.byteLength < nLen) {
+  if (haystackLen < nLen) {
     return false;
   }
   const firstByte = needle[0];
   let idx = haystack.indexOf(firstByte);
-  const limit = haystack.byteLength - nLen;
+  const limit = haystackLen - nLen;
   while (idx !== -1 && idx <= limit) {
     let matched = true;
     for (let j = 1; j < nLen; j += 1) {
@@ -1391,6 +1465,7 @@ function containsNeedleWithTail(
   tailLen: number,
   chunk: Uint8Array,
   needle: Uint8Array,
+  scratchBuf: Uint8Array,
 ): boolean {
   if (containsNeedle(chunk, needle)) {
     return true;
@@ -1399,15 +1474,19 @@ function containsNeedleWithTail(
   if (tailLen === 0 || nLen <= 1) {
     return false;
   }
-  const tailSliceLen = Math.min(tailLen, nLen - 1);
-  const chunkSliceLen = Math.min(chunk.byteLength, nLen - 1);
+  const tailSliceLen = Math.min(tailLen, nLen - 1, 48);
+  const chunkSliceLen = Math.min(chunk.byteLength, nLen - 1, 32);
   if (tailSliceLen + chunkSliceLen < nLen) {
     return false;
   }
-  const boundary = new Uint8Array(tailSliceLen + chunkSliceLen);
-  boundary.set(tailBuf.subarray(tailLen - tailSliceLen, tailLen), 0);
-  boundary.set(chunk.subarray(0, chunkSliceLen), tailSliceLen);
-  return containsNeedle(boundary, needle);
+  const tailStart = tailLen - tailSliceLen;
+  for (let i = 0; i < tailSliceLen; i += 1) {
+    scratchBuf[i] = tailBuf[tailStart + i];
+  }
+  for (let i = 0; i < chunkSliceLen; i += 1) {
+    scratchBuf[tailSliceLen + i] = chunk[i];
+  }
+  return containsNeedle(scratchBuf, needle, tailSliceLen + chunkSliceLen);
 }
 
 function updateUnframedBytes(
@@ -1513,8 +1592,8 @@ function computeDoneEofBytes(
 function containsSseDoneFrame(
   bytes: Uint8Array,
   allowEofTermination: boolean,
+  len = bytes.byteLength,
 ): boolean {
-  const len = bytes.byteLength;
   let i = 0;
   while (i < len) {
     // Only match at index 0 or immediately after a raw LF/CR line terminator.
@@ -1564,6 +1643,7 @@ function containsSseDoneWithTail(
   tailBuf: Uint8Array,
   tailLen: number,
   chunk: Uint8Array,
+  scratchBuf: Uint8Array,
 ): boolean {
   if (containsSseDoneFrame(chunk, false)) {
     return true;
@@ -1572,10 +1652,15 @@ function containsSseDoneWithTail(
     return false;
   }
   const tailSliceLen = Math.min(tailLen, 48);
-  const combined = new Uint8Array(tailSliceLen + chunk.byteLength);
-  combined.set(tailBuf.subarray(tailLen - tailSliceLen, tailLen), 0);
-  combined.set(chunk, tailSliceLen);
-  return containsSseDoneFrame(combined, false);
+  const chunkSliceLen = Math.min(chunk.byteLength, 32);
+  const tailStart = tailLen - tailSliceLen;
+  for (let i = 0; i < tailSliceLen; i += 1) {
+    scratchBuf[i] = tailBuf[tailStart + i];
+  }
+  for (let i = 0; i < chunkSliceLen; i += 1) {
+    scratchBuf[tailSliceLen + i] = chunk[i];
+  }
+  return containsSseDoneFrame(scratchBuf, false, tailSliceLen + chunkSliceLen);
 }
 
 function createSseResponseStream(
@@ -1610,6 +1695,7 @@ function createSseResponseStream(
 
   // Pass-through buffers
   const tailBuf = new Uint8Array(64);
+  const boundaryScratch = new Uint8Array(96);
   let tailLen = 0;
   let unframedBytes = 0;
   let capturedRawChunks: Uint8Array[] = [];
@@ -1619,6 +1705,8 @@ function createSseResponseStream(
   let usageTailBuf: Uint8Array | null = null;
   let usageTailLen = 0;
   let usagePending = false;
+  let usagePendingChunks = 0;
+  let idleReader: IdleStreamReader | null = null;
 
   const abortCapture = () => {
     captureAborted = true;
@@ -1714,6 +1802,20 @@ function createSseResponseStream(
   ) => {
     const { frames } = extractSseFrames(rawText, true);
     for (const frame of frames) {
+      const needPreview = doPreview && outputPreviewChars < previewLimit;
+      if (
+        !doCapture &&
+        !needPreview &&
+        frame.indexOf('"prompt_tokens"') === -1 &&
+        frame.indexOf('"usage"') === -1 &&
+        frame.indexOf("[DONE]") === -1
+      ) {
+        if (frame.startsWith("data:")) {
+          streamedOutputChars += Math.max(0, frame.length - 6);
+        }
+        continue;
+      }
+
       const processed = processSseFrame(
         frame,
         ctx.candidate.model,
@@ -1786,7 +1888,7 @@ function createSseResponseStream(
       throw new Error("sse_buffer_exceeded");
     }
 
-    if (!sawDone && containsSseDoneWithTail(tailBuf, tailLen, chunk)) {
+    if (!sawDone && containsSseDoneWithTail(tailBuf, tailLen, chunk, boundaryScratch)) {
       sawDone = true;
     }
 
@@ -1817,9 +1919,18 @@ function createSseResponseStream(
       }
       if (
         usagePending ||
-        containsNeedleWithTail(usageTailBuf, usageTailLen, chunk, NEEDLE_USAGE)
+        containsNeedleWithTail(
+          usageTailBuf,
+          usageTailLen,
+          chunk,
+          NEEDLE_USAGE,
+          boundaryScratch,
+        )
       ) {
-        usagePending = true;
+        if (!usagePending) {
+          usagePending = true;
+          usagePendingChunks = 0;
+        }
         const prefixLen = Math.min(usageTailLen, USAGE_ROLLING_PREFIX_BYTES);
         const combined = new Uint8Array(prefixLen + chunk.byteLength);
         if (prefixLen > 0) {
@@ -1831,6 +1942,13 @@ function createSseResponseStream(
         combined.set(chunk, prefixLen);
         if (extractUsageFromFrameSlice(combined)) {
           usagePending = false;
+          usagePendingChunks = 0;
+        } else {
+          usagePendingChunks += 1;
+          if (usagePendingChunks >= 2) {
+            usagePending = false;
+            usagePendingChunks = 0;
+          }
         }
       }
       usageTailLen = appendTailBytes(usageTailBuf, usageTailLen, chunk);
@@ -2026,36 +2144,62 @@ function createSseResponseStream(
       let ok = true;
       let streamErrorCode: string | null = null;
 
+      idleReader = createIdleStreamReader(ctx.reader, ctx.idleChunkTimeoutMs);
+
       try {
         if (!isWorkersAi) {
           const probeChunks: Uint8Array[] = [ctx.firstChunk];
           let probeBytesTotal = ctx.firstChunk.byteLength;
-          let probeCombined = ctx.firstChunk;
+          const probeTailBuf = new Uint8Array(16);
+          let probeTailLen = 0;
+          let currentProbeChunk: Uint8Array | null = ctx.firstChunk;
           let probeResolved = false;
           let probeEof = false;
 
           while (!cancelled) {
-            if (containsNeedle(probeCombined, NEEDLE_CHOICES)) {
-              useNormalizePath = false;
-              probeResolved = true;
-              break;
-            }
-            if (containsNeedle(probeCombined, NEEDLE_RESPONSE)) {
-              useNormalizePath = true;
-              probeResolved = true;
-              break;
+            if (currentProbeChunk !== null) {
+              if (
+                containsNeedleWithTail(
+                  probeTailBuf,
+                  probeTailLen,
+                  currentProbeChunk,
+                  NEEDLE_CHOICES,
+                  boundaryScratch,
+                )
+              ) {
+                useNormalizePath = false;
+                probeResolved = true;
+                break;
+              }
+              if (
+                containsNeedleWithTail(
+                  probeTailBuf,
+                  probeTailLen,
+                  currentProbeChunk,
+                  NEEDLE_RESPONSE,
+                  boundaryScratch,
+                )
+              ) {
+                useNormalizePath = true;
+                probeResolved = true;
+                break;
+              }
+              probeTailLen = appendTailBytes(
+                probeTailBuf,
+                probeTailLen,
+                currentProbeChunk,
+              );
+              currentProbeChunk = null;
             }
             if (probeBytesTotal >= MAX_FIRST_FRAME_PROBE_BYTES) {
               useNormalizePath = true;
               probeResolved = true;
               break;
             }
-            const { done, value } = await readWithIdleTimeout(
-              ctx.reader,
-              ctx.idleChunkTimeoutMs,
-            );
+            const { done, value } = await idleReader.read();
             if (done || cancelled) {
               probeEof = true;
+              const probeCombined = combineChunks(probeChunks, probeBytesTotal);
               useNormalizePath = !containsSseDoneFrame(probeCombined, true);
               probeResolved = true;
               break;
@@ -2063,7 +2207,7 @@ function createSseResponseStream(
             if (value && value.byteLength > 0) {
               probeChunks.push(value);
               probeBytesTotal += value.byteLength;
-              probeCombined = combineChunks(probeChunks, probeBytesTotal);
+              currentProbeChunk = value;
             }
           }
 
@@ -2072,10 +2216,7 @@ function createSseResponseStream(
               processRawPassThroughChunk(c, streamController);
             }
             while (!cancelled && !probeEof) {
-              const { done, value } = await readWithIdleTimeout(
-                ctx.reader,
-                ctx.idleChunkTimeoutMs,
-              );
+              const { done, value } = await idleReader.read();
               if (done || cancelled) {
                 break;
               }
@@ -2086,7 +2227,7 @@ function createSseResponseStream(
 
             if (!cancelled) {
               if (!sawDone && tailLen > 0) {
-                sawDone = containsSseDoneFrame(tailBuf.subarray(0, tailLen), true);
+                sawDone = containsSseDoneFrame(tailBuf, true, tailLen);
               }
               if (!sawDone) {
                 streamController.enqueue(computeDoneEofBytes(tailBuf, tailLen));
@@ -2105,10 +2246,7 @@ function createSseResponseStream(
             }
 
             while (!cancelled && !probeEof) {
-              const { done, value } = await readWithIdleTimeout(
-                ctx.reader,
-                ctx.idleChunkTimeoutMs,
-              );
+              const { done, value } = await idleReader.read();
               if (done || cancelled) {
                 break;
               }
@@ -2141,10 +2279,7 @@ function createSseResponseStream(
           emitFrames(streamController, false);
 
           while (!cancelled) {
-            const { done, value } = await readWithIdleTimeout(
-              ctx.reader,
-              ctx.idleChunkTimeoutMs,
-            );
+            const { done, value } = await idleReader.read();
             if (done || cancelled) {
               break;
             }
@@ -2195,6 +2330,8 @@ function createSseResponseStream(
           streamController.close();
         }
       } finally {
+        idleReader?.dispose();
+        idleReader = null;
         try {
           ctx.reader.releaseLock();
         } catch {
@@ -2206,6 +2343,8 @@ function createSseResponseStream(
 
     async cancel() {
       cancelled = true;
+      idleReader?.dispose();
+      idleReader = null;
       await ctx.reader.cancel().catch(() => {});
       finalize(true, null);
     },

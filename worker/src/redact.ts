@@ -31,19 +31,35 @@ export function redactSecrets(text: string): string {
   if (text.length < 9) {
     return text;
   }
-  const hasUnderscore = text.indexOf("_") !== -1;
-  const hasDash = text.indexOf("-") !== -1;
   const hasBearer =
-    (text.indexOf("B") !== -1 || text.indexOf("b") !== -1) &&
-    BEARER_CHECK_RE.test(text);
+    text.indexOf("Bearer") !== -1 ||
+    text.indexOf("bearer") !== -1 ||
+    ((text.indexOf("B") !== -1 || text.indexOf("b") !== -1) &&
+      BEARER_CHECK_RE.test(text));
+  const hasUnderscoreKey =
+    text.indexOf("sk_") !== -1 ||
+    text.indexOf("pk_") !== -1 ||
+    text.indexOf("gw_live_") !== -1 ||
+    text.indexOf("gem_") !== -1 ||
+    text.indexOf("mis_") !== -1 ||
+    text.indexOf("pxy_") !== -1;
+  const hasHf = text.indexOf("hf_") !== -1;
+  const hasSkDash = text.indexOf("sk-") !== -1;
+  const hasPkLf = text.indexOf("pk-lf-") !== -1;
+  const hasNvapi = text.indexOf("nvapi-") !== -1;
+  const hasCsk = text.indexOf("csk-") !== -1;
   const hasAIza = text.indexOf("AIza") !== -1;
   const hasAq = text.indexOf("AQ.") !== -1;
   const hasEyj = text.indexOf("eyJ") !== -1;
 
   if (
-    !hasUnderscore &&
-    !hasDash &&
     !hasBearer &&
+    !hasUnderscoreKey &&
+    !hasHf &&
+    !hasSkDash &&
+    !hasPkLf &&
+    !hasNvapi &&
+    !hasCsk &&
     !hasAIza &&
     !hasAq &&
     !hasEyj
@@ -55,13 +71,14 @@ export function redactSecrets(text: string): string {
   if (hasBearer) {
     out = out.replace(BEARER_RE, "Bearer [REDACTED]");
   }
-  if (hasUnderscore) {
+  if (hasUnderscoreKey) {
     out = out.replace(PREFIX_UNDERSCORE_KEY_RE, "[REDACTED_KEY]");
   }
-  if (hasDash) {
-    out = out
-      .replace(LF_KEY_RE, "[REDACTED_KEY]")
-      .replace(SK_DASH_KEY_RE, "[REDACTED_KEY]");
+  if (hasSkDash || hasPkLf) {
+    out = out.replace(LF_KEY_RE, "[REDACTED_KEY]");
+  }
+  if (hasSkDash) {
+    out = out.replace(SK_DASH_KEY_RE, "[REDACTED_KEY]");
   }
   if (hasAIza) {
     out = out.replace(AIZA_KEY_RE, "[REDACTED_KEY]");
@@ -69,13 +86,13 @@ export function redactSecrets(text: string): string {
   if (hasAq) {
     out = out.replace(AQ_KEY_RE, "[REDACTED_KEY]");
   }
-  if (hasDash) {
+  if (hasNvapi) {
     out = out.replace(NVAPI_KEY_RE, "[REDACTED_KEY]");
   }
-  if (hasUnderscore) {
+  if (hasHf) {
     out = out.replace(HF_KEY_RE, "[REDACTED_KEY]");
   }
-  if (hasDash) {
+  if (hasCsk) {
     out = out.replace(CSK_KEY_RE, "[REDACTED_KEY]");
   }
   if (hasEyj) {

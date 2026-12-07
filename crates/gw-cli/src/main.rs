@@ -4,6 +4,9 @@ use clap::Parser;
 use gw_cli::control::{Cli, execute_command};
 use gw_core::scrub_pii;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();

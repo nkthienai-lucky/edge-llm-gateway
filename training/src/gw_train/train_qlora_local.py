@@ -2,7 +2,7 @@
 
 Enforces strict 8 GB VRAM safety bounds (`max_seq_length <= 2048`,
 `per_device_train_batch_size == 1`, `gradient_accumulation_steps >= 16`,
-`lora_r <= 16`, `lora_alpha == 32`, `optim == "paged_adamw_8bit"`) and applies
+`lora_r <= 16`, `lora_alpha == 32`, `optim == "adamw_8bit"` default) and applies
 `filter_training_leakage` against `eval/held_out.jsonl` before any training step.
 """
 
@@ -10,9 +10,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import importlib.util
+import inspect
 import json
+import logging
 import math
+import os
 import sys
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
@@ -36,8 +40,10 @@ REQUIRED_BATCH_SIZE = 1
 MIN_GRAD_ACCUM_STEPS = 16
 DEFAULT_LORA_R = 16
 DEFAULT_LORA_ALPHA = 32
-REQUIRED_OPTIM = "paged_adamw_8bit"
-ALLOWED_OPTIMS = frozenset({"paged_adamw_8bit", "adamw_8bit", "adamw_torch_fused"})
+DEFAULT_OPTIM = "adamw_8bit"
+REQUIRED_OPTIM = DEFAULT_OPTIM
+ALLOWED_OPTIMS = frozenset({"adamw_8bit", "paged_adamw_8bit", "adamw_torch_fused"})
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -56,7 +62,7 @@ class QLoRALocalConfig:
     lora_dropout: float = 0.05
     learning_rate: float = 2e-4
     num_train_epochs: int = 3
-    optim: str = REQUIRED_OPTIM
+    optim: str = DEFAULT_OPTIM
     similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD
 
 
@@ -146,18 +152,63 @@ def prepare_qlora_dataset(
     return clean_rows, stats, sha256_file(dataset_path), sha256_file(held_out_path)
 
 
+def _maybe_apply_cut_cross_entropy(model: Any) -> tuple[Any, bool]:
+    """Hook optional ``cut_cross_entropy`` onto ``model`` if installed and signature-compatible."""
+    if importlib.util.find_spec("cut_cross_entropy") is None:
+        return model, False
+
+    patch_fn = None
+    for mod_name in ("cut_cross_entropy.transformers", "cut_cross_entropy"):
+        try:
+            mod = importlib.import_module(mod_name)
+        except Exception:
+            continue
+        candidate = getattr(mod, "cce_patch", None)
+        if callable(candidate):
+            patch_fn = candidate
+            break
+    if patch_fn is None:
+        return model, False
+
+    try:
+        params = list(inspect.signature(patch_fn).parameters.values())
+        accepts_positional = any(
+            p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.VAR_POSITIONAL,
+            )
+            for p in params
+        )
+        if not accepts_positional:
+            return model, False
+    except (TypeError, ValueError):
+        pass
+
+    try:
+        patched = patch_fn(model)
+    except Exception as exc:
+        _LOGGER.warning("Skipping cut_cross_entropy patch: %s", exc)
+        return model, False
+    return (model if patched is None else patched), True
+
+
 def _run_gpu_qlora_training(
     cfg: QLoRALocalConfig,
     clean_rows: list[dict[str, Any]],
 ) -> None:
     """Execute 4-bit NF4 QLoRA SFT using lazy ML library imports."""
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
     import torch
     from datasets import Dataset
     from peft import LoraConfig, prepare_model_for_kbit_training
     from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
     from trl import SFTConfig, SFTTrainer
 
-    if hasattr(torch, "cuda") and torch.cuda.is_available():
+    cuda_available = hasattr(torch, "cuda") and bool(torch.cuda.is_available())
+    if cuda_available:
         cuda_backends = getattr(getattr(torch, "backends", None), "cuda", None)
         matmul_backend = getattr(cuda_backends, "matmul", None)
         if matmul_backend is not None and hasattr(matmul_backend, "allow_tf32"):
@@ -181,10 +232,11 @@ def _run_gpu_qlora_training(
         AutoModelForCausalLM.from_pretrained,
         {"attn_implementation": "sdpa"},
     )
+    device_map: dict[str, int] | str = {"": 0} if cuda_available else "auto"
     model = AutoModelForCausalLM.from_pretrained(
         cfg.model_name,
         quantization_config=bnb_config,
-        device_map="auto",
+        device_map=device_map,
         torch_dtype=torch.bfloat16,
         trust_remote_code=False,
         **model_extra_kwargs,
@@ -199,6 +251,7 @@ def _run_gpu_qlora_training(
         use_gradient_checkpointing=True,
         **kbit_extra_kwargs,
     )
+    model, _ = _maybe_apply_cut_cross_entropy(model)
 
     lora_config = LoraConfig(
         r=cfg.lora_r,
@@ -330,7 +383,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--grad-accum", type=int, default=MIN_GRAD_ACCUM_STEPS)
     parser.add_argument("--lora-r", type=int, default=DEFAULT_LORA_R)
     parser.add_argument("--lora-alpha", type=int, default=DEFAULT_LORA_ALPHA)
-    parser.add_argument("--optim", default=REQUIRED_OPTIM)
+    parser.add_argument("--optim", default=DEFAULT_OPTIM)
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--similarity-threshold", type=float, default=DEFAULT_SIMILARITY_THRESHOLD)

@@ -262,9 +262,9 @@ class QLoRALocalTests(unittest.TestCase):
             validate_rtx5060_config(QLoRALocalConfig(lora_r=32))
         with self.assertRaises(ValueError):
             validate_rtx5060_config(QLoRALocalConfig(optim="adamw_torch"))
-        # Allowed RTX 5060 optimizers (keeping paged_adamw_8bit default)
-        self.assertEqual(QLoRALocalConfig().optim, "paged_adamw_8bit")
-        for ok_optim in ("paged_adamw_8bit", "adamw_8bit", "adamw_torch_fused"):
+        # Allowed RTX 5060 optimizers (adamw_8bit default avoids PCIe Unified Memory thrashing)
+        self.assertEqual(QLoRALocalConfig().optim, "adamw_8bit")
+        for ok_optim in ("adamw_8bit", "paged_adamw_8bit", "adamw_torch_fused"):
             validate_rtx5060_config(QLoRALocalConfig(optim=ok_optim))
 
     def test_dry_run_strips_held_out_and_passes_on_dev_fixture(self) -> None:
@@ -307,6 +307,161 @@ class QLoRALocalTests(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc, 0)
+
+    def test_wave_c_rtx5060_cuda_device_map_alloc_conf_and_cut_cross_entropy(self) -> None:
+        from unittest.mock import patch
+
+        from gw_train.train_qlora_local import _maybe_apply_cut_cross_entropy
+
+        sentinel_model = object()
+        # 1. Degrades cleanly when cut_cross_entropy is not installed
+        with patch("importlib.util.find_spec", return_value=None):
+            out_model, patched = _maybe_apply_cut_cross_entropy(sentinel_model)
+            self.assertIs(out_model, sentinel_model)
+            self.assertFalse(patched)
+
+        # 2. Hooks cut_cross_entropy.transformers.cce_patch when installed
+        cce_calls: list[Any] = []
+        fake_cce_root = types.ModuleType("cut_cross_entropy")
+        fake_cce_tx = types.ModuleType("cut_cross_entropy.transformers")
+
+        def fake_cce_patch(model: Any) -> Any:
+            cce_calls.append(model)
+            return ("patched", model)
+
+        fake_cce_tx.cce_patch = fake_cce_patch  # type: ignore[attr-defined]
+        with (
+            patch.dict(
+                sys.modules,
+                {
+                    "cut_cross_entropy": fake_cce_root,
+                    "cut_cross_entropy.transformers": fake_cce_tx,
+                },
+            ),
+            patch("importlib.util.find_spec", side_effect=lambda name: object() if name == "cut_cross_entropy" else None),
+        ):
+            out_model, patched = _maybe_apply_cut_cross_entropy(sentinel_model)
+            self.assertEqual(out_model, ("patched", sentinel_model))
+            self.assertTrue(patched)
+            self.assertEqual(cce_calls, [sentinel_model])
+
+            # 3. Degrades cleanly if cce_patch raises or has incompatible signature
+            fake_cce_tx.cce_patch = lambda: None  # type: ignore[attr-defined]
+            out_bad_sig, patched_bad_sig = _maybe_apply_cut_cross_entropy(sentinel_model)
+            self.assertIs(out_bad_sig, sentinel_model)
+            self.assertFalse(patched_bad_sig)
+
+            def failing_cce_patch(model: Any) -> Any:
+                raise RuntimeError("unsupported arch")
+
+            fake_cce_tx.cce_patch = failing_cce_patch  # type: ignore[attr-defined]
+            out_err, patched_err = _maybe_apply_cut_cross_entropy(sentinel_model)
+            self.assertIs(out_err, sentinel_model)
+            self.assertFalse(patched_err)
+
+        # 4. CUDA available -> device_map={"": 0}, PYTORCH_CUDA_ALLOC_CONF set, and cce_patch applied
+        seen_model_kwargs: list[dict[str, Any]] = []
+        seen_trainer_models: list[Any] = []
+        cuda_flag = {"available": True}
+
+        class FakeCuda:
+            @staticmethod
+            def is_available() -> bool:
+                return cuda_flag["available"]
+
+        fake_torch = types.ModuleType("torch")
+        fake_torch.bfloat16 = "bf16"  # type: ignore[attr-defined]
+        fake_torch.cuda = FakeCuda  # type: ignore[attr-defined]
+        fake_datasets = types.ModuleType("datasets")
+        fake_datasets.Dataset = types.SimpleNamespace(from_list=lambda x: x)  # type: ignore[attr-defined]
+
+        class FakeModel:
+            def __init__(self) -> None:
+                self.config = types.SimpleNamespace(use_cache=True)
+
+            def save_pretrained(self, out_dir: str) -> None:
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+
+        fake_peft = types.ModuleType("peft")
+        fake_peft.LoraConfig = lambda **kw: kw  # type: ignore[attr-defined]
+        fake_peft.prepare_model_for_kbit_training = lambda m, **kw: m  # type: ignore[attr-defined]
+
+        class FakeTok:
+            pad_token = None
+            eos_token = "</s>"
+
+            @staticmethod
+            def from_pretrained(*a: Any, **kw: Any) -> "FakeTok":
+                return FakeTok()
+
+            def apply_chat_template(self, msgs: Any, **kw: Any) -> str:
+                return json.dumps(msgs)
+
+            def save_pretrained(self, out_dir: str) -> None:
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+
+        def fake_from_pretrained(*a: Any, **kw: Any) -> FakeModel:
+            seen_model_kwargs.append(kw)
+            return FakeModel()
+
+        fake_transformers = types.ModuleType("transformers")
+        fake_transformers.AutoTokenizer = FakeTok  # type: ignore[attr-defined]
+        fake_transformers.AutoModelForCausalLM = types.SimpleNamespace(from_pretrained=fake_from_pretrained)  # type: ignore[attr-defined]
+        fake_transformers.BitsAndBytesConfig = lambda **kw: kw  # type: ignore[attr-defined]
+
+        class FakeTrainer:
+            def __init__(self, *, model: Any, **kw: Any) -> None:
+                seen_trainer_models.append(model)
+                self.model = FakeModel()
+
+            def train(self) -> None:
+                return None
+
+        fake_trl = types.ModuleType("trl")
+        fake_trl.SFTConfig = lambda **kw: kw  # type: ignore[attr-defined]
+        fake_trl.SFTTrainer = FakeTrainer  # type: ignore[attr-defined]
+
+        def tagging_cce_patch(model: Any) -> Any:
+            model.cce_patched = True
+            return model
+
+        fake_cce_tx.cce_patch = tagging_cce_patch  # type: ignore[attr-defined]
+        mock_mods = {
+            "torch": fake_torch,
+            "datasets": fake_datasets,
+            "peft": fake_peft,
+            "transformers": fake_transformers,
+            "trl": fake_trl,
+            "cut_cross_entropy": fake_cce_root,
+            "cut_cross_entropy.transformers": fake_cce_tx,
+        }
+        prev = {k: sys.modules.get(k) for k in mock_mods}
+        prev_alloc = os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+        sys.modules.update(mock_mods)
+        try:
+            with (
+                tempfile.TemporaryDirectory() as tmp,
+                patch("importlib.util.find_spec", side_effect=lambda name: object() if name == "cut_cross_entropy" else None),
+            ):
+                row = {"messages": [{"role": "user", "content": "u"}, {"role": "assistant", "content": "{}"}]}
+                _run_gpu_qlora_training(QLoRALocalConfig(output_dir=str(Path(tmp) / "cuda_run")), [row])
+                self.assertEqual(seen_model_kwargs[-1]["device_map"], {"": 0})
+                self.assertEqual(os.environ.get("PYTORCH_CUDA_ALLOC_CONF"), "expandable_segments:True")
+                self.assertTrue(getattr(seen_trainer_models[-1], "cce_patched", False))
+
+                cuda_flag["available"] = False
+                _run_gpu_qlora_training(QLoRALocalConfig(output_dir=str(Path(tmp) / "cpu_run")), [row])
+                self.assertEqual(seen_model_kwargs[-1]["device_map"], "auto")
+        finally:
+            if prev_alloc is None:
+                os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+            else:
+                os.environ["PYTORCH_CUDA_ALLOC_CONF"] = prev_alloc
+            for k, old in prev.items():
+                if old is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = old
 
 
 class ModalAndCFByoLoraTests(unittest.TestCase):
@@ -3113,6 +3268,7 @@ class Wave1PipelineTests(unittest.TestCase):
                     )
                     self.assertTrue(fake_matmul.allow_tf32)
                     self.assertTrue(fake_cudnn.allow_tf32)
+                    self.assertEqual(captured["qlora_model_kw"][-1]["device_map"], {"": 0})
                     self.assertEqual(captured["qlora_model_kw"][-1]["attn_implementation"], "sdpa")
                     self.assertEqual(
                         captured["qlora_kbit_kw"][-1]["gradient_checkpointing_kwargs"],
@@ -3204,7 +3360,7 @@ class Wave1PipelineTests(unittest.TestCase):
                         model_name: str,
                         *,
                         quantization_config: Any,
-                        device_map: str,
+                        device_map: str | dict[str, int],
                         torch_dtype: Any,
                         trust_remote_code: bool,
                     ) -> FakeModel:

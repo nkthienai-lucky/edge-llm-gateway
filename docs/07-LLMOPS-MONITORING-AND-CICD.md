@@ -9,7 +9,7 @@
 | Chỉ số (SLI) | Mục tiêu (SLO) | Ngưỡng cảnh báo (Alert) |
 |---|---|---|
 | **Gateway Availability** (`non-5xx / total`) | `>= 99.5%` (7 ngày) | Error rate `> 2%` trong 5 phút liên tiếp |
-| **Edge CPU Time** (`wrangler tail cpuTime`) | `< 5 ms` trên light routes (`/health` = `1 ms`, `HIT-L1`/`HIT-L2` = `4–6 ms`); trần cảnh báo `< 9 ms` *(tải hỗn hợp `/v1/chat/completions` sau M8 đo thực tế **`8.0 ms` median / `14 ms` P90**, giảm từ `12–14 ms` / `27 ms`, `0` `exceededCpu`)* | Xuất hiện `exceededCpu` (`1102`) hoặc P90 `>= 8 ms` trên light routes |
+| **Edge CPU Time** (`wrangler tail cpuTime`) | `< 5 ms` trên light routes (`/health` = `1 ms`, `HIT-L1`/`HIT-L2` = `4–6 ms`); trần cảnh báo `< 9 ms` *(tải hỗn hợp `/v1/chat/completions` đo thực tế M8 **`8.0 ms` med / `14 ms` P90** → sau M9 đạt **`6.0 ms` med / `13.2 ms` P90 / `23.0 ms` max**, `0` `exceededCpu`)* | Xuất hiện `exceededCpu` (`1102`) hoặc P90 `>= 8 ms` trên light routes |
 | **Cache Hit Latency** (`HIT-L1` / `HIT-L2`) | P95 `< 80 ms` | P95 `> 200 ms` |
 | **Auto-Fastest TTFT** (`MISS`) | P50 `< 450 ms`, P95 `< 1,200 ms` | P95 `> 2,500 ms` trong 10 phút |
 | **Student JSON Schema Pass Rate** | `>= 95.0%` | Tụt xuống `< 92.0%` → kích hoạt rollback Canary |
@@ -22,7 +22,7 @@
 ```text
 Request Done
    │
-   ├──► 1. D1 `request_logs` + `hourly_rollups` (luôn bật, xem ngay trên Admin UI)
+   ├──► 1. D1 `request_logs` (+ `hourly_rollups` khi `ENABLE_D1_HOURLY_ROLLUPS!="false"`; Staging/Prod tắt để giảm D1 write amplification) / tùy chọn Workers `ANALYTICS` dataset
    ├──► 2. Langfuse Cloud Free (`POST /api/public/otel/v1/traces` + `POST /api/public/scores`, tối đa 50k units/tháng)
    └──► 3. Grafana Cloud Free (OTLP/HTTP JSON: `${GRAFANA_OTLP_ENDPOINT}/v1/traces`, `/v1/metrics`, `/v1/logs`)
 ```

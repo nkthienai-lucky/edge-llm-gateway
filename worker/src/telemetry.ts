@@ -1,6 +1,6 @@
 import {
+  buildProviderOutcomeFailureStatement,
   buildProviderOutcomeSuccessStatement,
-  recordProviderOutcome,
   updateHealthCacheFromRow,
 } from "./circuit-breaker";
 import {
@@ -13,6 +13,7 @@ import {
   buildRecordShadowCostStatement,
 } from "./ratelimit";
 import { markModalWarmInIsolate } from "./router";
+import { getUtcHourBucketIso } from "./utils";
 import type {
   AuthContext,
   CacheStatus,
@@ -56,6 +57,7 @@ export interface TelemetryRecord {
   inputPreviewPreScrubbed?: boolean;
   outputPreviewPreScrubbed?: boolean;
   semanticTopScore?: number | null;
+  extraDbStatements?: D1PreparedStatement[];
 }
 
 function parseSampleRate(raw: string | undefined, fallback: number): number {
@@ -67,13 +69,6 @@ function parseSampleRate(raw: string | undefined, fallback: number): number {
     return fallback;
   }
   return Math.min(parsed, 1);
-}
-
-function utcBucketHour(createdAtSec: number): string {
-  const safeTs = Number.isFinite(createdAtSec)
-    ? Math.floor(createdAtSec)
-    : Math.floor(Date.now() / 1000);
-  return new Date(safeTs * 1000).toISOString().slice(0, 13);
 }
 
 /**
@@ -121,51 +116,77 @@ export async function writeTelemetryNow(
     );
   }
 
+  const totalTokens = Math.max(0, record.promptTokens + record.completionTokens);
+  const errorCount =
+    !record.ok || record.statusCode >= 400 || record.errorCode !== null ? 1 : 0;
   const telemetryRate = parseSampleRate(env.TELEMETRY_SAMPLE_RATE, 1.0);
   if (telemetryRate >= 1 || Math.random() < telemetryRate) {
-    const errorCount =
-      !record.ok || record.statusCode >= 400 || record.errorCode !== null
-        ? 1
-        : 0;
-    const totalTokens = Math.max(
-      0,
-      record.promptTokens + record.completionTokens,
-    );
-
-    dbStatements.push(
-      env.DB.prepare(
-        `INSERT INTO hourly_rollups (
-           bucket_hour, provider, cache_status,
-           req_count, error_count, sum_ttft_ms, sum_total_ms, sum_tokens
-         ) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7)
-         ON CONFLICT(bucket_hour, provider, cache_status) DO UPDATE SET
-           req_count = req_count + 1,
-           error_count = error_count + excluded.error_count,
-           sum_ttft_ms = sum_ttft_ms + excluded.sum_ttft_ms,
-           sum_total_ms = sum_total_ms + excluded.sum_total_ms,
-           sum_tokens = sum_tokens + excluded.sum_tokens`,
-      ).bind(
-        utcBucketHour(record.createdAtSec),
-        record.provider,
-        record.cacheStatus,
-        errorCount,
-        record.ttftMs ?? 0,
-        record.totalMs,
-        totalTokens,
-      ),
-    );
+    if (env.ANALYTICS) {
+      try {
+        env.ANALYTICS.writeDataPoint({
+          indexes: [auth.tenantId],
+          blobs: [
+            record.provider,
+            record.modelUsed,
+            record.cacheStatus,
+            record.routeMode,
+            record.errorCode ?? "",
+            record.promptRef ?? "",
+            record.experimentRef ?? "",
+          ],
+          doubles: [
+            record.statusCode,
+            record.ttftMs ?? 0,
+            record.totalMs,
+            record.promptTokens,
+            record.completionTokens,
+            record.estimatedCostUsd,
+            errorCount,
+          ],
+        });
+      } catch {
+        // Best-effort Analytics Engine emission; never disrupt telemetry.
+      }
+    }
+    if (env.ENABLE_D1_HOURLY_ROLLUPS !== "false") {
+      dbStatements.push(
+        env.DB.prepare(
+          `INSERT INTO hourly_rollups (
+             bucket_hour, provider, cache_status,
+             req_count, error_count, sum_ttft_ms, sum_total_ms, sum_tokens
+           ) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7)
+           ON CONFLICT(bucket_hour, provider, cache_status) DO UPDATE SET
+             req_count = req_count + 1,
+             error_count = error_count + excluded.error_count,
+             sum_ttft_ms = sum_ttft_ms + excluded.sum_ttft_ms,
+             sum_total_ms = sum_total_ms + excluded.sum_total_ms,
+             sum_tokens = sum_tokens + excluded.sum_tokens`,
+        ).bind(
+          getUtcHourBucketIso(record.createdAtSec),
+          record.provider,
+          record.cacheStatus,
+          errorCount,
+          record.ttftMs ?? 0,
+          record.totalMs,
+          totalTokens,
+        ),
+      );
+    }
   }
 
+  const failureOutcomeStatements: Array<{ idx: number; provider: ProviderId }> = [];
   for (const failed of record.failedAttempts) {
     if (failed.errorCode === "http_400" || failed.errorCode === "http_422") {
       continue;
     }
-    tasks.push(
-      recordProviderOutcome(
+    failureOutcomeStatements.push({
+      idx: dbStatements.length,
+      provider: failed.provider,
+    });
+    dbStatements.push(
+      buildProviderOutcomeFailureStatement(
         env.DB,
         failed.provider,
-        false,
-        null,
         failed.errorCode,
         failed.retryAfterSec,
         record.createdAtSec,
@@ -173,7 +194,6 @@ export async function writeTelemetryNow(
     );
   }
 
-  const totalTokens = Math.max(0, record.promptTokens + record.completionTokens);
   let successOutcomeStmtIdx = -1;
   let successProvider: ProviderId | null = null;
 
@@ -228,9 +248,21 @@ export async function writeTelemetryNow(
     }
   }
 
+  if (record.extraDbStatements && record.extraDbStatements.length > 0) {
+    for (const stmt of record.extraDbStatements) {
+      dbStatements.push(stmt);
+    }
+  }
+
   if (dbStatements.length > 0) {
     tasks.push(
       env.DB.batch(dbStatements).then((results) => {
+        for (const item of failureOutcomeStatements) {
+          const row = results[item.idx]?.results?.[0] as
+            | ProviderHealthRow
+            | undefined;
+          updateHealthCacheFromRow(env.DB, item.provider, row);
+        }
         if (successOutcomeStmtIdx !== -1 && successProvider !== null) {
           const row = results[successOutcomeStmtIdx]?.results?.[0] as
             | ProviderHealthRow

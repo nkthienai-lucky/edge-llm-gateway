@@ -2,6 +2,7 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "edge-llm-gateway-dev",
   "main": "src/index.ts",
+  "minify": true,
   "compatibility_date": "2026-03-10",
   // Required for fetch(..., { redirect: "error" }) to block upstream 301/302 redirects
   // from leaking provider API keys. Inherited by staging and production environments.
@@ -61,6 +62,7 @@
         "ENVIRONMENT": "staging",
         "DEFAULT_ROUTE_MODE": "auto:fastest",
         "ENABLE_SEMANTIC_CACHE": "true",
+        "ENABLE_D1_HOURLY_ROLLUPS": "false",
         "SEMANTIC_CACHE_THRESHOLD": "0.91",
         "MAX_REQUEST_BYTES": "65536",
         "TTFT_TIMEOUT_MS": "8000",
@@ -104,6 +106,7 @@
         "ENVIRONMENT": "production",
         "DEFAULT_ROUTE_MODE": "auto:fastest",
         "ENABLE_SEMANTIC_CACHE": "true",
+        "ENABLE_D1_HOURLY_ROLLUPS": "false",
         "SEMANTIC_CACHE_THRESHOLD": "0.91",
         "MAX_REQUEST_BYTES": "65536",
         "TTFT_TIMEOUT_MS": "8000",

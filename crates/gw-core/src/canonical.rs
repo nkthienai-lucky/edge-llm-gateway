@@ -1,5 +1,8 @@
+#[cfg(not(target_arch = "wasm32"))]
+use ring::digest::{Context as RingSha256Context, SHA256 as RING_SHA256};
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
+#[cfg(target_arch = "wasm32")]
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -91,20 +94,34 @@ fn normalize_nfc_cow(s: &str) -> Cow<'_, str> {
     }
 }
 
-fn normalize_f64(f: f64) -> Result<Number, CoreError> {
-    if !f.is_finite() {
-        return Err(CoreError::NonFiniteNumber);
-    }
-    if f == 0.0 {
-        return Ok(Number::from(0));
-    }
-    // Match JavaScript JSON.stringify: integral values within IEEE-754 safe integer
-    // range serialize without a trailing `.0`.
-    if f.fract() == 0.0 && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&f) {
-        return Ok(Number::from(f as i64));
-    }
-    Number::from_f64(f).ok_or(CoreError::NonFiniteNumber)
-}
+const BB: u8 = b'b';
+const TT: u8 = b't';
+const NN: u8 = b'n';
+const FF: u8 = b'f';
+const RR: u8 = b'r';
+const QU: u8 = b'"';
+const BS: u8 = b'\\';
+const UU: u8 = b'u';
+
+#[rustfmt::skip]
+static JSON_ESCAPE: [u8; 256] = [
+    UU, UU, UU, UU, UU, UU, UU, UU, BB, TT, NN, UU, FF, RR, UU, UU,
+    UU, UU, UU, UU, UU, UU, UU, UU, UU, UU, UU, UU, UU, UU, UU, UU,
+     0,  0, QU,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, BS,  0,  0,  0,
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+];
 
 #[inline]
 fn write_bytes<W: Write>(w: &mut W, bytes: &[u8]) -> Result<(), CoreError> {
@@ -112,12 +129,81 @@ fn write_bytes<W: Write>(w: &mut W, bytes: &[u8]) -> Result<(), CoreError> {
     Ok(())
 }
 
+#[inline]
+fn write_json_str<W: Write>(w: &mut W, s: &str) -> Result<(), CoreError> {
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+    write_bytes(w, b"\"")?;
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        let esc = JSON_ESCAPE[b as usize];
+        if esc == 0 {
+            continue;
+        }
+        if idx > start {
+            write_bytes(w, &bytes[start..idx])?;
+        }
+        if esc == UU {
+            let seq = [
+                b'\\',
+                b'u',
+                b'0',
+                b'0',
+                HEX_DIGITS[(b >> 4) as usize],
+                HEX_DIGITS[(b & 0x0f) as usize],
+            ];
+            write_bytes(w, &seq)?;
+        } else {
+            write_bytes(w, &[b'\\', esc])?;
+        }
+        start = idx + 1;
+    }
+    if start < bytes.len() {
+        write_bytes(w, &bytes[start..])?;
+    }
+    write_bytes(w, b"\"")
+}
+
+#[inline]
+fn write_normalized_f64<W: Write>(w: &mut W, f: f64) -> Result<(), CoreError> {
+    if !f.is_finite() {
+        return Err(CoreError::NonFiniteNumber);
+    }
+    if f == 0.0 {
+        return write_bytes(w, b"0");
+    }
+    // Match JavaScript JSON.stringify: integral values within IEEE-754 safe integer
+    // range serialize without a trailing `.0`.
+    if f.fract() == 0.0 && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&f) {
+        let mut buf = itoa::Buffer::new();
+        return write_bytes(w, buf.format(f as i64).as_bytes());
+    }
+    let num = Number::from_f64(f).ok_or(CoreError::NonFiniteNumber)?;
+    serde_json::to_writer(&mut *w, &num)?;
+    Ok(())
+}
+
+#[inline]
+fn validate_f64(f: f64) -> Result<(), CoreError> {
+    if !f.is_finite() {
+        return Err(CoreError::NonFiniteNumber);
+    }
+    if f == 0.0
+        || (f.fract() == 0.0 && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&f))
+    {
+        return Ok(());
+    }
+    Number::from_f64(f)
+        .ok_or(CoreError::NonFiniteNumber)
+        .map(|_| ())
+}
+
+#[inline]
 fn write_opt_str<W: Write>(w: &mut W, opt: Option<&str>) -> Result<(), CoreError> {
     match opt {
-        Some(s) => serde_json::to_writer(&mut *w, normalize_nfc_cow(s).as_ref())?,
-        None => write_bytes(w, b"null")?,
+        Some(s) => write_json_str(w, normalize_nfc_cow(s).as_ref()),
+        None => write_bytes(w, b"null"),
     }
-    Ok(())
 }
 
 fn validate_canonical_value(val: &Value, depth: usize) -> Result<(), CoreError> {
@@ -130,7 +216,7 @@ fn validate_canonical_value(val: &Value, depth: usize) -> Result<(), CoreError> 
             if n.is_i64() || n.is_u64() {
                 Ok(())
             } else if let Some(f) = n.as_f64() {
-                normalize_f64(f).map(|_| ())
+                validate_f64(f)
             } else {
                 Err(CoreError::NonFiniteNumber)
             }
@@ -176,18 +262,16 @@ fn write_canonical_value<W: Write>(w: &mut W, val: &Value, depth: usize) -> Resu
         Value::Null => write_bytes(w, b"null"),
         Value::Bool(true) => write_bytes(w, b"true"),
         Value::Bool(false) => write_bytes(w, b"false"),
-        Value::String(s) => {
-            serde_json::to_writer(&mut *w, normalize_nfc_cow(s).as_ref())?;
-            Ok(())
-        }
+        Value::String(s) => write_json_str(w, normalize_nfc_cow(s).as_ref()),
         Value::Number(n) => {
-            if n.is_i64() || n.is_u64() {
-                serde_json::to_writer(&mut *w, n)?;
-                Ok(())
+            if let Some(i) = n.as_i64() {
+                let mut buf = itoa::Buffer::new();
+                write_bytes(w, buf.format(i).as_bytes())
+            } else if let Some(u) = n.as_u64() {
+                let mut buf = itoa::Buffer::new();
+                write_bytes(w, buf.format(u).as_bytes())
             } else if let Some(f) = n.as_f64() {
-                let norm = normalize_f64(f)?;
-                serde_json::to_writer(&mut *w, &norm)?;
-                Ok(())
+                write_normalized_f64(w, f)
             } else {
                 Err(CoreError::NonFiniteNumber)
             }
@@ -210,7 +294,7 @@ fn write_canonical_value<W: Write>(w: &mut W, val: &Value, depth: usize) -> Resu
                     if idx > 0 {
                         write_bytes(w, b",")?;
                     }
-                    serde_json::to_writer(&mut *w, k.as_str())?;
+                    write_json_str(w, k.as_str())?;
                     write_bytes(w, b":")?;
                     write_canonical_value(w, v, depth + 1)?;
                 }
@@ -226,7 +310,7 @@ fn write_canonical_value<W: Write>(w: &mut W, val: &Value, depth: usize) -> Resu
                     if idx > 0 {
                         write_bytes(w, b",")?;
                     }
-                    serde_json::to_writer(&mut *w, k.as_ref())?;
+                    write_json_str(w, k.as_ref())?;
                     write_bytes(w, b":")?;
                     write_canonical_value(w, v, depth + 1)?;
                 }
@@ -246,7 +330,10 @@ pub fn write_canonical_json<W: Write>(
     write_opt_str(&mut w, input.experiment_variant)?;
     write_bytes(&mut w, b",\"max_tokens\":")?;
     match input.max_tokens {
-        Some(n) => serde_json::to_writer(&mut w, &n)?,
+        Some(n) => {
+            let mut buf = itoa::Buffer::new();
+            write_bytes(&mut w, buf.format(n).as_bytes())?;
+        }
         None => write_bytes(&mut w, b"null")?,
     }
     write_bytes(&mut w, b",\"messages\":")?;
@@ -267,10 +354,7 @@ pub fn write_canonical_json<W: Write>(
     write_opt_str(&mut w, input.route_mode)?;
     write_bytes(&mut w, b",\"temperature\":")?;
     match input.temperature {
-        Some(t) => {
-            let num = normalize_f64(t)?;
-            serde_json::to_writer(&mut w, &num)?;
-        }
+        Some(t) => write_normalized_f64(&mut w, t)?,
         None => write_bytes(&mut w, b"null")?,
     }
     write_bytes(&mut w, b",\"tenant_scope\":")?;
@@ -290,42 +374,78 @@ pub fn write_canonical_json<W: Write>(
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct Sha256Writer {
-    hasher: Sha256,
-    buf: [u8; 4096],
+    ctx: RingSha256Context,
+    buf: [u8; 512],
     len: usize,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Sha256Writer {
+    #[inline]
     fn new() -> Self {
         Self {
-            hasher: Sha256::new(),
-            buf: [0u8; 4096],
+            ctx: RingSha256Context::new(&RING_SHA256),
+            buf: [0u8; 512],
             len: 0,
         }
     }
 
+    #[inline]
     fn finish(mut self) -> [u8; 32] {
         if self.len > 0 {
-            self.hasher.update(&self.buf[..self.len]);
+            self.ctx.update(&self.buf[..self.len]);
             self.len = 0;
         }
-        self.hasher.finalize().into()
+        let digest = self.ctx.finish();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(digest.as_ref());
+        out
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct Sha256Writer {
+    ctx: Sha256,
+    buf: [u8; 512],
+    len: usize,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Sha256Writer {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            ctx: Sha256::new(),
+            buf: [0u8; 512],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn finish(mut self) -> [u8; 32] {
+        if self.len > 0 {
+            self.ctx.update(&self.buf[..self.len]);
+            self.len = 0;
+        }
+        self.ctx.finalize().into()
     }
 }
 
 impl Write for Sha256Writer {
+    #[inline]
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         if self.len + data.len() <= self.buf.len() {
             self.buf[self.len..self.len + data.len()].copy_from_slice(data);
             self.len += data.len();
         } else {
             if self.len > 0 {
-                self.hasher.update(&self.buf[..self.len]);
+                self.ctx.update(&self.buf[..self.len]);
                 self.len = 0;
             }
             if data.len() >= self.buf.len() {
-                self.hasher.update(data);
+                self.ctx.update(data);
             } else {
                 self.buf[..data.len()].copy_from_slice(data);
                 self.len = data.len();
@@ -334,9 +454,10 @@ impl Write for Sha256Writer {
         Ok(data.len())
     }
 
+    #[inline]
     fn flush(&mut self) -> std::io::Result<()> {
         if self.len > 0 {
-            self.hasher.update(&self.buf[..self.len]);
+            self.ctx.update(&self.buf[..self.len]);
             self.len = 0;
         }
         Ok(())
@@ -351,15 +472,51 @@ pub fn canonical_json(input: &CanonicalCacheInput) -> Result<String, CoreError> 
     Ok(String::from_utf8(buf).expect("canonical JSON is valid UTF-8"))
 }
 
+/// Computes the raw 32-byte SHA-256 digest directly from a zero-copy view
+/// without allocating the intermediate JSON or hex string.
+pub fn canonical_cache_key_digest_ref(
+    input: &CanonicalCacheInputView<'_>,
+) -> Result<[u8; 32], CoreError> {
+    let mut writer = Sha256Writer::new();
+    write_canonical_json(&mut writer, input)?;
+    Ok(writer.finish())
+}
+
 /// Computes the lowercase SHA-256 hex digest directly from a zero-copy view
 /// without allocating the intermediate JSON string.
 pub fn canonical_cache_key_ref(input: &CanonicalCacheInputView<'_>) -> Result<String, CoreError> {
-    let mut writer = Sha256Writer::new();
-    write_canonical_json(&mut writer, input)?;
-    Ok(hex::encode(writer.finish()))
+    canonical_cache_key_digest_ref(input).map(hex::encode)
 }
 
 /// Computes the lowercase SHA-256 hex digest of the canonical cache JSON.
 pub fn canonical_cache_key(input: &CanonicalCacheInput) -> Result<String, CoreError> {
     canonical_cache_key_ref(&input.as_view())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_json_str_matches_serde_json_escaping() {
+        let mut samples = vec![
+            String::new(),
+            "hello world".to_string(),
+            "quote \" backslash \\ slash /".to_string(),
+            "Tiếng Việt: ệ đ ă ô ơ ư".to_string(),
+        ];
+        let mut all_controls = String::new();
+        for b in 0u8..=0x7f {
+            all_controls.push(b as char);
+        }
+        samples.push(all_controls);
+
+        for s in samples {
+            let mut buf = Vec::new();
+            write_json_str(&mut buf, &s).unwrap();
+            let got = String::from_utf8(buf).unwrap();
+            let expected = serde_json::to_string(&s).unwrap();
+            assert_eq!(got, expected, "mismatch for string {s:?}");
+        }
+    }
 }

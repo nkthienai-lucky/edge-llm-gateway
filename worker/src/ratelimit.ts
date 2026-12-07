@@ -1,4 +1,5 @@
 import { GatewayError } from "./errors";
+import { getUtcDayCompact } from "./utils";
 import type { AuthContext } from "./types";
 
 const CHARS_PER_TOKEN_ESTIMATE = 3.2;
@@ -11,10 +12,13 @@ const CIRCULAR_OR_UNSERIALIZABLE = new Error("unserializable");
 export interface RateLimitSnapshot {
   minuteBucket: number;
   utcDay: string;
+  currentRpm?: number;
   currentRpd: number;
   currentTpm: number;
   windowMicroUsd: number;
 }
+
+export type PrefetchedRateLimitState = RateLimitSnapshot;
 
 interface WindowContext {
   minuteBucket: number;
@@ -38,10 +42,7 @@ function normalizeNowSec(nowSec: number): number {
 }
 
 function utcDateYYYYMMDD(utcMidnightSec: number): string {
-  return new Date(utcMidnightSec * 1000)
-    .toISOString()
-    .slice(0, 10)
-    .replace(/-/g, "");
+  return getUtcDayCompact(utcMidnightSec);
 }
 
 function getWindowContext(
@@ -440,6 +441,21 @@ export async function checkAndIncrementRateLimit(
         "Tenant daily shadow budget exceeded.",
       );
     }
+  }
+
+  if (
+    preloadedSnapshot &&
+    preloadedSnapshot.minuteBucket === win.minuteBucket &&
+    preloadedSnapshot.utcDay === win.utcDay &&
+    typeof preloadedSnapshot.currentRpm === "number" &&
+    preloadedSnapshot.currentRpm >= auth.rpmLimit
+  ) {
+    throw new GatewayError(
+      429,
+      "rate_limit_exceeded",
+      `Virtual key RPM limit exceeded. Retry after ${win.minuteRetryAfterSec}s.`,
+      win.minuteRetryAfterSec,
+    );
   }
 
   // Enforce RPM before touching RPD so 429 RPM bursts never burn daily RPD.

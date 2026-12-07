@@ -28,6 +28,7 @@ export interface Env {
   DB: D1Database;
   AI?: Ai;
   VEC?: VectorizeIndex;
+  ANALYTICS?: AnalyticsEngineDataset;
 
   // Core secrets (fail-closed if ADMIN_TOKEN or KEY_PEPPER is unset/blank)
   ADMIN_TOKEN?: string;
@@ -38,6 +39,7 @@ export interface Env {
   ENVIRONMENT?: string;
   DEFAULT_ROUTE_MODE?: string;
   ENABLE_SEMANTIC_CACHE?: string;
+  ENABLE_D1_HOURLY_ROLLUPS?: string;
   SEMANTIC_CACHE_THRESHOLD?: string;
   MAX_REQUEST_BYTES?: string;
   TTFT_TIMEOUT_MS?: string;
@@ -200,6 +202,10 @@ export interface ResolvedPrompt {
   systemTemplate: string;
   jsonSchema: Record<string, unknown> | null;
   defaultRoute: RouteMode;
+  schemaHash?: string;
+  strictSchemaCompatible?: boolean;
+  schemaCharLen?: number;
+  systemTemplateRedacted?: string;
 }
 
 export type ExperimentKind = "prompt_ab" | "model_canary" | "model_shadow";

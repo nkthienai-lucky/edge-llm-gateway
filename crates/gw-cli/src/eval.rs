@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use gw_core::{scrub_pii, scrub_pii_cow};
 use reqwest::Client;
+use reqwest::header::{AUTHORIZATION, CACHE_CONTROL, HeaderName, HeaderValue};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -31,6 +32,10 @@ const PROMOTION_MIN_ABSTENTION_ACCURACY: f64 = 0.90;
 const PROMOTION_MAX_P95_TTFT_MS: f64 = 1200.0;
 /// IEEE-754 comparison tolerance matching `worker/src/admin-flywheel.ts`.
 const GATE_FLOAT_EPSILON: f64 = 1e-12;
+
+static HDR_X_GW_CACHE: HeaderName = HeaderName::from_static("x-gw-cache");
+static VAL_CACHE_BYPASS: HeaderValue = HeaderValue::from_static("bypass");
+static VAL_CACHE_NO_STORE: HeaderValue = HeaderValue::from_static("no-store");
 
 /// Target lifecycle status for `gw-cli model promote`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1311,8 +1316,21 @@ struct SseAccumulator {
     done: bool,
     event_name: Option<String>,
     frame_data: String,
+    pending_single: Option<(usize, usize)>,
     has_data_line: bool,
     frame_bytes: usize,
+}
+
+impl SseAccumulator {
+    #[inline]
+    fn materialize_pending(&mut self, buf: &[u8]) {
+        if let Some((start, end)) = self.pending_single.take()
+            && let Ok(s) = std::str::from_utf8(&buf[start..end])
+        {
+            self.frame_data.clear();
+            self.frame_data.push_str(s);
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1430,10 +1448,12 @@ enum SseConsumeError {
 
 fn dispatch_sse_frame(
     acc: &mut SseAccumulator,
+    buf: &[u8],
     started: Instant,
 ) -> std::result::Result<(), String> {
     let event_name = acc.event_name.take();
     let has_data = acc.has_data_line;
+    let pending_single = acc.pending_single.take();
     acc.has_data_line = false;
     acc.frame_bytes = 0;
 
@@ -1450,7 +1470,13 @@ fn dispatch_sse_frame(
         return Ok(());
     }
 
-    let data = acc.frame_data.trim();
+    let data = if let Some((start, end)) = pending_single {
+        std::str::from_utf8(&buf[start..end])
+            .map_err(|_| "invalid UTF-8 in SSE stream".to_string())?
+            .trim()
+    } else {
+        acc.frame_data.trim()
+    };
     if data.is_empty() {
         acc.frame_data.clear();
         return Ok(());
@@ -1539,13 +1565,17 @@ fn dispatch_sse_frame(
     Ok(())
 }
 
-fn process_sse_line(
+fn process_sse_line_bytes(
     acc: &mut SseAccumulator,
-    line: &str,
+    buf: &[u8],
+    start: usize,
+    end: usize,
     started: Instant,
 ) -> std::result::Result<(), String> {
+    let line = std::str::from_utf8(&buf[start..end])
+        .map_err(|_| "invalid UTF-8 in SSE stream".to_string())?;
     if line.is_empty() {
-        return dispatch_sse_frame(acc, started);
+        return dispatch_sse_frame(acc, buf, started);
     }
     if line.starts_with(':') {
         return Ok(());
@@ -1563,7 +1593,7 @@ fn process_sse_line(
         let data = raw_data.trim();
         if data == "[DONE]" {
             if acc.has_data_line {
-                dispatch_sse_frame(acc, started)?;
+                dispatch_sse_frame(acc, buf, started)?;
             }
             if acc
                 .event_name
@@ -1580,11 +1610,24 @@ fn process_sse_line(
         if acc.frame_bytes > MAX_SSE_BUFFER_BYTES {
             return Err(format!("SSE frame exceeded {MAX_SSE_BUFFER_BYTES} bytes"));
         }
-        if acc.has_data_line {
-            acc.frame_data.push('\n');
+        if !acc.has_data_line && acc.pending_single.is_none() {
+            let (data_start, data_end) = if data.is_empty() {
+                (end, end)
+            } else {
+                let leading = raw_data.len() - raw_data.trim_start().len();
+                let trailing = raw_data.len() - raw_data.trim_end().len();
+                (start + 5 + leading, end - trailing)
+            };
+            acc.pending_single = Some((data_start, data_end));
+            acc.has_data_line = true;
+        } else {
+            acc.materialize_pending(buf);
+            if acc.has_data_line {
+                acc.frame_data.push('\n');
+            }
+            acc.frame_data.push_str(data);
+            acc.has_data_line = true;
         }
-        acc.frame_data.push_str(data);
-        acc.has_data_line = true;
     }
     Ok(())
 }
@@ -1603,6 +1646,7 @@ async fn consume_sse_response(
         let Some(chunk) = maybe_chunk else {
             break;
         };
+        acc.materialize_pending(&byte_cursor.buf);
         byte_cursor.compact_if_needed();
         if byte_cursor.unconsumed_len().saturating_add(chunk.len()) > MAX_SSE_BUFFER_BYTES {
             return Err(SseConsumeError::Protocol(format!(
@@ -1611,10 +1655,8 @@ async fn consume_sse_response(
         }
         byte_cursor.buf.extend_from_slice(&chunk);
         while let Some((start, end)) = byte_cursor.pop_line_range(false) {
-            let line = std::str::from_utf8(&byte_cursor.buf[start..end]).map_err(|_| {
-                SseConsumeError::Protocol("invalid UTF-8 in SSE stream".to_string())
-            })?;
-            process_sse_line(&mut acc, line, started).map_err(SseConsumeError::Protocol)?;
+            process_sse_line_bytes(&mut acc, &byte_cursor.buf, start, end, started)
+                .map_err(SseConsumeError::Protocol)?;
             if acc.done {
                 break;
             }
@@ -1623,16 +1665,15 @@ async fn consume_sse_response(
 
     if !acc.done {
         while let Some((start, end)) = byte_cursor.pop_line_range(true) {
-            let line = std::str::from_utf8(&byte_cursor.buf[start..end]).map_err(|_| {
-                SseConsumeError::Protocol("invalid UTF-8 in SSE stream".to_string())
-            })?;
-            process_sse_line(&mut acc, line, started).map_err(SseConsumeError::Protocol)?;
+            process_sse_line_bytes(&mut acc, &byte_cursor.buf, start, end, started)
+                .map_err(SseConsumeError::Protocol)?;
             if acc.done {
                 break;
             }
         }
         if !acc.done {
-            dispatch_sse_frame(&mut acc, started).map_err(SseConsumeError::Protocol)?;
+            dispatch_sse_frame(&mut acc, &byte_cursor.buf, started)
+                .map_err(SseConsumeError::Protocol)?;
         }
     }
 
@@ -1732,19 +1773,22 @@ async fn fetch_eval_row_once(
     client: &Client,
     target: &str,
     api_key: &str,
+    auth_header: Option<&HeaderValue>,
     payload: &EvalPayloadRef<'_>,
     stream: bool,
 ) -> EvalAttemptResult {
     let started = Instant::now();
-    let resp = match client
+    let req = client
         .post(target)
-        .bearer_auth(api_key)
-        .header("x-gw-cache", "bypass")
-        .header("cache-control", "no-store")
-        .json(payload)
-        .send()
-        .await
-    {
+        .header(&HDR_X_GW_CACHE, VAL_CACHE_BYPASS.clone())
+        .header(CACHE_CONTROL, VAL_CACHE_NO_STORE.clone())
+        .json(payload);
+    let req = if let Some(auth) = auth_header {
+        req.header(AUTHORIZATION, auth.clone())
+    } else {
+        req.bearer_auth(api_key)
+    };
+    let resp = match req.send().await {
         Ok(r) => r,
         Err(err) => {
             let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1875,10 +1919,12 @@ async fn fetch_eval_row_once(
 
 type RowEvalOutcome = (Option<String>, f64, f64, Option<Map<String, Value>>, usize);
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_eval_row_with_retries(
     client: &Client,
     target: &str,
     api_key: &str,
+    auth_header: Option<&HeaderValue>,
     row_id: &str,
     payload: &EvalPayloadRef<'_>,
     stream: bool,
@@ -1887,7 +1933,7 @@ async fn fetch_eval_row_with_retries(
     let row_started = Instant::now();
     let mut attempt = 0u32;
     loop {
-        let res = fetch_eval_row_once(client, target, api_key, payload, stream).await;
+        let res = fetch_eval_row_once(client, target, api_key, auth_header, payload, stream).await;
         if let Some(reason) = res.failure_reason.as_deref() {
             let scrubbed_reason = scrub_error_text(reason, &[api_key]).replace(['\r', '\n'], " ");
             let scrubbed_row_id = scrub_error_text(row_id, &[api_key]).replace(['\r', '\n'], " ");
@@ -1997,6 +2043,7 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
 
     let client = build_http_client_with_pool(32.max(cfg.concurrency))?;
     let target = join_url(&cfg.url, "/v1/chat/completions");
+    let auth_header = HeaderValue::from_str(&format!("Bearer {}", cfg.api_key)).ok();
 
     let mut row_outcomes: Vec<Option<RowEvalOutcome>> = (0..rows.len()).map(|_| None).collect();
 
@@ -2010,6 +2057,7 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
                 &client,
                 &target,
                 &cfg.api_key,
+                auth_header.as_ref(),
                 &row.id,
                 &payload,
                 cfg.stream,
@@ -2035,6 +2083,7 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
             let rows_ref = Arc::clone(&rows_arc);
             let target_ref = Arc::clone(&target_arc);
             let api_key_ref = Arc::clone(&api_key_arc);
+            let auth_header_ref = auth_header.clone();
             let route_ref = Arc::clone(&route_arc);
             let stream = cfg.stream;
             let max_retries = cfg.max_retries;
@@ -2047,6 +2096,7 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
                     &client,
                     &target_ref,
                     &api_key_ref,
+                    auth_header_ref.as_ref(),
                     &row.id,
                     &payload,
                     stream,

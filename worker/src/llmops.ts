@@ -16,6 +16,23 @@ const JWT_LIKE_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9._-]{8,}/;
 const validatedUrlCache = new Map<string, string | null>();
 const basicAuthCache = new Map<string, string>();
 
+interface LangfuseConfig {
+  otelTracesUrl: string;
+  scoresUrl: string;
+  authHeader: string;
+  environment: string;
+}
+
+interface GrafanaConfig {
+  tracesUrl: string;
+  metricsUrl: string;
+  logsUrl: string;
+  authHeader: string;
+}
+
+const langfuseConfigCache = new Map<string, LangfuseConfig | null>();
+const grafanaConfigCache = new Map<string, GrafanaConfig | null>();
+
 function nonEmptyEnv(val: string | undefined): string | null {
   if (typeof val !== "string") {
     return null;
@@ -64,13 +81,30 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 export function buildMessagesPreview(
   messages: ChatMessage[],
   maxChars = MAX_PREVIEW_CHARS + 512,
+  preRedactedSystemContent?: string,
 ): string {
   const parts: string[] = [];
   let total = 0;
 
-  for (const msg of messages) {
+  for (let i = 0; i < messages.length; i += 1) {
     if (total >= maxChars) {
       break;
+    }
+    const msg = messages[i];
+    if (
+      i === 0 &&
+      preRedactedSystemContent !== undefined &&
+      msg.role === "system" &&
+      msg.name === undefined
+    ) {
+      const contentSlice =
+        preRedactedSystemContent.length > maxChars
+          ? preRedactedSystemContent.slice(0, maxChars)
+          : preRedactedSystemContent;
+      const piece = JSON.stringify({ role: "system", content: contentSlice });
+      parts.push(piece);
+      total += piece.length + 1;
+      continue;
     }
     let boundedMsg: unknown = msg;
     if (typeof msg.content === "string" && msg.content.length > maxChars) {
@@ -282,39 +316,40 @@ function computeOtlpTiming(record: TelemetryRecord): OtlpTiming {
   return { traceId, spanId, safeTotalMs, startNano, endNano, ttftValue };
 }
 
-function getLangfuseConfig(env: Env): {
-  otelTracesUrl: string;
-  scoresUrl: string;
-  authHeader: string;
-  environment: string;
-} | null {
+function getLangfuseConfig(env: Env): LangfuseConfig | null {
   const pub = nonEmptyEnv(env.LANGFUSE_PUBLIC_KEY);
   const sec = nonEmptyEnv(env.LANGFUSE_SECRET_KEY);
   if (!pub || !sec) {
     return null;
   }
 
-  const baseUrl = (
-    nonEmptyEnv(env.LANGFUSE_BASE_URL) ?? DEFAULT_LANGFUSE_BASE_URL
-  ).replace(/\/+$/, "");
+  const rawBase = nonEmptyEnv(env.LANGFUSE_BASE_URL) ?? DEFAULT_LANGFUSE_BASE_URL;
+  const rawEnv = nonEmptyEnv(env.ENVIRONMENT) ?? "production";
+  const cacheKey = `${pub}\0${sec}\0${rawBase}\0${rawEnv}`;
+  if (langfuseConfigCache.has(cacheKey)) {
+    return langfuseConfigCache.get(cacheKey) ?? null;
+  }
+
+  const baseUrl = rawBase.replace(/\/+$/, "");
   if (!resolveValidatedUrl(baseUrl)) {
+    setBoundedMapEntry(langfuseConfigCache, cacheKey, null, 16);
     return null;
   }
   const otelTracesUrl = resolveValidatedUrl(`${baseUrl}/api/public/otel/v1/traces`);
   const scoresUrl = resolveValidatedUrl(`${baseUrl}/api/public/scores`);
   if (!otelTracesUrl || !scoresUrl) {
+    setBoundedMapEntry(langfuseConfigCache, cacheKey, null, 16);
     return null;
   }
 
-  return {
+  const cfg: LangfuseConfig = {
     otelTracesUrl,
     scoresUrl,
     authHeader: toBasicAuth(pub, sec),
-    environment: truncateChars(
-      redactSecrets(nonEmptyEnv(env.ENVIRONMENT) ?? "production"),
-      256,
-    ),
+    environment: truncateChars(redactSecrets(rawEnv), 256),
   };
+  setBoundedMapEntry(langfuseConfigCache, cacheKey, cfg, 16);
+  return cfg;
 }
 
 /**
@@ -391,16 +426,57 @@ export function serializeLangfuseOtelWithinLimit(
   return buildJson(withoutPreviewAttrs);
 }
 
-async function exportLangfuseTelemetry(
-  env: Env,
+interface SanitizedLlmopsFields {
+  safeRoute: string;
+  safeModel: string;
+  safeSessionId: string | null;
+  safeTenantId: string;
+  safeRequestId: string;
+  safeExperimentRef: string | null;
+  safeErrorCode: string | null;
+  sanitizedInput: string | null;
+  sanitizedOutput: string | null;
+  timing: OtlpTiming;
+}
+
+function buildSanitizedLlmopsFields(
   auth: AuthContext,
   record: TelemetryRecord,
-): Promise<void> {
-  const cfg = getLangfuseConfig(env);
-  if (!cfg) {
-    return;
-  }
+): SanitizedLlmopsFields {
+  const isStrict =
+    Boolean(record.privacyStrict) || auth.privacyMode === "strict";
+  return {
+    safeRoute: sanitizeRouteAttr(record.routeMode, isStrict),
+    safeModel: sanitizeTelemetryIdentifier(record.modelUsed, isStrict) ?? "none",
+    safeSessionId: sanitizeTelemetryIdentifier(record.sessionId, isStrict),
+    safeTenantId: truncateChars(redactSecrets(auth.tenantId), 256),
+    safeRequestId: truncateChars(redactSecrets(record.requestId), 256),
+    safeExperimentRef: record.experimentRef
+      ? isStrict
+        ? STRICT_PRIVACY_PLACEHOLDER
+        : truncateChars(redactSecrets(record.experimentRef), 256)
+      : null,
+    safeErrorCode: record.errorCode ? redactPiiText(record.errorCode) : null,
+    sanitizedInput: sanitizePreview(
+      record.inputPreview,
+      isStrict,
+      Boolean(record.preScrubbed || record.inputPreviewPreScrubbed),
+    ),
+    sanitizedOutput: sanitizePreview(
+      record.outputPreview,
+      isStrict,
+      Boolean(record.preScrubbed || record.outputPreviewPreScrubbed),
+    ),
+    timing: computeOtlpTiming(record),
+  };
+}
 
+async function exportLangfuseTelemetry(
+  env: Env,
+  record: TelemetryRecord,
+  sanitized: SanitizedLlmopsFields,
+  cfg: LangfuseConfig,
+): Promise<void> {
   const isCacheHit =
     record.cacheStatus === "HIT-L1" || record.cacheStatus === "HIT-L2";
   const logCacheHits =
@@ -409,33 +485,18 @@ async function exportLangfuseTelemetry(
     return;
   }
 
-  const isStrict =
-    Boolean(record.privacyStrict) || auth.privacyMode === "strict";
-  const safeRoute = sanitizeRouteAttr(record.routeMode, isStrict);
-  const safeModel =
-    sanitizeTelemetryIdentifier(record.modelUsed, isStrict) ?? "none";
-  const safeSessionId = sanitizeTelemetryIdentifier(record.sessionId, isStrict);
-  const safeTenantId = truncateChars(redactSecrets(auth.tenantId), 256);
-  const safeEnvironment = truncateChars(redactSecrets(cfg.environment), 256);
-  const safeRequestId = truncateChars(redactSecrets(record.requestId), 256);
-  const safeExperimentRef = record.experimentRef
-    ? isStrict
-      ? STRICT_PRIVACY_PLACEHOLDER
-      : truncateChars(redactSecrets(record.experimentRef), 256)
-    : null;
-  const sanitizedInput = sanitizePreview(
-    record.inputPreview,
-    isStrict,
-    Boolean(record.preScrubbed || record.inputPreviewPreScrubbed),
-  );
-  const sanitizedOutput = sanitizePreview(
-    record.outputPreview,
-    isStrict,
-    Boolean(record.preScrubbed || record.outputPreviewPreScrubbed),
-  );
-
-  const { traceId, spanId, startNano, endNano, ttftValue } =
-    computeOtlpTiming(record);
+  const {
+    safeRoute,
+    safeModel,
+    safeSessionId,
+    safeTenantId,
+    safeRequestId,
+    safeExperimentRef,
+    sanitizedInput,
+    sanitizedOutput,
+    timing: { traceId, spanId, startNano, endNano, ttftValue },
+  } = sanitized;
+  const safeEnvironment = cfg.environment;
 
   const attributes: OtlpAttribute[] = [
     { key: "langfuse.observation.type", value: { stringValue: "generation" } },
@@ -628,12 +689,7 @@ function toOtlpSpanId(requestId: string): string {
   return fnv1aHex(requestId, 0x2f6e2b1, 16);
 }
 
-function getGrafanaConfig(env: Env): {
-  tracesUrl: string;
-  metricsUrl: string;
-  logsUrl: string;
-  authHeader: string;
-} | null {
+function getGrafanaConfig(env: Env): GrafanaConfig | null {
   const rawEndpoint = nonEmptyEnv(env.GRAFANA_OTLP_ENDPOINT);
   const instanceId = nonEmptyEnv(env.GRAFANA_INSTANCE_ID);
   const apiToken = nonEmptyEnv(env.GRAFANA_API_TOKEN);
@@ -641,8 +697,14 @@ function getGrafanaConfig(env: Env): {
     return null;
   }
 
+  const cacheKey = `${rawEndpoint}\0${instanceId}\0${apiToken}`;
+  if (grafanaConfigCache.has(cacheKey)) {
+    return grafanaConfigCache.get(cacheKey) ?? null;
+  }
+
   const baseEndpoint = rawEndpoint.replace(/\/+$/, "");
   if (!resolveValidatedUrl(baseEndpoint)) {
+    setBoundedMapEntry(grafanaConfigCache, cacheKey, null, 16);
     return null;
   }
 
@@ -650,15 +712,18 @@ function getGrafanaConfig(env: Env): {
   const metricsUrl = resolveValidatedUrl(`${baseEndpoint}/v1/metrics`);
   const logsUrl = resolveValidatedUrl(`${baseEndpoint}/v1/logs`);
   if (!tracesUrl || !metricsUrl || !logsUrl) {
+    setBoundedMapEntry(grafanaConfigCache, cacheKey, null, 16);
     return null;
   }
 
-  return {
+  const cfg: GrafanaConfig = {
     tracesUrl,
     metricsUrl,
     logsUrl,
     authHeader: toBasicAuth(instanceId, apiToken),
   };
+  setBoundedMapEntry(grafanaConfigCache, cacheKey, cfg, 16);
+  return cfg;
 }
 
 const CANARY_PROVIDERS = new Set(["cf-byo-lora", "modal-vllm"]);
@@ -675,42 +740,23 @@ function otlpResource(): Record<string, unknown> {
 }
 
 async function exportGrafanaOtlpTelemetry(
-  env: Env,
-  auth: AuthContext,
   record: TelemetryRecord,
+  sanitized: SanitizedLlmopsFields,
+  cfg: GrafanaConfig,
 ): Promise<void> {
-  const cfg = getGrafanaConfig(env);
-  if (!cfg) {
-    return;
-  }
-
-  const isStrict =
-    Boolean(record.privacyStrict) || auth.privacyMode === "strict";
-  const safeRoute = sanitizeRouteAttr(record.routeMode, isStrict);
-  const safeModel =
-    sanitizeTelemetryIdentifier(record.modelUsed, isStrict) ?? "none";
-  const safeSessionId = sanitizeTelemetryIdentifier(record.sessionId, isStrict);
-  const safeTenantId = truncateChars(redactSecrets(auth.tenantId), 256);
-  const safeRequestId = truncateChars(redactSecrets(record.requestId), 256);
-  const safeExperimentRef = record.experimentRef
-    ? isStrict
-      ? STRICT_PRIVACY_PLACEHOLDER
-      : truncateChars(redactSecrets(record.experimentRef), 256)
-    : null;
+  const {
+    safeRoute,
+    safeModel,
+    safeSessionId,
+    safeTenantId,
+    safeRequestId,
+    safeExperimentRef,
+    safeErrorCode,
+    sanitizedInput,
+    sanitizedOutput,
+    timing: { traceId, spanId, safeTotalMs, startNano, endNano, ttftValue },
+  } = sanitized;
   const safeStatusCode = toNonNegativeIntString(record.statusCode);
-  const sanitizedInput = sanitizePreview(
-    record.inputPreview,
-    isStrict,
-    Boolean(record.preScrubbed || record.inputPreviewPreScrubbed),
-  );
-  const sanitizedOutput = sanitizePreview(
-    record.outputPreview,
-    isStrict,
-    Boolean(record.preScrubbed || record.outputPreviewPreScrubbed),
-  );
-
-  const { traceId, spanId, safeTotalMs, startNano, endNano, ttftValue } =
-    computeOtlpTiming(record);
 
   const commonAttributes: OtlpAttribute[] = [
     { key: "gw.route", value: { stringValue: safeRoute } },
@@ -958,7 +1004,7 @@ async function exportGrafanaOtlpTelemetry(
     model: safeModel,
     cache_status: record.cacheStatus,
     status_code: Number(safeStatusCode),
-    error_code: record.errorCode ? redactPiiText(record.errorCode) : null,
+    error_code: safeErrorCode,
     ttft_ms:
       record.ttftMs !== null && Number.isFinite(record.ttftMs)
         ? Math.max(0, Math.round(record.ttftMs))
@@ -988,7 +1034,7 @@ async function exportGrafanaOtlpTelemetry(
                 traceId,
                 spanId,
                 body: {
-                  stringValue: redactSecrets(JSON.stringify(structuredLog)),
+                  stringValue: JSON.stringify(structuredLog),
                 },
               },
             ],
@@ -1014,10 +1060,20 @@ export async function exportLlmopsTelemetryWaitUntil(
   auth: AuthContext,
   record: TelemetryRecord,
 ): Promise<void> {
-  await Promise.allSettled([
-    exportLangfuseTelemetry(env, auth, record),
-    exportGrafanaOtlpTelemetry(env, auth, record),
-  ]);
+  const lfCfg = getLangfuseConfig(env);
+  const gfCfg = getGrafanaConfig(env);
+  if (!lfCfg && !gfCfg) {
+    return;
+  }
+  const sanitized = buildSanitizedLlmopsFields(auth, record);
+  const exports: Promise<void>[] = [];
+  if (lfCfg) {
+    exports.push(exportLangfuseTelemetry(env, record, sanitized, lfCfg));
+  }
+  if (gfCfg) {
+    exports.push(exportGrafanaOtlpTelemetry(record, sanitized, gfCfg));
+  }
+  await Promise.allSettled(exports);
 }
 
 /**

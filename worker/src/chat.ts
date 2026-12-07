@@ -1,13 +1,21 @@
 import {
   DEFAULT_EXACT_CACHE_TTL_SEC,
   buildCacheHitResponse,
+  buildCacheHitResponseFromL0,
+  buildRecordCacheHitStatement,
   evaluateCacheability,
   lookupExactCache,
+  lookupL0Cache,
+  setL0Cache,
   storeExactCache,
 } from "./cache";
 import { canonicalCacheKey } from "./canonical";
-import { ALL_PROVIDER_IDS, loadProviderHealth } from "./circuit-breaker";
-import { GatewayError, parseJsonBody } from "./errors";
+import {
+  ALL_PROVIDER_IDS,
+  loadProviderHealth,
+  loadProviderHealthRaw,
+} from "./circuit-breaker";
+import { GatewayError, parseJsonBodyWithLength } from "./errors";
 import {
   resolvePromptAndExperiment,
   runShadowExperimentWaitUntil,
@@ -36,6 +44,7 @@ import {
   selectCandidates,
 } from "./router";
 import {
+  NONE_SCHEMA_HASH,
   computeResponseFormatHash,
   extractJsonSchemaFromResponseFormat,
   validateJsonAgainstSchema,
@@ -229,6 +238,14 @@ function attachExperimentAndPromptHeaders(
   if (!promptRef && !experimentRef) {
     return res;
   }
+  const needsPrompt =
+    Boolean(promptRef) && res.headers.get("X-GW-Prompt-Version") !== promptRef;
+  const needsExperiment =
+    Boolean(experimentRef) &&
+    res.headers.get("X-GW-Experiment") !== experimentRef;
+  if (!needsPrompt && !needsExperiment) {
+    return res;
+  }
   const headers = new Headers(res.headers);
   if (promptRef) {
     headers.set("X-GW-Prompt-Version", promptRef);
@@ -268,7 +285,7 @@ export async function executeChatPipeline(
   const sessionId = parseSessionHeader(req);
   const requestStartMs = Date.now();
   const nowSec = Math.floor(requestStartMs / 1000);
-  const estTokens =
+  const baseEstTokens =
     typeof pipelineOpts?.estTokens === "number" &&
     Number.isFinite(pipelineOpts.estTokens)
       ? pipelineOpts.estTokens
@@ -277,69 +294,90 @@ export async function executeChatPipeline(
     req.headers.get("x-data-privacy")?.trim().toLowerCase() === "strict" ||
     auth.privacyMode === "strict";
 
-  try {
-    await checkAndIncrementRateLimit(
-      env.DB,
-      auth,
-      estTokens,
-      nowSec,
-      pipelineOpts?.rateLimitSnapshot,
-    );
-  } catch (err) {
-    if (err instanceof GatewayError && err.status === 429) {
-      const routeHeader = req.headers.get("x-gw-route")?.trim() ?? "";
-      const defaultRoute = env.DEFAULT_ROUTE_MODE?.trim() ?? "";
-      const routeLabel = CANONICAL_429_ROUTE_MODES.has(routeHeader)
-        ? routeHeader
-        : CANONICAL_429_ROUTE_MODES.has(defaultRoute)
-          ? defaultRoute
-          : "auto:fastest";
-      const rawInputPreview = requestPrivacyStrict
-        ? STRICT_PRIVACY_PLACEHOLDER
-        : isLlmopsConfigured(env)
-          ? buildMessagesPreview(rawBody.messages)
-          : null;
-      emitRateLimit429TelemetryWaitUntil(ctx, env, auth, {
-        requestId,
-        routeMode: routeLabel,
-        errorCode: err.code,
-        totalMs: Date.now() - requestStartMs,
-        createdAtSec: nowSec,
-        sessionId,
-        privacyStrict: requestPrivacyStrict,
-        inputPreview: rawInputPreview,
-        inputPreviewPreScrubbed: !requestPrivacyStrict,
-      });
+  const runRateLimitCheck = async (tokensForCheck: number): Promise<void> => {
+    try {
+      await checkAndIncrementRateLimit(
+        env.DB,
+        auth,
+        tokensForCheck,
+        nowSec,
+        pipelineOpts?.rateLimitSnapshot,
+      );
+    } catch (err) {
+      if (err instanceof GatewayError && err.status === 429) {
+        const routeHeader = req.headers.get("x-gw-route")?.trim() ?? "";
+        const defaultRoute = env.DEFAULT_ROUTE_MODE?.trim() ?? "";
+        const routeLabel = CANONICAL_429_ROUTE_MODES.has(routeHeader)
+          ? routeHeader
+          : CANONICAL_429_ROUTE_MODES.has(defaultRoute)
+            ? defaultRoute
+            : "auto:fastest";
+        const rawInputPreview = requestPrivacyStrict
+          ? STRICT_PRIVACY_PLACEHOLDER
+          : isLlmopsConfigured(env)
+            ? buildMessagesPreview(rawBody.messages)
+            : null;
+        emitRateLimit429TelemetryWaitUntil(ctx, env, auth, {
+          requestId,
+          routeMode: routeLabel,
+          errorCode: err.code,
+          totalMs: Date.now() - requestStartMs,
+          createdAtSec: nowSec,
+          sessionId,
+          privacyStrict: requestPrivacyStrict,
+          inputPreview: rawInputPreview,
+          inputPreviewPreScrubbed: !requestPrivacyStrict,
+        });
+      }
+      throw err;
     }
-    throw err;
+  };
+
+  let resolved!: Awaited<ReturnType<typeof resolvePromptAndExperiment>>;
+  let healthMap: Map<ProviderId, ProviderHealthRow> | null = null;
+  let effectiveBody!: ChatCompletionRequest;
+  let routingCtx!: ReturnType<typeof resolveRoutingContext>;
+  let effectiveEstTokens = baseEstTokens;
+
+  try {
+    resolved = await resolvePromptAndExperiment(req, rawBody, env, requestId);
+    effectiveBody = resolved.effectiveBody;
+    if (resolved.prompt) {
+      const promptExtraChars =
+        resolved.prompt.systemTemplate.length +
+        (rawBody.response_format === undefined
+          ? (resolved.prompt.schemaCharLen ?? 0)
+          : 0);
+      if (promptExtraChars > 0) {
+        effectiveEstTokens += Math.ceil(promptExtraChars / 3.2);
+      }
+    }
+    const promptDefaultRoute =
+      pipelineOpts?.promptDefaultRoute ?? resolved.prompt?.defaultRoute;
+    routingCtx = resolveRoutingContext(
+      req,
+      effectiveBody,
+      auth,
+      env,
+      promptDefaultRoute,
+      effectiveEstTokens,
+    );
+  } catch (prepErr) {
+    // Preserve 429/402 priority over prompt/routing validation errors.
+    await runRateLimitCheck(baseEstTokens);
+    throw prepErr;
   }
 
-  const [resolvedSettled, healthSettled] = await Promise.allSettled([
-    resolvePromptAndExperiment(req, rawBody, env, requestId),
-    loadProviderHealth(env.DB, nowSec),
-  ]);
-  if (resolvedSettled.status === "rejected") {
-    throw resolvedSettled.reason;
-  }
-  if (healthSettled.status === "rejected") {
-    throw healthSettled.reason;
-  }
-  const resolved = resolvedSettled.value;
-  const healthMap = healthSettled.value;
-  pipelineOpts?.onPromptResolved?.(resolved.prompt);
-  const effectiveBody = resolved.effectiveBody;
-  const promptDefaultRoute =
-    pipelineOpts?.promptDefaultRoute ?? resolved.prompt?.defaultRoute;
-  const routingCtx = resolveRoutingContext(
-    req,
-    effectiveBody,
-    auth,
-    env,
-    promptDefaultRoute,
-    resolved.prompt ? undefined : estTokens,
-  );
   const privacyStrict = routingCtx.privacyMode === "strict";
-  const buildInputPreview = () => buildMessagesPreview(effectiveBody.messages);
+  const preRedactedSystem =
+    resolved.prompt &&
+    resolved.prompt.systemTemplateRedacted !== undefined &&
+    effectiveBody.messages[0]?.role === "system" &&
+    effectiveBody.messages[0]?.content === resolved.prompt.systemTemplate
+      ? resolved.prompt.systemTemplateRedacted
+      : undefined;
+  const buildInputPreview = () =>
+    buildMessagesPreview(effectiveBody.messages, undefined, preRedactedSystem);
   const routeMode = routingCtx.routeMode;
   const modelGroup =
     routeMode === "explicit"
@@ -362,19 +400,22 @@ export async function executeChatPipeline(
     ) {
       canaryCandidateSpec = null;
       canaryExperiment = null;
-    } else if (
-      !isProviderEligible(
-        canaryCandidateSpec.provider,
-        routingCtx,
-        healthMap,
-        env,
-        nowSec,
-        true,
-        true,
-      )
-    ) {
-      canaryCandidateSpec = null;
-      canaryExperiment = null;
+    } else {
+      healthMap = await loadProviderHealthRaw(env.DB, nowSec);
+      if (
+        !isProviderEligible(
+          canaryCandidateSpec.provider,
+          routingCtx,
+          healthMap,
+          env,
+          nowSec,
+          true,
+          true,
+        )
+      ) {
+        canaryCandidateSpec = null;
+        canaryExperiment = null;
+      }
     }
   }
 
@@ -439,11 +480,27 @@ export async function executeChatPipeline(
   let exactCacheKey = "";
   let cachedSchemaHash: string | null = null;
   const getSchemaHash = async (): Promise<string> => {
-    if (cachedSchemaHash === null) {
-      cachedSchemaHash = await computeResponseFormatHash(
-        effectiveBody.response_format,
-      );
+    if (cachedSchemaHash !== null) {
+      return cachedSchemaHash;
     }
+    if (
+      resolved.prompt &&
+      rawBody.response_format === undefined &&
+      resolved.prompt.schemaHash !== undefined
+    ) {
+      cachedSchemaHash = resolved.prompt.schemaHash;
+      return cachedSchemaHash;
+    }
+    if (
+      effectiveBody.response_format === undefined ||
+      effectiveBody.response_format === null
+    ) {
+      cachedSchemaHash = NONE_SCHEMA_HASH;
+      return cachedSchemaHash;
+    }
+    cachedSchemaHash = await computeResponseFormatHash(
+      effectiveBody.response_format,
+    );
     return cachedSchemaHash;
   };
 
@@ -472,14 +529,66 @@ export async function executeChatPipeline(
   let semanticTopScore: number | null = null;
 
   if (cacheDecision.allowRead) {
-    const l1Hit = await lookupExactCache(
-      env,
-      exactCacheKey,
-      auth.tenantId,
-      nowSec,
-      ctx,
-    );
+    const l0Hit = lookupL0Cache(env.DB, exactCacheKey, auth.tenantId, nowSec);
+    if (l0Hit) {
+      await runRateLimitCheck(effectiveEstTokens);
+      pipelineOpts?.onPromptResolved?.(resolved.prompt);
+      const totalMs = Math.max(0, Date.now() - requestStartMs);
+      writeTelemetryWaitUntil(ctx, env, auth, {
+        requestId,
+        routeMode,
+        provider: "cache",
+        modelUsed: l0Hit.payload.modelUsed,
+        promptRef,
+        experimentRef,
+        sessionId,
+        cacheStatus: "HIT-L1",
+        statusCode: 200,
+        errorCode: null,
+        ttftMs: totalMs,
+        totalMs,
+        promptTokens: 0,
+        completionTokens: 0,
+        estimatedCostUsd: 0,
+        ok: true,
+        createdAtSec: nowSec,
+        failedAttempts: [],
+        privacyStrict,
+        buildInputPreview,
+        buildOutputPreview: () =>
+          extractResponsePreviewFromJson(l0Hit.payload.responseJson),
+        extraDbStatements: [
+          buildRecordCacheHitStatement(env.DB, exactCacheKey, auth.tenantId),
+        ],
+      });
+      return buildCacheHitResponseFromL0(
+        env.DB,
+        l0Hit,
+        isStream,
+        "HIT-L1",
+        requestId,
+        routeMode,
+        promptRef,
+        experimentRef,
+        totalMs,
+      );
+    }
+
+    const [rlSettled, l1Settled] = await Promise.allSettled([
+      runRateLimitCheck(effectiveEstTokens),
+      lookupExactCache(env, exactCacheKey, auth.tenantId, nowSec, ctx, {
+        deferHitRecord: true,
+        useL0: false,
+      }),
+    ]);
+    if (rlSettled.status === "rejected") {
+      throw rlSettled.reason;
+    }
+    pipelineOpts?.onPromptResolved?.(resolved.prompt);
+
+    const l1Hit = l1Settled.status === "fulfilled" ? l1Settled.value : null;
     if (l1Hit) {
+      const populatedL0 = setL0Cache(env.DB, l1Hit);
       const totalMs = Math.max(0, Date.now() - requestStartMs);
       writeTelemetryWaitUntil(ctx, env, auth, {
         requestId,
@@ -503,35 +612,88 @@ export async function executeChatPipeline(
         privacyStrict,
         buildInputPreview,
         buildOutputPreview: () => extractResponsePreviewFromJson(l1Hit.responseJson),
+        extraDbStatements: [
+          buildRecordCacheHitStatement(env.DB, exactCacheKey, auth.tenantId),
+        ],
       });
-      return buildCacheHitResponse(
-        l1Hit,
-        isStream,
-        "HIT-L1",
-        requestId,
-        routeMode,
-        promptRef,
-        experimentRef,
-        totalMs,
-      );
+      return populatedL0
+        ? buildCacheHitResponseFromL0(
+            env.DB,
+            populatedL0,
+            isStream,
+            "HIT-L1",
+            requestId,
+            routeMode,
+            promptRef,
+            experimentRef,
+            totalMs,
+          )
+        : buildCacheHitResponse(
+            l1Hit,
+            isStream,
+            "HIT-L1",
+            requestId,
+            routeMode,
+            promptRef,
+            experimentRef,
+            totalMs,
+          );
     }
 
-    if (semanticEligible && semanticQueryText !== null) {
-      const schemaHash = await getSchemaHash();
-      const l2Result = await lookupSemanticCacheWithVector(env, {
-        queryText: semanticQueryText,
-        tenantId: auth.tenantId,
-        modelGroup: cacheModelGroup,
-        promptRef: promptRef ?? "none",
-        schemaHash,
-        experimentVariant,
-        nowSec,
-        ctx,
-      });
+    const [loadedHealthMap, l2Result] = await Promise.all([
+      healthMap !== null
+        ? Promise.resolve(healthMap)
+        : loadProviderHealthRaw(env.DB, nowSec),
+      semanticEligible && semanticQueryText !== null
+        ? getSchemaHash().then((schemaHash) =>
+            lookupSemanticCacheWithVector(env, {
+              queryText: semanticQueryText,
+              tenantId: auth.tenantId,
+              modelGroup: cacheModelGroup,
+              promptRef: promptRef ?? "none",
+              schemaHash,
+              experimentVariant,
+              nowSec,
+              ctx,
+            }),
+          )
+        : Promise.resolve(null),
+    ]);
+    healthMap = loadedHealthMap;
+
+    if (l2Result) {
       l2QueryVector = l2Result.queryVector;
       semanticTopScore = l2Result.topScore;
       const l2Hit = l2Result.hit;
       if (l2Hit) {
+        const promotedPayload = {
+          cacheKey: exactCacheKey,
+          tenantId: auth.tenantId,
+          vectorId: null,
+          modelUsed: l2Hit.payload.modelUsed,
+          provider: l2Hit.payload.provider,
+          responseJson: l2Hit.payload.responseJson,
+          promptTokens: l2Hit.payload.promptTokens,
+          completionTokens: l2Hit.payload.completionTokens,
+          expiresAt: l2Hit.payload.expiresAt,
+        };
+        const promotedL0 = setL0Cache(env.DB, promotedPayload);
+        ctx.waitUntil(
+          storeExactCache(env, {
+            cacheKey: exactCacheKey,
+            tenantId: auth.tenantId,
+            vectorId: null,
+            modelUsed: l2Hit.payload.modelUsed,
+            provider: l2Hit.payload.provider,
+            responseJson: l2Hit.payload.responseJson,
+            promptTokens: l2Hit.payload.promptTokens,
+            completionTokens: l2Hit.payload.completionTokens,
+            nowSec,
+            expiresAt: l2Hit.payload.expiresAt,
+            responseFormat: effectiveBody.response_format,
+          }).catch(() => false),
+        );
+
         const totalMs = Math.max(0, Date.now() - requestStartMs);
         writeTelemetryWaitUntil(ctx, env, auth, {
           requestId,
@@ -558,18 +720,45 @@ export async function executeChatPipeline(
             extractResponsePreviewFromJson(l2Hit.payload.responseJson),
           semanticTopScore,
         });
-        return buildCacheHitResponse(
-          l2Hit.payload,
-          isStream,
-          "HIT-L2",
-          requestId,
-          routeMode,
-          promptRef,
-          experimentRef,
-          totalMs,
-        );
+        return promotedL0
+          ? buildCacheHitResponseFromL0(
+              env.DB,
+              promotedL0,
+              isStream,
+              "HIT-L2",
+              requestId,
+              routeMode,
+              promptRef,
+              experimentRef,
+              totalMs,
+            )
+          : buildCacheHitResponse(
+              l2Hit.payload,
+              isStream,
+              "HIT-L2",
+              requestId,
+              routeMode,
+              promptRef,
+              experimentRef,
+              totalMs,
+            );
       }
     }
+  } else {
+    const [rlSettled, healthSettled] = await Promise.allSettled([
+      runRateLimitCheck(effectiveEstTokens),
+      healthMap !== null
+        ? Promise.resolve(healthMap)
+        : loadProviderHealthRaw(env.DB, nowSec),
+    ]);
+    if (rlSettled.status === "rejected") {
+      throw rlSettled.reason;
+    }
+    if (healthSettled.status === "rejected") {
+      throw healthSettled.reason;
+    }
+    healthMap = healthSettled.value;
+    pipelineOpts?.onPromptResolved?.(resolved.prompt);
   }
 
   const cacheStatus: CacheStatus = cacheDecision.allowRead ? "MISS" : "BYPASS";
@@ -594,10 +783,14 @@ export async function executeChatPipeline(
 
   try {
     const effectiveHealthMap = healthMap;
+    const modalHealth = effectiveHealthMap.get("modal-vllm");
+    const modalCircuitOpen =
+      modalHealth?.circuit_state === "OPEN" &&
+      nowSec < modalHealth.cooldown_until;
     if (
       (routingCtx.routeMode === "auto:distilled" ||
         routingCtx.routeMode === "auto:quota") &&
-      effectiveHealthMap.get("modal-vllm")?.circuit_state !== "OPEN" &&
+      !modalCircuitOpen &&
       isModalPrewarmEnabled(env) &&
       !isModalWarm(env, requestStartMs, effectiveHealthMap, nowSec)
     ) {
@@ -821,6 +1014,7 @@ export async function handleChatCompletions(
   auth: AuthContext,
   requestId: string,
   rateLimitSnapshot?: RateLimitSnapshot,
+  preReadBodyPromise?: Promise<{ data: unknown; rawChars: number }>,
 ): Promise<Response> {
   if (!auth.scopes.includes("chat")) {
     throw new GatewayError(
@@ -834,8 +1028,13 @@ export async function handleChatCompletions(
     env.MAX_REQUEST_BYTES,
     DEFAULT_MAX_REQUEST_BYTES,
   );
-  const rawBody = await parseJsonBody<unknown>(req, maxBytes);
+  const { data: rawBody, rawChars } = await (preReadBodyPromise ??
+    parseJsonBodyWithLength<unknown>(req, maxBytes));
   const body = validateChatBody(rawBody);
+  const estTokens =
+    rawChars > 0
+      ? Math.max(1, Math.ceil(rawChars / 3.2))
+      : estimateInputTokens(body);
 
   return await executeChatPipeline(
     req,
@@ -844,7 +1043,7 @@ export async function handleChatCompletions(
     ctx,
     auth,
     requestId,
-    rateLimitSnapshot ? { rateLimitSnapshot } : undefined,
+    { estTokens, rateLimitSnapshot },
   );
 }
 

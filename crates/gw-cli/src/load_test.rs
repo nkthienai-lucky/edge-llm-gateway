@@ -1,4 +1,6 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -7,11 +9,11 @@ use clap::ValueEnum;
 use gw_core::scrub_pii;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::redirect::Policy;
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 
 use crate::burst::{join_url, percentile, redact_secret};
 use crate::control::{CommandOutcome, sanitize_url_for_error};
@@ -426,39 +428,84 @@ fn build_mixed_varied_body(route: &str, idx: usize) -> Bytes {
     Bytes::from(serde_json::to_vec(&payload).unwrap_or_default())
 }
 
+#[derive(Serialize)]
+struct MixedSchemaProperty {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+#[derive(Serialize)]
+struct MixedSchemaProperties {
+    ok: MixedSchemaProperty,
+    item_id: MixedSchemaProperty,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MixedSchemaDefinition {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    properties: MixedSchemaProperties,
+    required: [&'static str; 2],
+    additional_properties: bool,
+}
+
+#[derive(Serialize)]
+struct MixedJsonSchemaSpec {
+    name: &'static str,
+    strict: bool,
+    schema: MixedSchemaDefinition,
+}
+
+#[derive(Serialize)]
+struct MixedResponseFormat {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    json_schema: MixedJsonSchemaSpec,
+}
+
+#[derive(Serialize)]
+struct MixedSchemaPayload<'a> {
+    model: &'a str,
+    temperature: u32,
+    max_tokens: u32,
+    stream: bool,
+    messages: [StaticChatMessage<'a>; 1],
+    response_format: MixedResponseFormat,
+}
+
 fn build_mixed_schema_body(route: &str, idx: usize) -> Bytes {
-    let payload = json!({
-        "model": route,
-        "temperature": 0,
-        "max_tokens": 256,
-        "stream": false,
-        "messages": [
-            {
-                "role": "user",
-                "content": format!("Return ok=true and item_id={idx} as JSON.")
-            }
-        ],
-        "response_format": {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "load_test_extract",
-                "strict": true,
-                "schema": {
-                    "type": "object",
-                    "properties": {
-                        "ok": { "type": "boolean" },
-                        "item_id": { "type": "integer" }
+    let msg = format!("Return ok=true and item_id={idx} as JSON.");
+    let payload = MixedSchemaPayload {
+        model: route,
+        temperature: 0,
+        max_tokens: 256,
+        stream: false,
+        messages: [StaticChatMessage {
+            role: "user",
+            content: &msg,
+        }],
+        response_format: MixedResponseFormat {
+            kind: "json_schema",
+            json_schema: MixedJsonSchemaSpec {
+                name: "load_test_extract",
+                strict: true,
+                schema: MixedSchemaDefinition {
+                    kind: "object",
+                    properties: MixedSchemaProperties {
+                        ok: MixedSchemaProperty { kind: "boolean" },
+                        item_id: MixedSchemaProperty { kind: "integer" },
                     },
-                    "required": ["ok", "item_id"],
-                    "additionalProperties": false
-                }
-            }
-        }
-    });
+                    required: ["ok", "item_id"],
+                    additional_properties: false,
+                },
+            },
+        },
+    };
     Bytes::from(serde_json::to_vec(&payload).unwrap_or_default())
 }
 
-async fn execute_single_request(shared: Arc<LoadShared>, idx: usize) -> SingleLoadSample {
+async fn execute_single_request(shared: &LoadShared, idx: usize) -> SingleLoadSample {
     let req = match shared.mode {
         LoadTestMode::HealthModels => {
             if idx.is_multiple_of(2) {
@@ -587,13 +634,24 @@ pub async fn execute_load_test(cfg: &LoadTestConfig) -> Result<LoadTestSummary> 
     validate_config(cfg)?;
 
     let timeout = Duration::try_from_secs_f64(cfg.timeout_secs).context("invalid timeout_secs")?;
-    let client = Client::builder()
+    let mut client_builder = Client::builder()
         .redirect(Policy::none())
         .timeout(timeout)
         .pool_max_idle_per_host(32.max(cfg.vus))
         .tcp_nodelay(true)
         .http2_adaptive_window(true)
-        .http2_keep_alive_interval(Some(Duration::from_secs(15)))
+        .http2_keep_alive_interval(Some(Duration::from_secs(15)));
+    if let Ok(parsed) = Url::parse(&cfg.url)
+        && let (Some(host), Some(port)) = (parsed.host_str(), parsed.port_or_known_default())
+        && host.parse::<std::net::IpAddr>().is_err()
+        && let Ok(addrs) = tokio::net::lookup_host((host, port)).await
+    {
+        let resolved: Vec<SocketAddr> = addrs.collect();
+        if !resolved.is_empty() {
+            client_builder = client_builder.resolve_to_addrs(host, &resolved);
+        }
+    }
+    let client = client_builder
         .build()
         .context("failed to build rustls HTTP client")?;
 
@@ -621,7 +679,7 @@ pub async fn execute_load_test(cfg: &LoadTestConfig) -> Result<LoadTestSummary> 
     });
 
     if cfg.mode == LoadTestMode::CacheOnly {
-        let warmup = execute_single_request(Arc::clone(&shared), 0).await;
+        let warmup = execute_single_request(&shared, 0).await;
         if warmup.kind == RequestStatusKind::AuthFailure401Or403 {
             return Ok(LoadTestSummary {
                 url: sanitize_url_for_error(&cfg.url),
@@ -682,21 +740,27 @@ pub async fn execute_load_test(cfg: &LoadTestConfig) -> Result<LoadTestSummary> 
         }
     }
 
-    let semaphore = Arc::new(Semaphore::new(cfg.vus));
-    let mut set = JoinSet::new();
+    let next_idx = Arc::new(AtomicUsize::new(0));
+    let worker_count = cfg.vus.min(cfg.requests).max(1);
+    let total_requests = cfg.requests;
+    let per_worker_cap = total_requests.div_ceil(worker_count);
+    let mut handles = Vec::with_capacity(worker_count);
     let overall_start = Instant::now();
 
-    for idx in 0..cfg.requests {
-        let permit = Arc::clone(&semaphore)
-            .acquire_owned()
-            .await
-            .context("load-test semaphore closed unexpectedly")?;
+    for _ in 0..worker_count {
         let shared = Arc::clone(&shared);
-
-        set.spawn(async move {
-            let _permit = permit;
-            execute_single_request(shared, idx).await
-        });
+        let next_idx = Arc::clone(&next_idx);
+        handles.push(tokio::spawn(async move {
+            let mut local = Vec::with_capacity(per_worker_cap);
+            loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= total_requests {
+                    break;
+                }
+                local.push(execute_single_request(&shared, idx).await);
+            }
+            local
+        }));
     }
 
     let mut ok_2xx = 0usize;
@@ -712,27 +776,29 @@ pub async fn execute_load_test(cfg: &LoadTestConfig) -> Result<LoadTestSummary> 
     let mut cache_bypasses = 0usize;
     let mut latencies = Vec::with_capacity(cfg.requests);
 
-    while let Some(joined) = set.join_next().await {
-        match joined {
-            Ok(sample) => {
-                latencies.push(sample.latency_ms);
-                if sample.is_1102 {
-                    error_1102 += 1;
-                }
-                match sample.kind {
-                    RequestStatusKind::Ok2xx => ok_2xx += 1,
-                    RequestStatusKind::RateLimited429 => rate_limited_429 += 1,
-                    RequestStatusKind::AuthFailure401Or403 => auth_failures_401_403 += 1,
-                    RequestStatusKind::Error5xx => errors_5xx += 1,
-                    RequestStatusKind::OtherStatus => errors_other_status += 1,
-                    RequestStatusKind::TransportError => transport_errors += 1,
-                }
-                match sample.cache {
-                    CacheOutcome::None => {}
-                    CacheOutcome::HitL1 => cache_hits_l1 += 1,
-                    CacheOutcome::HitL2 => cache_hits_l2 += 1,
-                    CacheOutcome::Miss => cache_misses += 1,
-                    CacheOutcome::Bypass => cache_bypasses += 1,
+    for handle in handles {
+        match handle.await {
+            Ok(worker_samples) => {
+                for sample in worker_samples {
+                    latencies.push(sample.latency_ms);
+                    if sample.is_1102 {
+                        error_1102 += 1;
+                    }
+                    match sample.kind {
+                        RequestStatusKind::Ok2xx => ok_2xx += 1,
+                        RequestStatusKind::RateLimited429 => rate_limited_429 += 1,
+                        RequestStatusKind::AuthFailure401Or403 => auth_failures_401_403 += 1,
+                        RequestStatusKind::Error5xx => errors_5xx += 1,
+                        RequestStatusKind::OtherStatus => errors_other_status += 1,
+                        RequestStatusKind::TransportError => transport_errors += 1,
+                    }
+                    match sample.cache {
+                        CacheOutcome::None => {}
+                        CacheOutcome::HitL1 => cache_hits_l1 += 1,
+                        CacheOutcome::HitL2 => cache_hits_l2 += 1,
+                        CacheOutcome::Miss => cache_misses += 1,
+                        CacheOutcome::Bypass => cache_bypasses += 1,
+                    }
                 }
             }
             Err(_) => {

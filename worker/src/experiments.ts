@@ -87,14 +87,17 @@ const SHADOW_TIMEOUT_MS = 8000;
 const SAFE_HEADER_TOKEN_RE = /^[\x21-\x7E]+$/;
 const EXPERIMENTS_CACHE_TTL_MS = 15_000;
 
-let activeExperimentsCache: ExperimentRow[] | null = null;
-let activeExperimentsLoadedAtMs = -1;
-let activeExperimentsCacheDb: D1Database | null = null;
+let activeExperimentsCacheByDb = new WeakMap<
+  D1Database,
+  { rows: ExperimentRow[]; loadedAtMs: number }
+>();
 
-export function clearExperimentsCache(): void {
-  activeExperimentsCache = null;
-  activeExperimentsLoadedAtMs = -1;
-  activeExperimentsCacheDb = null;
+export function clearExperimentsCache(db?: D1Database): void {
+  if (db) {
+    activeExperimentsCacheByDb.delete(db);
+    return;
+  }
+  activeExperimentsCacheByDb = new WeakMap();
 }
 
 export function clearExperimentsCacheForTest(): void {
@@ -103,13 +106,13 @@ export function clearExperimentsCacheForTest(): void {
 
 async function loadActiveExperiments(db: D1Database): Promise<ExperimentRow[]> {
   const nowMs = Date.now();
+  const cached = activeExperimentsCacheByDb.get(db);
   if (
-    activeExperimentsCache !== null &&
-    activeExperimentsCacheDb === db &&
-    nowMs >= activeExperimentsLoadedAtMs &&
-    nowMs - activeExperimentsLoadedAtMs < EXPERIMENTS_CACHE_TTL_MS
+    cached &&
+    nowMs >= cached.loadedAtMs &&
+    nowMs - cached.loadedAtMs < EXPERIMENTS_CACHE_TTL_MS
   ) {
-    return activeExperimentsCache;
+    return cached.rows;
   }
 
   const activeExpsResult = await db
@@ -121,9 +124,7 @@ async function loadActiveExperiments(db: D1Database): Promise<ExperimentRow[]> {
     )
     .all<ExperimentRow>();
   const rows = activeExpsResult.results ?? [];
-  activeExperimentsCache = rows;
-  activeExperimentsLoadedAtMs = nowMs;
-  activeExperimentsCacheDb = db;
+  activeExperimentsCacheByDb.set(db, { rows, loadedAtMs: nowMs });
   return rows;
 }
 

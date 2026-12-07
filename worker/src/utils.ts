@@ -5,7 +5,41 @@ export const UTF8_DECODER_FATAL = new TextDecoder("utf-8", {
   ignoreBOM: false,
 });
 
-const NON_ASCII_RE = /[^\x00-\x7f]/;
+export const NON_ASCII_RE = /[^\x00-\x7f]/;
+
+let cachedHourBucket = Number.NaN;
+let cachedHourIso = "";
+let cachedDayIso = "";
+let cachedDayCompact = "";
+
+function updateUtcHourCache(tsSec: number): void {
+  const safeTs = Number.isFinite(tsSec)
+    ? Math.floor(tsSec)
+    : Math.floor(Date.now() / 1000);
+  const hourBucket = Math.floor(safeTs / 3600);
+  if (hourBucket !== cachedHourBucket) {
+    const iso = new Date(hourBucket * 3600 * 1000).toISOString();
+    cachedHourBucket = hourBucket;
+    cachedHourIso = iso.slice(0, 13);
+    cachedDayIso = iso.slice(0, 10);
+    cachedDayCompact = cachedDayIso.replace(/-/g, "");
+  }
+}
+
+export function getUtcDayIso(tsSec: number): string {
+  updateUtcHourCache(tsSec);
+  return cachedDayIso;
+}
+
+export function getUtcDayCompact(tsSec: number): string {
+  updateUtcHourCache(tsSec);
+  return cachedDayCompact;
+}
+
+export function getUtcHourBucketIso(tsSec: number): string {
+  updateUtcHourCache(tsSec);
+  return cachedHourIso;
+}
 
 const HEX_TABLE: readonly string[] = Array.from({ length: 256 }, (_, i) =>
   i.toString(16).padStart(2, "0"),

@@ -1047,7 +1047,23 @@ class QuantBenchmarkTests(unittest.TestCase):
         serve_cmd = nvfp4_cmds["nvfp4_sm120_serve"]
         self.assertIn("TORCH_CUDA_ARCH_LIST=12.0", serve_cmd)
         self.assertIn("modelopt_fp4", serve_cmd)
+        self.assertIn("--language-model-only", serve_cmd)
+        self.assertIn("--enable-prefix-caching", serve_cmd)
+        self.assertEqual(serve_cmd[serve_cmd.index("--mamba-cache-mode") + 1], "align")
+        self.assertEqual(serve_cmd[serve_cmd.index("--block-size") + 1], "32")
         self.assertNotIn("--calculate-kv-scales", serve_cmd)
+
+        # GGUF Dynamic 2.0 uses UD-Q4_K_XL while gguf_q4_k_m keeps Q4_K_M
+        dyn_cmds = _variant_commands(
+            resolve_variant_spec("gguf_dynamic_2_0"),
+            BenchmarkVariantTarget(variant="gguf_dynamic_2_0"),
+        )
+        self.assertEqual(dyn_cmds["llama_quantize"][-1], "UD-Q4_K_XL")
+        q4km_cmds = _variant_commands(
+            resolve_variant_spec("gguf_q4_k_m"),
+            BenchmarkVariantTarget(variant="gguf_q4_k_m"),
+        )
+        self.assertEqual(q4km_cmds["llama_quantize"][-1], "Q4_K_M")
 
     def test_streaming_ttft_tpot_max_tokens_and_concurrency(self) -> None:
         from gw_train.quant_benchmark import eval_variant_http, main as qb_main

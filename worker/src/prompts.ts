@@ -1,4 +1,10 @@
 import { GatewayError } from "./errors";
+import {
+  isStrictJsonSchemaCompatible,
+  markSchemaStrictCompatible,
+} from "./providers";
+import { redactPiiText } from "./redact";
+import { NONE_SCHEMA_HASH, computeSchemaHash } from "./schema-check";
 import { setBoundedMapEntry } from "./utils";
 import type {
   ChatCompletionRequest,
@@ -10,15 +16,17 @@ import type {
 const SLUG_PATTERN = /^[a-zA-Z0-9._-]+$/;
 const VERSION_PART_PATTERN = /^v([1-9]\d*)$/;
 const PROMPT_CACHE_TTL_MS = 15_000;
-const immutablePromptCache = new Map<
-  string,
-  { value: ResolvedPrompt; expiresAt: number }
+let promptCacheByDb = new WeakMap<
+  D1Database,
+  Map<string, { value: ResolvedPrompt; expiresAt: number }>
 >();
-let immutablePromptCacheDb: D1Database | null = null;
 
-export function clearPromptCache(): void {
-  immutablePromptCache.clear();
-  immutablePromptCacheDb = null;
+export function clearPromptCache(db?: D1Database): void {
+  if (db) {
+    promptCacheByDb.delete(db);
+    return;
+  }
+  promptCacheByDb = new WeakMap();
 }
 
 export function clearPromptCacheForTest(): void {
@@ -160,29 +168,85 @@ function toResolvedPrompt(record: PromptRecord): ResolvedPrompt {
   };
 }
 
+function getCachedPrompt(
+  db: D1Database,
+  cacheKey: string,
+  nowMs: number,
+): ResolvedPrompt | null {
+  const dbCache = promptCacheByDb.get(db);
+  if (!dbCache) {
+    return null;
+  }
+  const cached = dbCache.get(cacheKey);
+  if (!cached) {
+    return null;
+  }
+  if (nowMs < cached.expiresAt) {
+    return cached.value;
+  }
+  dbCache.delete(cacheKey);
+  return null;
+}
+
+function setCachedPrompt(
+  db: D1Database,
+  cacheKey: string,
+  value: ResolvedPrompt,
+  nowMs: number,
+): void {
+  let dbCache = promptCacheByDb.get(db);
+  if (!dbCache) {
+    dbCache = new Map();
+    promptCacheByDb.set(db, dbCache);
+  }
+  setBoundedMapEntry(
+    dbCache,
+    cacheKey,
+    { value, expiresAt: nowMs + PROMPT_CACHE_TTL_MS },
+    256,
+  );
+}
+
+async function buildEnrichedPrompt(row: PromptRow): Promise<ResolvedPrompt> {
+  const record = rowToPromptRecord(row);
+  const jsonSchema = record.jsonSchema;
+  let schemaHash = NONE_SCHEMA_HASH;
+  let strictSchemaCompatible = true;
+  let schemaCharLen = 0;
+
+  if (jsonSchema !== null) {
+    schemaHash = await computeSchemaHash(jsonSchema);
+    strictSchemaCompatible = isStrictJsonSchemaCompatible(jsonSchema);
+    markSchemaStrictCompatible(jsonSchema, strictSchemaCompatible);
+    schemaCharLen = row.json_schema ? row.json_schema.trim().length : 0;
+  }
+
+  return {
+    ...toResolvedPrompt(record),
+    schemaHash,
+    strictSchemaCompatible,
+    schemaCharLen,
+    systemTemplateRedacted: redactPiiText(record.systemTemplate),
+  };
+}
+
 /**
  * Loads an active prompt from D1 by `<slug>` (highest active version) or
- * `<slug>@v<N>` (exact active version). Throws `404 not_found` when absent.
+ * `<slug>@v<N>` (exact active version) using a 15s `WeakMap<D1Database, ...>`
+ * cache and precomputed schema/redaction metadata. Throws `404 not_found` when absent.
  */
 export async function loadPromptBySpec(
   db: D1Database,
   spec: string,
 ): Promise<ResolvedPrompt> {
   const parsed = parsePromptSpec(spec);
+  const nowMs = Date.now();
 
   if (parsed.version !== null) {
-    if (immutablePromptCacheDb !== db) {
-      immutablePromptCache.clear();
-      immutablePromptCacheDb = db;
-    }
     const cacheKey = `${parsed.slug}@v${parsed.version}`;
-    const nowMs = Date.now();
-    const cached = immutablePromptCache.get(cacheKey);
-    if (cached && nowMs < cached.expiresAt) {
-      return cached.value;
-    }
+    const cached = getCachedPrompt(db, cacheKey, nowMs);
     if (cached) {
-      immutablePromptCache.delete(cacheKey);
+      return cached;
     }
 
     const row = await db
@@ -203,14 +267,14 @@ export async function loadPromptBySpec(
       );
     }
 
-    const resolved = toResolvedPrompt(rowToPromptRecord(row));
-    setBoundedMapEntry(
-      immutablePromptCache,
-      cacheKey,
-      { value: resolved, expiresAt: nowMs + PROMPT_CACHE_TTL_MS },
-      256,
-    );
+    const resolved = await buildEnrichedPrompt(row);
+    setCachedPrompt(db, cacheKey, resolved, nowMs);
     return resolved;
+  }
+
+  const cachedLatest = getCachedPrompt(db, parsed.slug, nowMs);
+  if (cachedLatest) {
+    return cachedLatest;
   }
 
   const row = await db
@@ -232,7 +296,10 @@ export async function loadPromptBySpec(
     );
   }
 
-  return toResolvedPrompt(rowToPromptRecord(row));
+  const resolved = await buildEnrichedPrompt(row);
+  setCachedPrompt(db, parsed.slug, resolved, nowMs);
+  setCachedPrompt(db, resolved.promptRef, resolved, nowMs);
+  return resolved;
 }
 
 /**

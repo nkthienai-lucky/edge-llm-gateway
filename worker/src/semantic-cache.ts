@@ -1,6 +1,11 @@
 import { lookupExactCacheBatch } from "./cache";
 import { NONE_SCHEMA_HASH } from "./schema-check";
-import { maybeNormalizeNfc } from "./utils";
+import {
+  TEXT_ENCODER,
+  bytesToHex,
+  maybeNormalizeNfc,
+  setBoundedMapEntry,
+} from "./utils";
 import type {
   CacheDecision,
   CachedCompletionPayload,
@@ -10,10 +15,31 @@ import type {
 
 export const MIN_SEMANTIC_TEXT_CHARS = 16;
 export const STRUCTURED_SEMANTIC_THRESHOLD_FLOOR = 0.95;
+export const SEMANTIC_LOOKUP_TIMEOUT_MS = 900;
 
 const DEFAULT_EMBEDDING_MODEL = "@cf/qwen/qwen3-embedding-0.6b";
 const FALLBACK_EMBEDDING_MODEL = "@cf/baai/bge-m3";
 const DEFAULT_SEMANTIC_THRESHOLD = 0.91;
+const EMBEDDING_LRU_MAX_ENTRIES = 32;
+
+const embeddingLruCache = new Map<string, Float32Array>();
+
+export function clearSemanticEmbeddingCacheForTest(): void {
+  embeddingLruCache.clear();
+}
+
+async function computeEmbeddingCacheKey(
+  model: string,
+  queryText: string,
+): Promise<string> {
+  const input =
+    model === DEFAULT_EMBEDDING_MODEL ? queryText : `${model}\0${queryText}`;
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    TEXT_ENCODER.encode(input),
+  );
+  return bytesToHex(new Uint8Array(digest));
+}
 
 export interface SemanticLookupParams {
   queryText: string;
@@ -128,6 +154,7 @@ async function runSingleEmbedding(
 async function embedSemanticQuery(
   env: Env,
   queryText: string,
+  deadlineMs?: number,
 ): Promise<number[] | null> {
   if (!env.AI) {
     return null;
@@ -135,9 +162,31 @@ async function embedSemanticQuery(
 
   const primaryModel =
     env.CF_EMBEDDING_MODEL?.trim() || DEFAULT_EMBEDDING_MODEL;
+  const cacheKey = await computeEmbeddingCacheKey(primaryModel, queryText);
+  const cached = embeddingLruCache.get(cacheKey);
+  if (cached) {
+    embeddingLruCache.delete(cacheKey);
+    embeddingLruCache.set(cacheKey, cached);
+    return Array.from(cached);
+  }
+
+  if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+    return null;
+  }
+
   const primaryVec = await runSingleEmbedding(env.AI, primaryModel, queryText);
   if (primaryVec) {
+    setBoundedMapEntry(
+      embeddingLruCache,
+      cacheKey,
+      new Float32Array(primaryVec),
+      EMBEDDING_LRU_MAX_ENTRIES,
+    );
     return primaryVec;
+  }
+
+  if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+    return null;
   }
 
   if (primaryModel !== FALLBACK_EMBEDDING_MODEL) {
@@ -261,8 +310,8 @@ export function buildSemanticVectorId(
 /**
  * Performs an L2 Vectorize semantic cache lookup strictly isolated by
  * `tenant_id`, `model_group`, `prompt_ref`, `schema_hash`, and
- * `experiment_variant`, degrading safely to `null` on miss, dangling D1 row,
- * or any AI/Vectorize error.
+ * `experiment_variant`, wrapped in a `900ms` timeout (failing open to `MISS`
+ * and skipping sequential `bge-m3` fallback on timeout).
  */
 export async function lookupSemanticCacheWithVector(
   env: Env,
@@ -272,95 +321,127 @@ export async function lookupSemanticCacheWithVector(
     return { hit: null, queryVector: null, topScore: null };
   }
 
-  let vector: number[] | null = null;
-  let topScore: number | null = null;
+  const vec = env.VEC;
+  const deadlineMs = Date.now() + SEMANTIC_LOOKUP_TIMEOUT_MS;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
 
-  try {
-    vector = await embedSemanticQuery(env, params.queryText);
-    if (!vector) {
-      return { hit: null, queryVector: null, topScore: null };
-    }
+  const lookupWork = (async (): Promise<SemanticLookupWithVectorResult> => {
+    let vector: number[] | null = null;
+    let topScore: number | null = null;
 
-    const queryResult = await env.VEC.query(vector, {
-      topK: 5,
-      filter: {
-        tenant_id: params.tenantId,
-        model_group: params.modelGroup,
-        prompt_ref: params.promptRef,
-        schema_hash: params.schemaHash,
-        experiment_variant: params.experimentVariant,
-      },
-      returnMetadata: "all",
-    });
-
-    const matches = queryResult?.matches ?? [];
-    const baseThreshold = parseSemanticThreshold(env.SEMANTIC_CACHE_THRESHOLD);
-    const isStructuredSchema =
-      params.schemaHash !== "none" && params.schemaHash !== NONE_SCHEMA_HASH;
-    const threshold = isStructuredSchema
-      ? Math.max(baseThreshold, STRUCTURED_SEMANTIC_THRESHOLD_FLOOR)
-      : baseThreshold;
-
-    const candidates: Array<{ exactCacheKey: string; score: number }> = [];
-    for (const match of matches) {
-      if (
-        !match ||
-        typeof match.score !== "number" ||
-        !Number.isFinite(match.score)
-      ) {
-        continue;
-      }
-      if (topScore === null || match.score > topScore) {
-        topScore = match.score;
-      }
-      if (match.score < threshold) {
-        continue;
+    try {
+      vector = await embedSemanticQuery(env, params.queryText, deadlineMs);
+      if (!vector || timedOut) {
+        return { hit: null, queryVector: null, topScore: null };
       }
 
-      const metadata = isPlainObject(match.metadata) ? match.metadata : null;
-      const exactCacheKey = metadata?.exact_cache_key;
-      if (typeof exactCacheKey !== "string" || exactCacheKey.length === 0) {
-        continue;
+      const queryResult = await vec.query(vector, {
+        topK: 5,
+        filter: {
+          tenant_id: params.tenantId,
+          model_group: params.modelGroup,
+          prompt_ref: params.promptRef,
+          schema_hash: params.schemaHash,
+          experiment_variant: params.experimentVariant,
+        },
+        returnMetadata: "all",
+      });
+
+      if (timedOut) {
+        return { hit: null, queryVector: vector, topScore: null };
       }
 
-      const metaExpiresAt = metadata?.expires_at;
-      if (
-        typeof metaExpiresAt === "number" &&
-        Number.isFinite(metaExpiresAt) &&
-        metaExpiresAt <= params.nowSec
-      ) {
-        continue;
+      const matches = queryResult?.matches ?? [];
+      const baseThreshold = parseSemanticThreshold(env.SEMANTIC_CACHE_THRESHOLD);
+      const isStructuredSchema =
+        params.schemaHash !== "none" && params.schemaHash !== NONE_SCHEMA_HASH;
+      const threshold = isStructuredSchema
+        ? Math.max(baseThreshold, STRUCTURED_SEMANTIC_THRESHOLD_FLOOR)
+        : baseThreshold;
+
+      const candidates: Array<{ exactCacheKey: string; score: number }> = [];
+      for (const match of matches) {
+        if (
+          !match ||
+          typeof match.score !== "number" ||
+          !Number.isFinite(match.score)
+        ) {
+          continue;
+        }
+        if (topScore === null || match.score > topScore) {
+          topScore = match.score;
+        }
+        if (match.score < threshold) {
+          continue;
+        }
+
+        const metadata = isPlainObject(match.metadata) ? match.metadata : null;
+        const exactCacheKey = metadata?.exact_cache_key;
+        if (typeof exactCacheKey !== "string" || exactCacheKey.length === 0) {
+          continue;
+        }
+
+        const metaExpiresAt = metadata?.expires_at;
+        if (
+          typeof metaExpiresAt === "number" &&
+          Number.isFinite(metaExpiresAt) &&
+          metaExpiresAt <= params.nowSec
+        ) {
+          continue;
+        }
+
+        candidates.push({ exactCacheKey, score: match.score });
       }
 
-      candidates.push({ exactCacheKey, score: match.score });
-    }
+      if (candidates.length === 0 || timedOut) {
+        return { hit: null, queryVector: vector, topScore };
+      }
 
-    if (candidates.length === 0) {
+      const payload = await lookupExactCacheBatch(
+        env,
+        candidates.map((c) => c.exactCacheKey),
+        params.tenantId,
+        params.nowSec,
+        params.ctx,
+      );
+      if (timedOut) {
+        return { hit: null, queryVector: vector, topScore };
+      }
+      if (payload) {
+        const matchedCandidate = candidates.find(
+          (c) => c.exactCacheKey === payload.cacheKey,
+        );
+        return {
+          hit: { payload, score: matchedCandidate?.score ?? topScore ?? threshold },
+          queryVector: vector,
+          topScore,
+        };
+      }
+
+      return { hit: null, queryVector: vector, topScore };
+    } catch {
+      // Semantic cache failures must degrade safely to MISS without 500s.
       return { hit: null, queryVector: vector, topScore };
     }
+  })();
+  lookupWork.catch(() => {});
 
-    const payload = await lookupExactCacheBatch(
-      env,
-      candidates.map((c) => c.exactCacheKey),
-      params.tenantId,
-      params.nowSec,
-      params.ctx,
-    );
-    if (payload) {
-      const matchedCandidate = candidates.find(
-        (c) => c.exactCacheKey === payload.cacheKey,
-      );
-      return {
-        hit: { payload, score: matchedCandidate?.score ?? topScore ?? threshold },
-        queryVector: vector,
-        topScore,
-      };
+  const timeoutPromise = new Promise<SemanticLookupWithVectorResult>(
+    (resolve) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        resolve({ hit: null, queryVector: null, topScore: null });
+      }, SEMANTIC_LOOKUP_TIMEOUT_MS);
+    },
+  );
+
+  try {
+    return await Promise.race([lookupWork, timeoutPromise]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
     }
-
-    return { hit: null, queryVector: vector, topScore };
-  } catch {
-    // Semantic cache failures must degrade safely to MISS without 500s.
-    return { hit: null, queryVector: vector, topScore };
   }
 }
 

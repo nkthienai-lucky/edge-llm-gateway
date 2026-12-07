@@ -5,20 +5,24 @@ edition.workspace = true
 
 [dependencies]
 anyhow = "1.0"
-axum = "0.8"
+arc-swap = "1"
+axum = { version = "0.8", features = ["http2"] }
 bytes = "1"
 clap = { version = "4.5", features = ["derive", "env"] }
 futures-util = "0.3"
 getrandom = "0.2"
 gw-core = { path = "../gw-core" }
 hex = "0.4"
-hmac = "0.12"
+itoa = "1"
 memchr = "2.8"
+mimalloc = { version = "0.1", default-features = false }
+parking_lot = "0.12"
+rand = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "rustls-tls", "stream"] }
+ring = "0.17"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-sha2 = { version = "0.10", features = ["asm"] }
+serde_json = { version = "1.0", features = ["raw_value"] }
 tokio = { version = "1.44", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 unicode-normalization = "0.1"
 url = "2.5"

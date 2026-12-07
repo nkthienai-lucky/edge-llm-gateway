@@ -132,13 +132,13 @@ VARIANT_SPECS: dict[str, VariantSpec] = {
     ),
     "gguf_dynamic_2_0": VariantSpec(
         variant="gguf_dynamic_2_0",
-        label="Dynamic 2.0 GGUF (Q4_K_M)",
+        label="Dynamic 2.0 GGUF (UD-Q4_K_XL)",
         quantization="gguf_dynamic_2_0",
         serving_target="local-llama-server",
         default_base_model="Qwen/Qwen3.5-4B",
         default_method="dpo",
         artifact_format="gguf",
-        notes="Unsloth Dynamic 2.0 GGUF Q4_K_M via llama-quantize / llama-server",
+        notes="Unsloth Dynamic 2.0 GGUF UD-Q4_K_XL via llama-quantize / llama-server",
     ),
     "awq_4bit": VariantSpec(
         variant="awq_4bit",
@@ -1057,6 +1057,12 @@ def _variant_commands(spec: VariantSpec, target: BenchmarkVariantTarget) -> dict
                 "0.85",
                 "--max-model-len",
                 "4096",
+                "--block-size",
+                "32",
+                "--language-model-only",
+                "--enable-prefix-caching",
+                "--mamba-cache-mode",
+                "align",
                 "--structured-outputs-config.backend",
                 "xgrammar",
                 "--host",
@@ -1068,11 +1074,12 @@ def _variant_commands(spec: VariantSpec, target: BenchmarkVariantTarget) -> dict
     if spec.quantization not in {"gguf_dynamic_2_0", "gguf_q4_k_m"}:
         return {}
     gguf_file = target.artifact_path or f"training/artifacts/{spec.variant}.gguf"
+    quant_type = "UD-Q4_K_XL" if spec.quantization == "gguf_dynamic_2_0" else "Q4_K_M"
     return {
         "llama_quantize": build_llama_quantize_command(
             "training/artifacts/student-f16.gguf",
             gguf_file,
-            quant_type="Q4_K_M",
+            quant_type=quant_type,
         ),
         "llama_server": build_llama_server_command(gguf_file),
     }

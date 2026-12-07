@@ -97,8 +97,10 @@ class ServingSpecTests(unittest.TestCase):
 
         spec = modal_vllm.get_serving_spec()
         self.assertEqual(spec["gpu"], "L4")
+        self.assertEqual(spec["cpu"], (4.0, 8.0))
+        self.assertEqual(spec["memory"], 16384)
         self.assertEqual(spec["max_containers"], 1)
-        self.assertEqual(spec["scaledown_window"], 120)
+        self.assertEqual(spec["scaledown_window"], 300)
         self.assertTrue(spec["enable_memory_snapshot"])
         self.assertEqual(spec["experimental_options"], {"enable_gpu_snapshot": True})
         self.assertTrue(spec["enable_gpu_snapshot"])
@@ -106,9 +108,13 @@ class ServingSpecTests(unittest.TestCase):
             spec["volumes"],
             {
                 "/root/.cache/huggingface": "gw-hf-cache",
+                "/root/.cache/vllm_compile": "gw-vllm-compile-cache",
                 "/artifacts": "gw-train-artifacts",
             },
         )
+        self.assertFalse(spec["language_model_only"])
+        self.assertTrue(spec["enable_prefix_caching"])
+        self.assertEqual(spec["mamba_cache_mode"], "align")
         self.assertTrue(spec["enable_lora"])
         self.assertEqual(spec["max_loras"], 4)
         self.assertEqual(spec["max_model_len"], 4096)
@@ -120,6 +126,9 @@ class ServingSpecTests(unittest.TestCase):
 
         vllm_cmd = spec["vllm_cmd"]
         self.assertIn("--enable-sleep-mode", vllm_cmd)
+        self.assertNotIn("--language-model-only", vllm_cmd)
+        self.assertIn("--enable-prefix-caching", vllm_cmd)
+        self.assertEqual(vllm_cmd[vllm_cmd.index("--mamba-cache-mode") + 1], "align")
         self.assertIn("--enable-lora", vllm_cmd)
         self.assertIn("--max-loras", vllm_cmd)
         self.assertIn("4", vllm_cmd)
@@ -151,11 +160,16 @@ class ServingSpecTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         cli_spec = json.loads(proc.stdout)
         self.assertEqual(cli_spec["gpu"], "L4")
+        self.assertEqual(cli_spec["cpu"], [4.0, 8.0])
+        self.assertEqual(cli_spec["memory"], 16384)
         self.assertEqual(cli_spec["max_containers"], 1)
-        self.assertEqual(cli_spec["scaledown_window"], 120)
+        self.assertEqual(cli_spec["scaledown_window"], 300)
         self.assertTrue(cli_spec["enable_memory_snapshot"])
         self.assertEqual(cli_spec["experimental_options"], {"enable_gpu_snapshot": True})
         self.assertIn("--enable-sleep-mode", cli_spec["vllm_cmd"])
+        self.assertNotIn("--language-model-only", cli_spec["vllm_cmd"])
+        self.assertIn("--enable-prefix-caching", cli_spec["vllm_cmd"])
+        self.assertIn("--mamba-cache-mode", cli_spec["vllm_cmd"])
         self.assertIn("--enable-lora", cli_spec["vllm_cmd"])
         self.assertIn("--structured-outputs-config.backend", cli_spec["vllm_cmd"])
         self.assertNotIn("--guided-decoding-backend", cli_spec["vllm_cmd"])
@@ -368,24 +382,37 @@ class ServingSpecTests(unittest.TestCase):
 
                 self.assertIn("vllm>=0.17.0", captured_image["pkgs"])
                 self.assertIn("transformers>=5.2.0", captured_image["pkgs"])
+                self.assertIn("llguidance", captured_image["pkgs"])
+                self.assertIn("fastsafetensors", captured_image["pkgs"])
                 self.assertIn("orjson>=3.10.0", captured_image["pkgs"])
                 self.assertIn("uvloop>=0.21.0", captured_image["pkgs"])
                 self.assertIn("httptools>=0.6.4", captured_image["pkgs"])
+                self.assertEqual(captured_image["env"]["VLLM_NO_USAGE_STATS"], "1")
                 self.assertEqual(captured_image["env"]["TORCHINDUCTOR_COMPILE_THREADS"], "1")
                 self.assertEqual(captured_image["env"]["TORCHINDUCTOR_FX_GRAPH_CACHE"], "1")
                 self.assertEqual(
+                    captured_image["env"]["VLLM_CACHE_ROOT"],
+                    "/root/.cache/vllm_compile/vllm_cache",
+                )
+                self.assertEqual(
+                    captured_image["env"]["TORCHINDUCTOR_CACHE_DIR"],
+                    "/root/.cache/vllm_compile/torchinductor_cache",
+                )
+                self.assertEqual(
                     captured_image["env"]["TRITON_CACHE_DIR"],
-                    "/root/.cache/huggingface/triton",
+                    "/root/.cache/vllm_compile/triton",
                 )
                 self.assertEqual(
                     captured_image["env"]["FLASHINFER_WORKSPACE_DIR"],
-                    "/root/.cache/huggingface/flashinfer",
+                    "/root/.cache/vllm_compile/flashinfer",
                 )
                 self.assertEqual(captured_image["env"]["VLLM_HTTP_TIMEOUT_KEEP_ALIVE"], "120")
                 self.assertEqual(captured_image["env"]["HF_XET_HIGH_PERFORMANCE"], "1")
                 self.assertEqual(captured_cls_kwargs["gpu"], "L4")
+                self.assertEqual(captured_cls_kwargs["cpu"], (4.0, 8.0))
+                self.assertEqual(captured_cls_kwargs["memory"], 16384)
                 self.assertEqual(captured_cls_kwargs["max_containers"], 1)
-                self.assertEqual(captured_cls_kwargs["scaledown_window"], 120)
+                self.assertEqual(captured_cls_kwargs["scaledown_window"], 300)
                 self.assertEqual(captured_cls_kwargs["timeout"], 600)
                 self.assertEqual(captured_cls_kwargs["startup_timeout"], 600)
                 self.assertEqual(captured_methods["concurrent"], 16)
@@ -400,7 +427,7 @@ class ServingSpecTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     set(captured_cls_kwargs["volumes"].keys()),
-                    {"/root/.cache/huggingface", "/artifacts"},
+                    {"/root/.cache/huggingface", "/root/.cache/vllm_compile", "/artifacts"},
                 )
                 self.assertIn(("snap_enter", True), captured_methods["enter"])
                 self.assertIn(("wake_up_enter", False), captured_methods["enter"])
@@ -1930,6 +1957,380 @@ class ServingSpecTests(unittest.TestCase):
                         api_token="cf_tok_123",
                     )
                 self.assertEqual(attempts.count("adapter_model.safetensors"), 3)
+
+    def test_wave_c_serving_flags_enable_lora_false_llguidance_fastsafetensors_and_validation(self) -> None:
+        import modal_vllm
+
+        # 1. enable_lora=False + served_model_name omits all LoRA flags & --lora-modules
+        cmd_merged = modal_vllm.build_vllm_command(
+            model="/artifacts/qwen35-4b-dpo-fp8",
+            quantization="none",
+            enable_lora=False,
+            served_model_name="qwen35-4b-merged-fp8",
+            lora_modules=["ignored=/artifacts/ignored/final"],
+            structured_outputs_backend="llguidance",
+            load_format="fastsafetensors",
+            attention_backend="FLASHINFER",
+            block_size=32,
+            sleep_offload_cudagraph=True,
+            language_model_only=True,
+            speculative_config={"method": "mtp", "num_speculative_tokens": 2},
+        )
+        self.assertNotIn("--calculate-kv-scales", cmd_merged)
+        self.assertNotIn("--enable-lora", cmd_merged)
+        self.assertNotIn("--max-loras", cmd_merged)
+        self.assertNotIn("--max-lora-rank", cmd_merged)
+        self.assertNotIn("--lora-dtype", cmd_merged)
+        self.assertNotIn("--lora-modules", cmd_merged)
+        self.assertEqual(cmd_merged[cmd_merged.index("--served-model-name") + 1], "qwen35-4b-merged-fp8")
+        self.assertEqual(cmd_merged[cmd_merged.index("--structured-outputs-config.backend") + 1], "guidance")
+        self.assertEqual(cmd_merged[cmd_merged.index("--load-format") + 1], "fastsafetensors")
+        self.assertEqual(cmd_merged[cmd_merged.index("--attention-backend") + 1], "FLASHINFER")
+        self.assertEqual(cmd_merged[cmd_merged.index("--block-size") + 1], "32")
+        self.assertIn("--sleep-mode-offload-cudagraph", cmd_merged)
+        self.assertIn("--language-model-only", cmd_merged)
+        self.assertIn("--enable-prefix-caching", cmd_merged)
+        self.assertEqual(cmd_merged[cmd_merged.index("--mamba-cache-mode") + 1], "align")
+        spec_json = json.loads(cmd_merged[cmd_merged.index("--speculative-config") + 1])
+        self.assertEqual(spec_json, {"method": "mtp", "num_speculative_tokens": 2})
+
+        # 2. Disabling language_model_only and enable_prefix_caching omits those flags
+        cmd_disabled = modal_vllm.build_vllm_command(
+            language_model_only=False,
+            enable_prefix_caching=False,
+        )
+        self.assertNotIn("--language-model-only", cmd_disabled)
+        self.assertNotIn("--enable-prefix-caching", cmd_disabled)
+        self.assertNotIn("--mamba-cache-mode", cmd_disabled)
+        self.assertNotIn("--load-format", cmd_disabled)
+        self.assertNotIn("--sleep-mode-offload-cudagraph", cmd_disabled)
+
+        # 3. Environment variable configuration & strict validation
+        with patch.dict(
+            os.environ,
+            {
+                "MODAL_VLLM_ENABLE_LORA": "false",
+                "MODAL_VLLM_SERVED_MODEL_NAME": "env-merged-model",
+                "MODAL_VLLM_LANGUAGE_MODEL_ONLY": "0",
+                "MODAL_VLLM_ENABLE_PREFIX_CACHING": "no",
+                "MODAL_VLLM_STRUCTURED_BACKEND": "llguidance",
+                "MODAL_VLLM_LOAD_FORMAT": "fastsafetensors",
+                "MODAL_VLLM_ATTENTION_BACKEND": "TRITON_ATTN",
+                "MODAL_VLLM_BLOCK_SIZE": "16",
+                "MODAL_VLLM_SLEEP_OFFLOAD_CUDAGRAPH": "true",
+                "MODAL_VLLM_SPECULATIVE_CONFIG": '{"method":"ngram","num_speculative_tokens":3}',
+            },
+        ):
+            env_spec = modal_vllm.get_serving_spec()
+            self.assertFalse(env_spec["enable_lora"])
+            self.assertEqual(env_spec["served_model_name"], "env-merged-model")
+            self.assertFalse(env_spec["language_model_only"])
+            self.assertFalse(env_spec["enable_prefix_caching"])
+            self.assertIsNone(env_spec["mamba_cache_mode"])
+            self.assertEqual(env_spec["structured_outputs_backend"], "guidance")
+            self.assertEqual(env_spec["load_format"], "fastsafetensors")
+            self.assertEqual(env_spec["attention_backend"], "TRITON_ATTN")
+            self.assertEqual(env_spec["block_size"], 16)
+            self.assertTrue(env_spec["sleep_offload_cudagraph"])
+            self.assertNotIn("--enable-lora", env_spec["vllm_cmd"])
+            self.assertIn("--served-model-name", env_spec["vllm_cmd"])
+
+        for bad_kwargs in (
+            {"structured_outputs_backend": "outlines"},
+            {"load_format": "pt"},
+            {"load_format": ""},
+            {"block_size": 0},
+            {"block_size": True},
+            {"speculative_config": "[1, 2]"},
+            {"speculative_config": "{bad-json"},
+            {"enable_lora": "yes"},
+        ):
+            with self.assertRaises(ValueError, msg=str(bad_kwargs)):
+                modal_vllm.resolve_serving_config(**bad_kwargs)  # type: ignore[arg-type]
+
+        # 4. Dry-run CLI supports new Wave C flags
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(SERVING_DIR)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "modal_vllm",
+                "--dry-run",
+                "--no-enable-lora",
+                "--served-model-name",
+                "cli-merged",
+                "--structured-outputs-backend",
+                "llguidance",
+                "--load-format",
+                "fastsafetensors",
+                "--block-size",
+                "32",
+                "--sleep-offload-cudagraph",
+            ],
+            cwd=str(SERVING_DIR.parent),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        cli_spec = json.loads(proc.stdout)
+        self.assertFalse(cli_spec["enable_lora"])
+        self.assertEqual(cli_spec["served_model_name"], "cli-merged")
+        self.assertEqual(cli_spec["structured_outputs_backend"], "guidance")
+        self.assertEqual(cli_spec["load_format"], "fastsafetensors")
+        self.assertEqual(cli_spec["block_size"], 32)
+        self.assertTrue(cli_spec["sleep_offload_cudagraph"])
+        self.assertNotIn("--enable-lora", cli_spec["vllm_cmd"])
+        self.assertIn("--sleep-mode-offload-cudagraph", cli_spec["vllm_cmd"])
+
+    def test_wave_c_volume_v2_region_commit_guard_and_forward_headers(self) -> None:
+        import modal_vllm
+
+        volume_calls: list[tuple[str, bool, int | None]] = []
+        vol_commits: dict[str, int] = {}
+        cls_kwargs_captured: dict[str, Any] = {}
+
+        class FakeVolumeV2:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            @staticmethod
+            def from_name(
+                name: str,
+                create_if_missing: bool = False,
+                version: int | None = None,
+            ) -> "FakeVolumeV2":
+                volume_calls.append((name, create_if_missing, version))
+                return FakeVolumeV2(name)
+
+            def commit(self) -> None:
+                vol_commits[self.name] = vol_commits.get(self.name, 0) + 1
+
+        class FakeImage:
+            @staticmethod
+            def debian_slim(python_version: str = "3.11") -> "FakeImage":
+                return FakeImage()
+
+            def pip_install(self, *pkgs: str) -> "FakeImage":
+                return self
+
+            def env(self, env_vars: dict[str, str]) -> "FakeImage":
+                return self
+
+        class FakeAppRegion:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def cls(
+                self,
+                *,
+                image: Any = None,
+                gpu: Any = None,
+                cpu: Any = None,
+                memory: Any = None,
+                max_containers: Any = None,
+                scaledown_window: Any = None,
+                timeout: Any = None,
+                startup_timeout: Any = None,
+                enable_memory_snapshot: Any = None,
+                experimental_options: Any = None,
+                volumes: Any = None,
+                region: Any = None,
+                routing_region: Any = None,
+                secrets: Any = None,
+            ):
+                cls_kwargs_captured.update(
+                    {
+                        "cpu": cpu,
+                        "memory": memory,
+                        "region": region,
+                        "routing_region": routing_region,
+                        "volumes": volumes,
+                    }
+                )
+                return lambda klass: klass
+
+        fake_modal = types.ModuleType("modal")
+        fake_modal.App = FakeAppRegion  # type: ignore[attr-defined]
+        fake_modal.Volume = FakeVolumeV2  # type: ignore[attr-defined]
+        fake_modal.Image = FakeImage  # type: ignore[attr-defined]
+        fake_modal.concurrent = lambda **kw: (lambda c: c)  # type: ignore[attr-defined]
+        fake_modal.enter = lambda **kw: (lambda f: f)  # type: ignore[attr-defined]
+        fake_modal.exit = lambda: (lambda f: f)  # type: ignore[attr-defined]
+        fake_modal.asgi_app = lambda: (lambda f: f)  # type: ignore[attr-defined]
+
+        fake_proc = types.SimpleNamespace(
+            returncode=None,
+            poll=lambda: fake_proc.returncode,
+            terminate=lambda: setattr(fake_proc, "returncode", 0),
+            wait=lambda timeout=None: 0,
+            kill=lambda: None,
+        )
+
+        prev_modal = sys.modules.get("modal")
+        sys.modules["modal"] = fake_modal
+        try:
+            with patch.dict(
+                os.environ,
+                {
+                    "MODAL_VLLM_REGION": "us-east, us-west",
+                    "MODAL_VLLM_ROUTING_REGION": "us-east",
+                },
+            ):
+                reloaded = importlib.reload(modal_vllm)
+
+                # Volume v2 only passed for compile cache volume
+                self.assertIn(("gw-hf-cache", True, None), volume_calls)
+                self.assertIn(("gw-vllm-compile-cache", True, 2), volume_calls)
+                self.assertIn(("gw-train-artifacts", True, None), volume_calls)
+
+                # cpu=(4.0, 8.0), memory=16384, region, and routing_region forwarded when supported
+                self.assertEqual(cls_kwargs_captured["cpu"], (4.0, 8.0))
+                self.assertEqual(cls_kwargs_captured["memory"], 16384)
+                self.assertEqual(cls_kwargs_captured["region"], ["us-east", "us-west"])
+                self.assertEqual(cls_kwargs_captured["routing_region"], "us-east")
+
+                # snap_enter with MODAL_VLLM_COMMIT_CACHE_ON_SNAP unset skips hf_cache_vol commit
+                srv = reloaded.VllmStudentServer()
+                popen_cmds: list[list[str]] = []
+                warmup_payloads: list[dict[str, Any]] = []
+                discover_calls = {"count": 0}
+
+                def fake_discover(**kw: Any) -> list[str]:
+                    discover_calls["count"] += 1
+                    return []
+
+                def fake_popen(cmd: list[str], **kw: Any) -> Any:
+                    popen_cmds.append(cmd)
+                    return fake_proc
+
+                def fake_http(method: str, path: str, payload: dict[str, Any] | None = None, **kw: Any):
+                    if path == "/v1/chat/completions" and payload is not None:
+                        warmup_payloads.append(payload)
+                    return 200, b"{}"
+
+                with (
+                    patch.object(reloaded.subprocess, "Popen", side_effect=fake_popen),
+                    patch.object(reloaded, "_wait_for_vllm_ready", return_value=None),
+                    patch.object(reloaded, "_local_http_request", side_effect=fake_http),
+                    patch.object(reloaded, "_discover_lora_modules", side_effect=fake_discover),
+                ):
+                    with patch.dict(
+                        os.environ,
+                        {
+                            "MODAL_VLLM_ENABLE_LORA": "false",
+                            "MODAL_VLLM_SERVED_MODEL_NAME": "merged-fp8",
+                        },
+                    ):
+                        os.environ.pop("MODAL_VLLM_COMMIT_CACHE_ON_SNAP", None)
+                        srv.snap_enter()
+                        self.assertEqual(discover_calls["count"], 0)
+                        self.assertEqual(warmup_payloads[-1]["model"], "merged-fp8")
+                        self.assertNotIn("--enable-lora", popen_cmds[-1])
+                        self.assertEqual(vol_commits.get("gw-hf-cache", 0), 0)
+                        self.assertEqual(vol_commits.get("gw-vllm-compile-cache", 0), 1)
+
+                    with patch.dict(os.environ, {"MODAL_VLLM_COMMIT_CACHE_ON_SNAP": "true"}):
+                        srv.snap_enter()
+                        self.assertEqual(vol_commits.get("gw-hf-cache", 0), 1)
+                        self.assertEqual(vol_commits.get("gw-vllm-compile-cache", 0), 2)
+        finally:
+            if prev_modal is None:
+                sys.modules.pop("modal", None)
+            else:
+                sys.modules["modal"] = prev_modal
+            importlib.reload(modal_vllm)
+
+        # Forwarded custom headers in create_fastapi_app while stripping auth/hop-by-hop headers
+        routes: dict[str, Any] = {}
+        seen_headers: list[dict[str, str]] = []
+        fake_fastapi_mod = types.ModuleType("fastapi")
+        fake_fastapi_resp = types.ModuleType("fastapi.responses")
+
+        class FakeFastAPI:
+            def __init__(self, **kw: Any) -> None:
+                pass
+
+            def get(self, path: str):
+                return lambda fn: routes.setdefault(f"GET {path}", fn)
+
+            def post(self, path: str):
+                return lambda fn: routes.setdefault(f"POST {path}", fn)
+
+        class FakeRespBase:
+            def __init__(self, *, content: Any = None, status_code: int = 200, media_type: str = "application/json") -> None:
+                self.content = content
+                self.status_code = status_code
+                self.media_type = media_type
+
+        fake_fastapi_mod.FastAPI = FakeFastAPI  # type: ignore[attr-defined]
+        fake_fastapi_mod.Request = object  # type: ignore[attr-defined]
+        fake_fastapi_resp.JSONResponse = FakeRespBase  # type: ignore[attr-defined]
+        fake_fastapi_resp.Response = FakeRespBase  # type: ignore[attr-defined]
+        fake_fastapi_resp.StreamingResponse = lambda it, **kw: FakeRespBase(content=it, **kw)  # type: ignore[attr-defined]
+
+        class FakeAsyncClient:
+            def __init__(self, **kw: Any) -> None:
+                pass
+
+            async def aclose(self) -> None:
+                return None
+
+            async def post(self, url: str, **kwargs: Any):
+                seen_headers.append(dict(kwargs["headers"]))
+                return types.SimpleNamespace(
+                    status_code=200,
+                    content=b'{"ok":true}',
+                    headers={"content-type": "application/json"},
+                )
+
+        fake_httpx = types.ModuleType("httpx")
+        fake_httpx.AsyncClient = FakeAsyncClient  # type: ignore[attr-defined]
+        fake_httpx.Timeout = lambda *a, **kw: kw  # type: ignore[attr-defined]
+        fake_httpx.HTTPError = Exception  # type: ignore[attr-defined]
+        fake_httpx.TimeoutException = Exception  # type: ignore[attr-defined]
+
+        with patch.dict(
+            sys.modules,
+            {
+                "fastapi": fake_fastapi_mod,
+                "fastapi.responses": fake_fastapi_resp,
+                "httpx": fake_httpx,
+            },
+        ):
+            modal_vllm.create_fastapi_app("Qwen/Qwen3.5-4B")
+            chat_fn = routes["POST /v1/chat/completions"]
+            raw = b'{"model":"Qwen/Qwen3.5-4B","chat_template_kwargs":{"enable_thinking":false},"messages":[]}'
+
+            async def _stream():
+                yield raw
+
+            req = types.SimpleNamespace(
+                headers={
+                    "authorization": "Bearer tok-ok",
+                    "host": "modal.example",
+                    "x-api-key": "secret-leak",
+                    "x-request-id": "req-123\r\nEvil: injected",
+                    "x-custom-tenant": "vn-prod",
+                    "traceparent": "00-abc-def-01",
+                },
+                stream=_stream,
+            )
+            with patch.dict(os.environ, {"MODAL_VLLM_AUTH_TOKEN": "tok-ok"}):
+                resp = asyncio.run(chat_fn(req))
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(
+                seen_headers[-1],
+                {
+                    "content-type": "application/json",
+                    "x-request-id": "req-123Evil: injected",
+                    "x-custom-tenant": "vn-prod",
+                    "traceparent": "00-abc-def-01",
+                },
+            )
 
 
 if __name__ == "__main__":

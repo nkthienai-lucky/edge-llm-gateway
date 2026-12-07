@@ -1,4 +1,4 @@
-import { deleteUpstashCacheKeys } from "./cache";
+import { deleteUpstashCacheKeys, purgeExactCache } from "./cache";
 import { clearHealthCache } from "./circuit-breaker";
 import { GatewayError } from "./errors";
 import { UTF8_DECODER_FATAL, combineChunks } from "./utils";
@@ -226,9 +226,6 @@ export async function handleAdminCachePurge(
     conditions.push(`cache_key = ?${binds.length}`);
   }
 
-  const whereClause =
-    conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-
   const hasUpstash = Boolean(
     env.UPSTASH_REDIS_REST_URL?.trim() && env.UPSTASH_REDIS_REST_TOKEN?.trim(),
   );
@@ -289,12 +286,7 @@ export async function handleAdminCachePurge(
     await deleteUpstashCacheKeys(env, [cacheKey]);
   }
 
-  const deleteResult = await env.DB.prepare(
-    `DELETE FROM exact_cache ${whereClause}`,
-  )
-    .bind(...binds)
-    .run();
-  const purgedRows = Number(deleteResult.meta?.changes ?? 0);
+  const purgedRows = await purgeExactCache(env.DB, { tenantId, cacheKey });
 
   if (resetCircuitBreakers) {
     const nowSec = Math.floor(Date.now() / 1000);

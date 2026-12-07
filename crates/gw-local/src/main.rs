@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use axum::serve::ListenerExt;
 use clap::Parser;
 use gw_local::{
     DEFAULT_IDLE_CHUNK_TIMEOUT_MS, DEFAULT_LLM_BASE_URL, DEFAULT_LLM_MODEL,
@@ -6,6 +7,9 @@ use gw_local::{
     build_app,
 };
 use tokio::net::TcpListener;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -71,7 +75,7 @@ async fn main() -> Result<()> {
         idle_chunk_timeout_ms: args.idle_chunk_timeout_ms.max(1),
     };
 
-    let (router, _state) = build_app(config.clone())?;
+    let (router, state) = build_app(config.clone())?;
     let listener = TcpListener::bind(&args.listen)
         .await
         .with_context(|| format!("failed to bind listener on {}", args.listen))?;
@@ -84,10 +88,17 @@ async fn main() -> Result<()> {
         config.llm_model
     );
 
+    let listener = listener.tap_io(|tcp_stream| {
+        let _ = tcp_stream.set_nodelay(true);
+    });
+
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await
-        .context("axum server exited with error")
+        .context("axum server exited with error")?;
+
+    state.db.flush();
+    Ok(())
 }
 
 async fn shutdown_signal() {

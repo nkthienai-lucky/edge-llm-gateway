@@ -3,7 +3,7 @@ import {
   extractJsonSchemaFromResponseFormat,
   validateJsonAgainstSchema,
 } from "./schema-check";
-import { setBoundedMapEntry, utf8ByteLength } from "./utils";
+import { TEXT_ENCODER, setBoundedMapEntry, utf8ByteLength } from "./utils";
 import type {
   AuthContext,
   CacheDecision,
@@ -15,6 +15,197 @@ import type {
 
 export const DEFAULT_EXACT_CACHE_TTL_SEC = 3600;
 export const MAX_CACHE_RESPONSE_BYTES = 32768;
+
+const L0_MAX_ENTRIES = 64;
+const L0_MAX_BYTES = 1_572_864; // 1.5 MiB
+const L0_TTL_MS = 30_000;
+
+export interface L0CacheEntry {
+  payload: CachedCompletionPayload;
+  jsonBytes: Uint8Array;
+  sseBytes?: Uint8Array;
+  cachedAtMs: number;
+}
+
+interface L0CacheStore {
+  entries: Map<string, L0CacheEntry>;
+  totalBytes: number;
+}
+
+const l0CacheByDb = new WeakMap<D1Database, L0CacheStore>();
+
+function l0EntryKey(tenantId: string, cacheKey: string): string {
+  return `${tenantId}\0${cacheKey}`;
+}
+
+function l0EntryWeight(entry: L0CacheEntry): number {
+  return entry.jsonBytes.byteLength + (entry.sseBytes?.byteLength ?? 0);
+}
+
+function evictL0Overflow(store: L0CacheStore): void {
+  while (store.entries.size > L0_MAX_ENTRIES || store.totalBytes > L0_MAX_BYTES) {
+    const oldest = store.entries.entries().next();
+    if (oldest.done) {
+      break;
+    }
+    const [oldestKey, oldestEntry] = oldest.value;
+    store.entries.delete(oldestKey);
+    store.totalBytes = Math.max(0, store.totalBytes - l0EntryWeight(oldestEntry));
+  }
+}
+
+export function clearL0CacheForDb(db: D1Database | undefined): void {
+  if (db) {
+    l0CacheByDb.delete(db);
+  }
+}
+
+export function invalidateL0Cache(
+  db: D1Database | undefined,
+  filter?: {
+    tenantId?: string | null;
+    cacheKey?: string | null;
+    cacheKeys?: string[];
+  },
+): void {
+  if (!db) {
+    return;
+  }
+  const tenantId = filter?.tenantId ?? null;
+  const cacheKey = filter?.cacheKey ?? null;
+  const cacheKeys = filter?.cacheKeys;
+  if (tenantId === null && cacheKey === null && !cacheKeys) {
+    l0CacheByDb.delete(db);
+    return;
+  }
+  const store = l0CacheByDb.get(db);
+  if (!store || store.entries.size === 0) {
+    return;
+  }
+  if (cacheKeys && cacheKeys.length > 0) {
+    const keySet = new Set(cacheKeys);
+    for (const [mapKey, entry] of store.entries) {
+      if (keySet.has(entry.payload.cacheKey)) {
+        store.totalBytes = Math.max(0, store.totalBytes - l0EntryWeight(entry));
+        store.entries.delete(mapKey);
+      }
+    }
+    if (tenantId === null && cacheKey === null) {
+      return;
+    }
+  }
+  if (tenantId !== null && cacheKey !== null) {
+    const mapKey = l0EntryKey(tenantId, cacheKey);
+    const existing = store.entries.get(mapKey);
+    if (existing) {
+      store.totalBytes = Math.max(0, store.totalBytes - l0EntryWeight(existing));
+      store.entries.delete(mapKey);
+    }
+    return;
+  }
+  for (const [mapKey, entry] of store.entries) {
+    if (
+      (tenantId === null || entry.payload.tenantId === tenantId) &&
+      (cacheKey === null || entry.payload.cacheKey === cacheKey)
+    ) {
+      store.totalBytes = Math.max(0, store.totalBytes - l0EntryWeight(entry));
+      store.entries.delete(mapKey);
+    }
+  }
+}
+
+export function lookupL0Cache(
+  db: D1Database | undefined,
+  cacheKey: string,
+  tenantId: string,
+  nowSec: number,
+  nowMs = Date.now(),
+): L0CacheEntry | null {
+  if (!db) {
+    return null;
+  }
+  const store = l0CacheByDb.get(db);
+  if (!store) {
+    return null;
+  }
+  const key = l0EntryKey(tenantId, cacheKey);
+  const entry = store.entries.get(key);
+  if (!entry) {
+    return null;
+  }
+  if (nowMs - entry.cachedAtMs >= L0_TTL_MS || entry.payload.expiresAt <= nowSec) {
+    store.entries.delete(key);
+    store.totalBytes = Math.max(0, store.totalBytes - l0EntryWeight(entry));
+    return null;
+  }
+  // Refresh LRU recency
+  store.entries.delete(key);
+  store.entries.set(key, entry);
+  return entry;
+}
+
+export function setL0Cache(
+  db: D1Database | undefined,
+  payload: CachedCompletionPayload,
+  nowMs = Date.now(),
+  prebuiltJsonBytes?: Uint8Array,
+): L0CacheEntry | null {
+  if (!db) {
+    return null;
+  }
+  const jsonBytes = prebuiltJsonBytes ?? TEXT_ENCODER.encode(payload.responseJson);
+  if (jsonBytes.byteLength > L0_MAX_BYTES) {
+    return null;
+  }
+  let store = l0CacheByDb.get(db);
+  if (!store) {
+    store = { entries: new Map(), totalBytes: 0 };
+    l0CacheByDb.set(db, store);
+  }
+  const key = l0EntryKey(payload.tenantId, payload.cacheKey);
+  const existing = store.entries.get(key);
+  if (existing) {
+    store.totalBytes = Math.max(0, store.totalBytes - l0EntryWeight(existing));
+    store.entries.delete(key);
+  }
+  const entry: L0CacheEntry = {
+    payload,
+    jsonBytes,
+    cachedAtMs: nowMs,
+  };
+  store.entries.set(key, entry);
+  store.totalBytes += jsonBytes.byteLength;
+  evictL0Overflow(store);
+  return entry;
+}
+
+export async function purgeExactCache(
+  db: D1Database,
+  filter?: { tenantId?: string | null; cacheKey?: string | null },
+): Promise<number> {
+  const tenantId = filter?.tenantId ?? null;
+  const cacheKey = filter?.cacheKey ?? null;
+  invalidateL0Cache(db, { tenantId, cacheKey });
+
+  const conditions: string[] = [];
+  const binds: string[] = [];
+  if (tenantId !== null) {
+    binds.push(tenantId);
+    conditions.push(`tenant_id = ?${binds.length}`);
+  }
+  if (cacheKey !== null) {
+    binds.push(cacheKey);
+    conditions.push(`cache_key = ?${binds.length}`);
+  }
+  const whereClause =
+    conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+
+  const deleteResult = await db
+    .prepare(`DELETE FROM exact_cache ${whereClause}`)
+    .bind(...binds)
+    .run();
+  return Number(deleteResult.meta?.changes ?? 0);
+}
 
 const UPSTASH_TIMEOUT_MS = 800;
 const UPSTASH_DELETE_CHUNK_SIZE = 500;
@@ -317,16 +508,25 @@ export function evaluateCacheability(
   };
 }
 
+export function buildRecordCacheHitStatement(
+  db: D1Database,
+  cacheKey: string,
+  tenantId: string,
+): D1PreparedStatement {
+  return db
+    .prepare(
+      "UPDATE exact_cache SET hit_count = hit_count + 1 WHERE cache_key = ?1 AND tenant_id = ?2",
+    )
+    .bind(cacheKey, tenantId);
+}
+
 function recordCacheHit(
   env: Env,
   cacheKey: string,
   tenantId: string,
   ctx?: ExecutionContext,
 ): Promise<void> {
-  const update = env.DB.prepare(
-    "UPDATE exact_cache SET hit_count = hit_count + 1 WHERE cache_key = ?1 AND tenant_id = ?2",
-  )
-    .bind(cacheKey, tenantId)
+  const update = buildRecordCacheHitStatement(env.DB, cacheKey, tenantId)
     .run()
     .then(() => undefined)
     .catch(() => undefined);
@@ -336,6 +536,19 @@ function recordCacheHit(
     return Promise.resolve();
   }
   return update;
+}
+
+function hasConfiguredUpstash(env: Env): boolean {
+  try {
+    return getUpstashConfig(env) !== null;
+  } catch {
+    return false;
+  }
+}
+
+export interface LookupExactCacheOptions {
+  deferHitRecord?: boolean;
+  useL0?: boolean;
 }
 
 function rowToCachedPayload(row: ExactCacheRow): CachedCompletionPayload {
@@ -353,8 +566,8 @@ function rowToCachedPayload(row: ExactCacheRow): CachedCompletionPayload {
 }
 
 /**
- * Looks up an exact L1 cache entry, checking optional Upstash Redis first
- * (SSRF-validated, `<= 800ms` timeout) and falling back cleanly to D1.
+ * Looks up an exact L1 cache entry, checking optional Isolate L0 RAM, optional
+ * Upstash Redis (`<= 800ms` timeout), and falling back cleanly to D1.
  */
 export async function lookupExactCache(
   env: Env,
@@ -362,10 +575,30 @@ export async function lookupExactCache(
   tenantId: string,
   nowSec: number,
   ctx?: ExecutionContext,
+  opts?: LookupExactCacheOptions,
 ): Promise<CachedCompletionPayload | null> {
+  const shouldCheckL0 =
+    opts?.useL0 === true ||
+    (opts?.useL0 !== false && !hasConfiguredUpstash(env));
+
+  if (shouldCheckL0) {
+    const l0Hit = lookupL0Cache(env.DB, cacheKey, tenantId, nowSec);
+    if (l0Hit) {
+      if (!opts?.deferHitRecord) {
+        await recordCacheHit(env, cacheKey, tenantId, ctx);
+      }
+      return l0Hit.payload;
+    }
+  }
+
   const upstashHit = await lookupUpstashCache(env, cacheKey, tenantId, nowSec);
   if (upstashHit) {
-    await recordCacheHit(env, cacheKey, tenantId, ctx);
+    if (opts?.useL0 !== false) {
+      setL0Cache(env.DB, upstashHit);
+    }
+    if (!opts?.deferHitRecord) {
+      await recordCacheHit(env, cacheKey, tenantId, ctx);
+    }
     return upstashHit;
   }
 
@@ -383,9 +616,15 @@ export async function lookupExactCache(
     return null;
   }
 
-  await recordCacheHit(env, cacheKey, tenantId, ctx);
+  const payload = rowToCachedPayload(row);
+  if (opts?.useL0 !== false) {
+    setL0Cache(env.DB, payload);
+  }
+  if (!opts?.deferHitRecord) {
+    await recordCacheHit(env, cacheKey, tenantId, ctx);
+  }
 
-  return rowToCachedPayload(row);
+  return payload;
 }
 
 /**
@@ -539,8 +778,20 @@ export async function storeExactCache(
   const vectorId = entry.vectorId ?? null;
   const promptTokens = Math.max(0, Math.floor(entry.promptTokens || 0));
   const completionTokens = Math.max(0, Math.floor(entry.completionTokens || 0));
+  const effectiveTtlSec = Math.max(1, expiresAt - nowSec);
+  const payload: CachedCompletionPayload = {
+    cacheKey: entry.cacheKey,
+    tenantId: entry.tenantId,
+    vectorId,
+    modelUsed: entry.modelUsed,
+    provider: entry.provider,
+    responseJson: entry.responseJson,
+    promptTokens,
+    completionTokens,
+    expiresAt,
+  };
 
-  await env.DB.prepare(
+  const d1Write = env.DB.prepare(
     `INSERT INTO exact_cache (
        cache_key, tenant_id, vector_id, model_used, provider,
        response_json, prompt_tokens, completion_tokens,
@@ -570,64 +821,21 @@ export async function storeExactCache(
     )
     .run();
 
-  const effectiveTtlSec = Math.max(1, expiresAt - nowSec);
-  await storeUpstashCache(
-    env,
-    {
-      cacheKey: entry.cacheKey,
-      tenantId: entry.tenantId,
-      vectorId,
-      modelUsed: entry.modelUsed,
-      provider: entry.provider,
-      responseJson: entry.responseJson,
-      promptTokens,
-      completionTokens,
-      expiresAt,
-    },
-    effectiveTtlSec,
-  );
+  await Promise.all([
+    d1Write,
+    storeUpstashCache(env, payload, effectiveTtlSec),
+  ]);
+
+  setL0Cache(env.DB, payload);
 
   return true;
 }
 
-/**
- * Builds an OpenAI-compatible JSON or synthesized SSE response for a cached
- * completion (`HIT-L1` or `HIT-L2`) with diagnostic gateway headers.
- */
-export function buildCacheHitResponse(
+function synthesizeCacheHitSse(
   cached: CachedCompletionPayload,
-  isStream: boolean,
-  cacheStatus: "HIT-L1" | "HIT-L2",
   requestId: string,
-  _routeMode: string,
-  promptRef: string | null,
-  experimentRef: string | null,
-  ttftMs = 0,
-): Response {
-  const headers = new Headers({
-    "Content-Type": isStream
-      ? "text/event-stream; charset=utf-8"
-      : "application/json; charset=utf-8",
-    "X-GW-Request-Id": requestId,
-    "X-GW-Provider": "cache",
-    "X-GW-Model-Used": cached.modelUsed,
-    "X-GW-Cache-Status": cacheStatus,
-    "X-GW-TTFT-Ms": String(Math.max(0, Math.round(ttftMs))),
-  });
-
-  if (promptRef) {
-    headers.set("X-GW-Prompt-Version", promptRef);
-  }
-  if (experimentRef) {
-    headers.set("X-GW-Experiment", experimentRef);
-  }
-
-  if (!isStream) {
-    return new Response(cached.responseJson, { status: 200, headers });
-  }
-
-  headers.set("Cache-Control", "no-cache");
-
+  fallbackCreatedSec = Math.floor(Date.now() / 1000),
+): string {
   let parsed: Record<string, unknown> = {};
   try {
     const maybe = JSON.parse(cached.responseJson) as unknown;
@@ -643,11 +851,12 @@ export function buildCacheHitResponse(
   const createdSec =
     typeof parsed.created === "number" && Number.isFinite(parsed.created)
       ? Math.floor(parsed.created)
-      : Math.floor(Date.now() / 1000);
+      : fallbackCreatedSec;
 
-  const firstChoice = Array.isArray(parsed.choices) && isPlainObject(parsed.choices[0])
-    ? parsed.choices[0]
-    : undefined;
+  const firstChoice =
+    Array.isArray(parsed.choices) && isPlainObject(parsed.choices[0])
+      ? parsed.choices[0]
+      : undefined;
   const message =
     firstChoice && isPlainObject(firstChoice.message) ? firstChoice.message : {};
   const finishReason =
@@ -712,6 +921,118 @@ export function buildCacheHitResponse(
   }
 
   frames.push("data: [DONE]\n\n");
+  return frames.join("");
+}
 
-  return new Response(frames.join(""), { status: 200, headers });
+function buildCacheHitHeaders(
+  cached: CachedCompletionPayload,
+  isStream: boolean,
+  cacheStatus: "HIT-L1" | "HIT-L2",
+  requestId: string,
+  promptRef: string | null,
+  experimentRef: string | null,
+  ttftMs: number,
+): Headers {
+  const headers = new Headers({
+    "Content-Type": isStream
+      ? "text/event-stream; charset=utf-8"
+      : "application/json; charset=utf-8",
+    "X-GW-Request-Id": requestId,
+    "X-GW-Provider": "cache",
+    "X-GW-Model-Used": cached.modelUsed,
+    "X-GW-Cache-Status": cacheStatus,
+    "X-GW-TTFT-Ms": String(Math.max(0, Math.round(ttftMs))),
+  });
+  if (promptRef) {
+    headers.set("X-GW-Prompt-Version", promptRef);
+  }
+  if (experimentRef) {
+    headers.set("X-GW-Experiment", experimentRef);
+  }
+  if (isStream) {
+    headers.set("Cache-Control", "no-cache");
+  }
+  return headers;
+}
+
+/**
+ * Builds an OpenAI-compatible JSON or synthesized SSE response from an L0
+ * cache entry using pre-encoded `Uint8Array` buffers (lazily encoding `sseBytes`).
+ */
+export function buildCacheHitResponseFromL0(
+  db: D1Database | undefined,
+  entry: L0CacheEntry,
+  isStream: boolean,
+  cacheStatus: "HIT-L1" | "HIT-L2",
+  requestId: string,
+  _routeMode: string,
+  promptRef: string | null,
+  experimentRef: string | null,
+  ttftMs = 0,
+): Response {
+  const headers = buildCacheHitHeaders(
+    entry.payload,
+    isStream,
+    cacheStatus,
+    requestId,
+    promptRef,
+    experimentRef,
+    ttftMs,
+  );
+  if (!isStream) {
+    return new Response(entry.jsonBytes, { status: 200, headers });
+  }
+  if (!entry.sseBytes) {
+    const sseText = synthesizeCacheHitSse(
+      entry.payload,
+      requestId,
+      Math.floor(entry.cachedAtMs / 1000),
+    );
+    const sseBytes = TEXT_ENCODER.encode(sseText);
+    if (db && entry.jsonBytes.byteLength + sseBytes.byteLength <= L0_MAX_BYTES) {
+      const store = l0CacheByDb.get(db);
+      const mapKey = l0EntryKey(entry.payload.tenantId, entry.payload.cacheKey);
+      if (store && store.entries.get(mapKey) === entry) {
+        entry.sseBytes = sseBytes;
+        store.totalBytes += sseBytes.byteLength;
+        evictL0Overflow(store);
+      }
+    }
+    return new Response(entry.sseBytes ?? sseBytes, { status: 200, headers });
+  }
+  return new Response(entry.sseBytes, { status: 200, headers });
+}
+
+/**
+ * Builds an OpenAI-compatible JSON or synthesized SSE response for a cached
+ * completion (`HIT-L1` or `HIT-L2`) with diagnostic gateway headers.
+ */
+export function buildCacheHitResponse(
+  cached: CachedCompletionPayload,
+  isStream: boolean,
+  cacheStatus: "HIT-L1" | "HIT-L2",
+  requestId: string,
+  _routeMode: string,
+  promptRef: string | null,
+  experimentRef: string | null,
+  ttftMs = 0,
+): Response {
+  const headers = buildCacheHitHeaders(
+    cached,
+    isStream,
+    cacheStatus,
+    requestId,
+    promptRef,
+    experimentRef,
+    ttftMs,
+  );
+
+  if (!isStream) {
+    return new Response(cached.responseJson, { status: 200, headers });
+  }
+
+  return new Response(synthesizeCacheHitSse(cached, requestId), {
+    status: 200,
+    headers,
+  });
 }

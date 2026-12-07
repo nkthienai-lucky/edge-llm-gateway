@@ -275,6 +275,19 @@ const STRICT_INCOMPATIBLE_KEYWORDS = [
   "unevaluatedProperties",
 ] as const;
 
+const strictSchemaCompatMemo = new WeakMap<object, boolean>();
+
+/**
+ * Memoizes precomputed strict-schema compatibility for immutable cached
+ * prompt schemas so `sanitizeUpstreamBody` avoids re-walking the schema AST.
+ */
+export function markSchemaStrictCompatible(
+  schema: Record<string, unknown>,
+  compatible: boolean,
+): void {
+  strictSchemaCompatMemo.set(schema, compatible);
+}
+
 /**
  * OpenAI/Groq `json_schema` strict mode rejects non-object schema nodes,
  * object schemas where `additionalProperties !== false`, object schemas where
@@ -410,7 +423,9 @@ function sanitizeUpstreamBody(
       if (
         js.strict === true &&
         js.schema !== undefined &&
-        !isStrictJsonSchemaCompatible(js.schema)
+        !(isPlainObject(js.schema) && strictSchemaCompatMemo.get(js.schema) === true) &&
+        ((isPlainObject(js.schema) && strictSchemaCompatMemo.get(js.schema) === false) ||
+          !isStrictJsonSchemaCompatible(js.schema))
       ) {
         payload.response_format = {
           ...rf,

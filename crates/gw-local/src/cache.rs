@@ -10,13 +10,12 @@ use axum::http::{HeaderValue, StatusCode};
 use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use ring::digest::{SHA256, digest};
-use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 
 use crate::auth::{AuthContext, GatewayError};
 use crate::db::{
     LocalDb, RPD_EXPIRY_GRACE_SECONDS, SECONDS_PER_DAY, SECONDS_PER_MINUTE, read_rate_limit_seed,
-    utc_yyyymmdd,
+    read_tenant_daily_spend, utc_yyyymmdd,
 };
 
 /// Maximum in-memory L1 completion cache footprint (64 MiB).
@@ -840,13 +839,13 @@ impl PromptCache {
 struct BudgetState {
     day_bucket: i64,
     today_spent: f64,
+    seeded: bool,
 }
 
 struct KeyRateState {
     rpm_packed: AtomicU64,
     rpd_packed: AtomicU64,
     tpm_packed: AtomicU64,
-    budget: Mutex<BudgetState>,
 }
 
 impl KeyRateState {
@@ -929,10 +928,13 @@ impl KeyRateState {
     }
 }
 
+type TenantBudgetShard = RwLock<HashMap<Arc<str>, Arc<Mutex<BudgetState>>>>;
+
 /// 64-shard atomic in-memory rate-limit store lazy-seeded from SQLite on first
 /// key access and synced asynchronously via `DbWriteCmd::RateLimitSync`.
 pub struct RateLimitStore {
     shards: [RwLock<HashMap<Arc<str>, Arc<KeyRateState>>>; NUM_SHARDS],
+    tenant_budgets: [TenantBudgetShard; NUM_SHARDS],
 }
 
 impl Default for RateLimitStore {
@@ -945,6 +947,7 @@ impl RateLimitStore {
     pub fn new() -> Self {
         Self {
             shards: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            tenant_budgets: std::array::from_fn(|_| RwLock::new(HashMap::new())),
         }
     }
 
@@ -962,11 +965,67 @@ impl RateLimitStore {
         for lock in &self.shards {
             lock.write().clear();
         }
+        for lock in &self.tenant_budgets {
+            lock.write().clear();
+        }
     }
 
     pub fn invalidate_key(&self, api_key_id: &str) {
         let idx = Self::shard_idx(api_key_id);
         self.shards[idx].write().remove(api_key_id);
+    }
+
+    fn get_or_create_tenant_budget(&self, tenant_id: &str) -> Arc<Mutex<BudgetState>> {
+        let idx = Self::shard_idx(tenant_id);
+        {
+            let shard = self.tenant_budgets[idx].read();
+            if let Some(existing) = shard.get(tenant_id) {
+                return Arc::clone(existing);
+            }
+        }
+        let mut shard = self.tenant_budgets[idx].write();
+        if let Some(existing) = shard.get(tenant_id) {
+            return Arc::clone(existing);
+        }
+        if shard.len() >= RATE_LIMIT_MAX_ENTRIES_PER_SHARD {
+            shard.clear();
+        }
+        let state = Arc::new(Mutex::new(BudgetState {
+            day_bucket: i64::MIN,
+            today_spent: 0.0,
+            seeded: false,
+        }));
+        shard.insert(Arc::from(tenant_id), Arc::clone(&state));
+        state
+    }
+
+    fn check_tenant_budget(
+        &self,
+        db: &LocalDb,
+        auth: &AuthContext,
+        day_bucket: i64,
+        utc_midnight: i64,
+        next_utc_midnight: i64,
+    ) -> Result<(), GatewayError> {
+        let budget_arc = self.get_or_create_tenant_budget(&auth.tenant_id);
+        let mut budget = budget_arc.lock();
+        if !budget.seeded || budget.day_bucket != day_bucket {
+            db.flush();
+            let spent = db.with_read_conn_gw(|conn| {
+                read_tenant_daily_spend(conn, &auth.tenant_id, utc_midnight, next_utc_midnight)
+            })?;
+            budget.day_bucket = day_bucket;
+            budget.today_spent = spent;
+            budget.seeded = true;
+        }
+        if budget.today_spent >= auth.daily_budget_usd {
+            return Err(GatewayError::new(
+                StatusCode::PAYMENT_REQUIRED,
+                "budget_exceeded",
+                "Tenant daily shadow budget exceeded.",
+            ));
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1008,6 +1067,16 @@ impl RateLimitStore {
             )
         })?;
 
+        if auth.daily_budget_usd > 0.0 {
+            let budget_arc = self.get_or_create_tenant_budget(&auth.tenant_id);
+            let mut budget = budget_arc.lock();
+            if !budget.seeded || budget.day_bucket != day_bucket {
+                budget.day_bucket = day_bucket;
+                budget.today_spent = today_spent;
+                budget.seeded = true;
+            }
+        }
+
         if shard.len() >= RATE_LIMIT_MAX_ENTRIES_PER_SHARD {
             shard.clear();
         }
@@ -1018,10 +1087,6 @@ impl RateLimitStore {
             rpm_packed: AtomicU64::new(KeyRateState::pack(min_u32, rpm)),
             rpd_packed: AtomicU64::new(KeyRateState::pack(day_u32, rpd)),
             tpm_packed: AtomicU64::new(KeyRateState::pack(min_u32, tpm)),
-            budget: Mutex::new(BudgetState {
-                day_bucket,
-                today_spent,
-            }),
         });
         shard.insert(Arc::clone(&auth.api_key_id), Arc::clone(&state));
         Ok(state)
@@ -1119,50 +1184,13 @@ impl RateLimitStore {
             }
         }
 
-        if auth.daily_budget_usd > 0.0 {
-            let today_spent = {
-                let mut budget = key_state.budget.lock();
-                if budget.day_bucket != day_bucket {
-                    let spent_res = db.with_read_conn_gw(|conn| {
-                        let mut stmt = conn
-                            .prepare_cached(
-                                "SELECT COALESCE(SUM(estimated_cost_usd), 0.0)
-                                 FROM request_logs
-                                 WHERE tenant_id = ?1 AND created_at >= ?2 AND created_at < ?3",
-                            )
-                            .map_err(|_| {
-                                GatewayError::internal("Failed to prepare daily budget query.")
-                            })?;
-                        stmt.query_row(
-                            params![&*auth.tenant_id, utc_midnight, next_utc_midnight],
-                            |r| r.get::<_, f64>(0),
-                        )
-                        .optional()
-                        .map_err(|_| GatewayError::internal("Failed to read daily budget."))
-                        .map(|o| o.unwrap_or(0.0))
-                    });
-                    let spent = match spent_res {
-                        Ok(v) => v,
-                        Err(err) => {
-                            KeyRateState::dec_packed(&key_state.rpd_packed, day_u32);
-                            KeyRateState::dec_packed(&key_state.rpm_packed, min_u32);
-                            return Err(err);
-                        }
-                    };
-                    budget.day_bucket = day_bucket;
-                    budget.today_spent = spent;
-                }
-                budget.today_spent
-            };
-            if today_spent >= auth.daily_budget_usd {
-                KeyRateState::dec_packed(&key_state.rpd_packed, day_u32);
-                KeyRateState::dec_packed(&key_state.rpm_packed, min_u32);
-                return Err(GatewayError::new(
-                    StatusCode::PAYMENT_REQUIRED,
-                    "budget_exceeded",
-                    "Tenant daily shadow budget exceeded.",
-                ));
-            }
+        if auth.daily_budget_usd > 0.0
+            && let Err(err) =
+                self.check_tenant_budget(db, auth, day_bucket, utc_midnight, next_utc_midnight)
+        {
+            KeyRateState::dec_packed(&key_state.rpd_packed, day_u32);
+            KeyRateState::dec_packed(&key_state.rpm_packed, min_u32);
+            return Err(err);
         }
 
         let minute_expires_at = (minute_bucket + 2) * SECONDS_PER_MINUTE;
@@ -1184,6 +1212,24 @@ impl RateLimitStore {
         if let Some(state) = shard.get(api_key_id) {
             let min_u32 = now_sec.div_euclid(SECONDS_PER_MINUTE) as u32;
             KeyRateState::add_packed(&state.tpm_packed, min_u32, total_tokens);
+        }
+    }
+
+    /// Updates the in-memory per-tenant daily spend for `tenant_id` upon
+    /// request completion so `daily_budget_usd` enforces live within the UTC day.
+    pub fn record_cost(&self, tenant_id: &str, cost_usd: f64, now_sec: i64) {
+        if !cost_usd.is_finite() || cost_usd <= 0.0 {
+            return;
+        }
+        let day_bucket = now_sec.div_euclid(SECONDS_PER_DAY);
+        let budget_arc = self.get_or_create_tenant_budget(tenant_id);
+        let mut budget = budget_arc.lock();
+        if budget.day_bucket == day_bucket {
+            budget.today_spent += cost_usd;
+        } else {
+            budget.day_bucket = day_bucket;
+            budget.today_spent = cost_usd;
+            budget.seeded = false;
         }
     }
 }
@@ -1216,6 +1262,7 @@ pub struct BodyMemoEntry {
     pub route_hdr: Option<Box<str>>,
     pub model_hdr: Option<Box<str>>,
     pub cache_hdr: Option<Box<str>>,
+    pub cache_control_no_store: bool,
     pub privacy_hdr: Option<Box<str>>,
     pub prompt_hdr: Option<Box<str>>,
     pub prompt_mode_hdr: Option<Box<str>>,
@@ -1266,6 +1313,7 @@ impl BodyMemoCache {
         route_hdr: Option<&str>,
         model_hdr: Option<&str>,
         cache_hdr: Option<&str>,
+        cache_control_no_store: bool,
         privacy_hdr: Option<&str>,
         prompt_hdr: Option<&str>,
         prompt_mode_hdr: Option<&str>,
@@ -1281,6 +1329,7 @@ impl BodyMemoCache {
                 && entry.raw_bytes.len() == raw_bytes.len()
                 && entry.prompt_gen == prompt_gen
                 && entry.auth_privacy_strict == auth_privacy_strict
+                && entry.cache_control_no_store == cache_control_no_store
                 && entry.tenant_id.as_ref() == tenant_id
                 && entry.route_hdr.as_deref() == route_hdr
                 && entry.model_hdr.as_deref() == model_hdr
@@ -1306,6 +1355,7 @@ impl BodyMemoCache {
             e.body_hash == entry.body_hash
                 && e.raw_bytes.len() == entry.raw_bytes.len()
                 && e.auth_privacy_strict == entry.auth_privacy_strict
+                && e.cache_control_no_store == entry.cache_control_no_store
                 && e.tenant_id == entry.tenant_id
                 && e.route_hdr == entry.route_hdr
                 && e.model_hdr == entry.model_hdr
@@ -1365,5 +1415,65 @@ mod tests {
         // Oldest entry evicted, newest retained
         assert!(cache.get("ck_0000", "ten_default", 0).is_none());
         assert!(cache.get("ck_1299", "ten_default", 0).is_some());
+    }
+
+    #[test]
+    fn rate_limit_store_enforces_live_per_tenant_daily_budget() {
+        let db = LocalDb::open(":memory:").expect("open memory db");
+        let store = RateLimitStore::new();
+        let day1_ts = 1_700_000_000i64;
+        let day2_ts = day1_ts + SECONDS_PER_DAY;
+
+        let make_auth = |key_id: &str| AuthContext {
+            tenant_id: Arc::from("ten_budget"),
+            tenant_plan: "free".to_string(),
+            privacy_mode: "standard".to_string(),
+            daily_budget_usd: 0.0625,
+            api_key_id: Arc::from(key_id),
+            scopes: vec!["chat".to_string()],
+            allowed_routes: vec!["auto:fastest".to_string()],
+            rpm_limit: 100,
+            rpd_limit: 1000,
+            tpm_limit: 100_000,
+            is_internal: false,
+        };
+
+        let auth_k1 = make_auth("key_1");
+        let auth_k2 = make_auth("key_2");
+
+        // Sequential check + live record_cost within same UTC day
+        assert!(
+            store
+                .check_and_increment(&db, &auth_k1, 10, day1_ts)
+                .is_ok()
+        );
+        store.record_cost(&auth_k1.tenant_id, 0.03125, day1_ts);
+        assert!(
+            store
+                .check_and_increment(&db, &auth_k2, 10, day1_ts)
+                .is_ok()
+        );
+
+        // Concurrent spend updates across threads accumulate atomically and trip 402 across keys
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    store.record_cost(&auth_k1.tenant_id, 0.0078125, day1_ts);
+                });
+            }
+        });
+
+        let err = store
+            .check_and_increment(&db, &auth_k2, 10, day1_ts)
+            .expect_err("tenant spend >= 0.0625 must fail with 402 budget_exceeded");
+        assert_eq!(err.status, StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(err.code, "budget_exceeded");
+
+        // Next UTC day resets budget window cleanly
+        assert!(
+            store
+                .check_and_increment(&db, &auth_k2, 10, day2_ts)
+                .is_ok()
+        );
     }
 }

@@ -13,11 +13,17 @@ export type PrefetchedRateLimitState = RateLimitSnapshot;
 const SECONDS_PER_MINUTE = 60;
 const SECONDS_PER_DAY = 86400;
 const HMAC_DIGEST_CACHE_MAX = 128;
+const MAX_BEARER_TOKEN_LEN = 256;
+const VALID_BEARER_TOKEN_RE = /^[\x21-\x7e]+$/;
 const hmacKeyCache = new Map<string, CryptoKey>();
 const hmacDigestCache = new Map<string, string>();
 
 export function clearHmacDigestCacheForTest(): void {
   hmacDigestCache.clear();
+}
+
+function evictInvalidHmacDigest(pepper: string, rawKey: string): void {
+  hmacDigestCache.delete(`${pepper}\0${rawKey}`);
 }
 
 interface ApiKeyAuthRow {
@@ -54,7 +60,14 @@ function extractBearerToken(req: Request): string | null {
     return null;
   }
   const token = match[1].trim();
-  return token.length > 0 ? token : null;
+  if (
+    token.length === 0 ||
+    token.length > MAX_BEARER_TOKEN_LEN ||
+    !VALID_BEARER_TOKEN_RE.test(token)
+  ) {
+    return null;
+  }
+  return token;
 }
 
 export function parseCsvList(raw: string): string[] {
@@ -267,6 +280,9 @@ export async function verifyVirtualKey(
     .first<ApiKeyAuthRow>();
 
   if (!row || row.key_active !== 1 || row.tenant_active !== 1) {
+    if (!row) {
+      evictInvalidHmacDigest(env.KEY_PEPPER, rawKey);
+    }
     throw unauthorizedError();
   }
 
@@ -347,20 +363,20 @@ export async function verifyVirtualKeyWithRateLimit(
           LIMIT 1),
          0
        ) AS current_rpd,
-       COALESCE(
+       CASE WHEN k.tpm_limit > 0 THEN COALESCE(
          (SELECT w.count
           FROM rate_limit_windows w
           WHERE w.scope_key = ('tpm:' || k.id || ':' || ?3) AND w.window_type = 'tpm'
           LIMIT 1),
          0
-       ) AS current_tpm,
-       COALESCE(
+       ) ELSE 0 END AS current_tpm,
+       CASE WHEN t.daily_budget_usd > 0 THEN COALESCE(
          (SELECT w.count
           FROM rate_limit_windows w
           WHERE w.scope_key = ('cost:' || k.tenant_id || ':' || ?2) AND w.window_type = 'cost'
           LIMIT 1),
          0
-       ) AS window_micro_usd
+       ) ELSE 0 END AS window_micro_usd
      FROM api_keys k
      JOIN tenants t ON t.id = k.tenant_id
      WHERE k.key_hash = ?1
@@ -370,6 +386,9 @@ export async function verifyVirtualKeyWithRateLimit(
     .first<ApiKeyAuthWithRateLimitRow>();
 
   if (!row || row.key_active !== 1 || row.tenant_active !== 1) {
+    if (!row) {
+      evictInvalidHmacDigest(env.KEY_PEPPER, rawKey);
+    }
     throw unauthorizedError();
   }
 

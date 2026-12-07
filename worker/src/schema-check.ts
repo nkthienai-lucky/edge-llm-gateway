@@ -96,7 +96,11 @@ function serializeDeterministicJson(value: unknown, depth = 0): string {
   }
   if (typeof value === "number") {
     if (!Number.isFinite(value)) {
-      throw new Error("Schema contains a non-finite number.");
+      throw new GatewayError(
+        400,
+        "invalid_request",
+        "JSON schema contains a non-finite number.",
+      );
     }
     return JSON.stringify(Object.is(value, -0) ? 0 : value);
   }

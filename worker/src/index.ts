@@ -58,16 +58,48 @@ function isDataOrMcpPath(pathname: string): boolean {
     pathname === "/v1" ||
     pathname.startsWith("/v1/") ||
     pathname === "/mcp" ||
-    pathname === "/sse"
+    pathname.startsWith("/mcp/") ||
+    pathname === "/sse" ||
+    pathname.startsWith("/sse/")
   );
 }
 
+function hasPlausibleAuthHeader(req: Request): boolean {
+  if (req.headers.has("x-internal-token")) {
+    return (req.headers.get("x-internal-token")?.trim().length ?? 0) > 0;
+  }
+  const authHeader = req.headers.get("authorization");
+  if (!authHeader) {
+    return false;
+  }
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+  if (!match) {
+    return false;
+  }
+  const token = match[1].trim();
+  return token.length > 0 && token.length <= 256;
+}
+
 function withRequestId(res: Response, requestId: string): Response {
-  if (res.headers.get("X-GW-Request-Id") === requestId) {
+  const needsHeaders =
+    res.headers.get("X-GW-Request-Id") !== requestId ||
+    !res.headers.has("X-Content-Type-Options") ||
+    !res.headers.has("Referrer-Policy") ||
+    !res.headers.has("Cache-Control");
+  if (!needsHeaders) {
     return res;
   }
   const headers = new Headers(res.headers);
   headers.set("X-GW-Request-Id", requestId);
+  if (!headers.has("X-Content-Type-Options")) {
+    headers.set("X-Content-Type-Options", "nosniff");
+  }
+  if (!headers.has("Referrer-Policy")) {
+    headers.set("Referrer-Policy", "no-referrer");
+  }
+  if (!headers.has("Cache-Control")) {
+    headers.set("Cache-Control", "no-store");
+  }
   return new Response(res.body, {
     status: res.status,
     statusText: res.statusText,
@@ -227,7 +259,7 @@ export default {
         const preReadBodyPromise =
           isJsonPostPrefetchPath &&
           req.method === "POST" &&
-          (req.headers.has("authorization") || req.headers.has("x-internal-token"))
+          hasPlausibleAuthHeader(req)
             ? parseJsonBodyWithLength<unknown>(
                 req,
                 parseMaxRequestBytes(env.MAX_REQUEST_BYTES),

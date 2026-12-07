@@ -534,7 +534,9 @@ export async function handleLiveToken(
 
   const rawText = await readResponseTextBounded(upstreamRes, 65536);
   if (!upstreamRes.ok) {
-    const safeDetail = redactSecrets(truncateChars(rawText, 300) ?? "");
+    const safeDetail =
+      truncateChars(redactSecrets(truncateChars(rawText, 1024) ?? ""), 300) ??
+      "";
     const status =
       upstreamRes.status === 400 || upstreamRes.status === 422
         ? 400

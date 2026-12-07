@@ -298,13 +298,15 @@ async function listApiKeys(env: Env, url: URL): Promise<Response> {
                   rpm_limit, rpd_limit, tpm_limit, is_active, last_used_at, expires_at, created_at
            FROM api_keys
            WHERE tenant_id = ?1
-           ORDER BY created_at DESC, id ASC`,
+           ORDER BY created_at DESC, id ASC
+           LIMIT 500`,
         ).bind(tenantId)
       : env.DB.prepare(
           `SELECT id, tenant_id, name, key_prefix, scopes, allowed_routes,
                   rpm_limit, rpd_limit, tpm_limit, is_active, last_used_at, expires_at, created_at
            FROM api_keys
-           ORDER BY created_at DESC, id ASC`,
+           ORDER BY created_at DESC, id ASC
+           LIMIT 500`,
         );
 
   const result = await stmt.all<ApiKeyListRow>();
@@ -328,19 +330,15 @@ async function listApiKeys(env: Env, url: URL): Promise<Response> {
 }
 
 async function revokeApiKey(env: Env, keyId: string): Promise<Response> {
-  const existing = await env.DB.prepare(
-    "SELECT id FROM api_keys WHERE id = ?1 LIMIT 1",
+  const updated = await env.DB.prepare(
+    "UPDATE api_keys SET is_active = 0 WHERE id = ?1 RETURNING id",
   )
     .bind(keyId)
     .first<{ id: string }>();
 
-  if (!existing) {
+  if (!updated) {
     throw new GatewayError(404, "not_found", "API key not found.");
   }
-
-  await env.DB.prepare("UPDATE api_keys SET is_active = 0 WHERE id = ?1")
-    .bind(keyId)
-    .run();
 
   return jsonResponse(
     {

@@ -20,6 +20,9 @@ const DEFAULT_EMBEDDING_MODEL = "@cf/qwen/qwen3-embedding-0.6b";
 const FALLBACK_EMBEDDING_MODEL = "@cf/baai/bge-m3";
 const MAX_EMBED_INPUT_ITEMS = 32;
 const MAX_EMBED_TOTAL_CHARS = 65536;
+const DEFAULT_EMBEDDING_TIMEOUT_MS = 8000;
+const ALLOWED_EMBEDDING_MODEL_RE =
+  /^@cf\/(?:qwen\/qwen3-embedding-[a-z0-9._-]+|baai\/bge-[a-z0-9._-]+)$/i;
 
 interface ParsedEmbeddingsRequest {
   texts: string[];
@@ -158,12 +161,28 @@ async function runWorkersAiEmbeddings(
   ai: Ai,
   model: string,
   texts: string[],
+  timeoutMs: number,
 ): Promise<number[][]> {
-  const raw = await ai.run(
-    model as keyof AiModels,
-    { text: texts } as BaseAiTextEmbeddings["inputs"],
-  );
-  return normalizeEmbeddingsOutput(raw, texts.length);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const raw = await Promise.race([
+      ai.run(
+        model as keyof AiModels,
+        { text: texts } as BaseAiTextEmbeddings["inputs"],
+      ),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new GatewayError(504, "upstream_timeout", "Workers AI embeddings timed out.")),
+          timeoutMs,
+        );
+      }),
+    ]);
+    return normalizeEmbeddingsOutput(raw, texts.length);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 /**
@@ -192,13 +211,36 @@ export async function handleEmbeddings(
     env.MAX_REQUEST_BYTES,
     DEFAULT_MAX_REQUEST_BYTES,
   );
-  const rawBody = preReadBodyPromise
-    ? (await preReadBodyPromise).data
+  const parsedBody = preReadBodyPromise
+    ? await preReadBodyPromise
+    : null;
+  const rawBody = parsedBody
+    ? parsedBody.data
     : await parseJsonBody<unknown>(req, maxBytes);
   const { texts, requestedModel } = validateEmbeddingsBody(rawBody);
 
+  const defaultModel =
+    env.CF_EMBEDDING_MODEL?.trim() || DEFAULT_EMBEDDING_MODEL;
+  const isExplicitModel =
+    requestedModel !== null && !requestedModel.startsWith("auto:");
+  if (
+    isExplicitModel &&
+    requestedModel !== defaultModel &&
+    requestedModel !== DEFAULT_EMBEDDING_MODEL &&
+    requestedModel !== FALLBACK_EMBEDDING_MODEL &&
+    !ALLOWED_EMBEDDING_MODEL_RE.test(requestedModel)
+  ) {
+    throw new GatewayError(
+      400,
+      "invalid_request",
+      `Unsupported embedding model '${requestedModel}'.`,
+    );
+  }
+
   const sessionId = parseSessionHeader(req);
-  const estTokens = estimateInputTokens(texts);
+  const estTokens = parsedBody
+    ? Math.max(1, Math.ceil(parsedBody.rawChars / 3.2))
+    : estimateInputTokens(texts);
   const startMs = Date.now();
   const nowSec = Math.floor(startMs / 1000);
   const privacyStrict =
@@ -238,13 +280,13 @@ export async function handleEmbeddings(
     );
   }
 
-  const defaultModel =
-    env.CF_EMBEDDING_MODEL?.trim() || DEFAULT_EMBEDDING_MODEL;
-  const isExplicitModel =
-    requestedModel !== null && !requestedModel.startsWith("auto:");
   const primaryModel = isExplicitModel ? requestedModel : defaultModel;
   const canFallback =
     !isExplicitModel && primaryModel !== FALLBACK_EMBEDDING_MODEL;
+  const timeoutMs = parsePositiveIntEnv(
+    env.TTFT_TIMEOUT_MS,
+    DEFAULT_EMBEDDING_TIMEOUT_MS,
+  );
 
   let modelUsed = primaryModel;
   let vectors: number[][] | null = null;
@@ -277,7 +319,12 @@ export async function handleEmbeddings(
   };
 
   try {
-    vectors = await runWorkersAiEmbeddings(env.AI, primaryModel, texts);
+    vectors = await runWorkersAiEmbeddings(
+      env.AI,
+      primaryModel,
+      texts,
+      timeoutMs,
+    );
   } catch {
     if (canFallback) {
       try {
@@ -286,6 +333,7 @@ export async function handleEmbeddings(
           env.AI,
           FALLBACK_EMBEDDING_MODEL,
           texts,
+          timeoutMs,
         );
       } catch {
         vectors = null;

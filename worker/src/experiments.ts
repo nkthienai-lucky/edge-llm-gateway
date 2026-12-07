@@ -91,13 +91,19 @@ let activeExperimentsCacheByDb = new WeakMap<
   D1Database,
   { rows: ExperimentRow[]; loadedAtMs: number }
 >();
+let activeExperimentsInFlightByDb = new WeakMap<
+  D1Database,
+  Promise<ExperimentRow[]>
+>();
 
 export function clearExperimentsCache(db?: D1Database): void {
   if (db) {
     activeExperimentsCacheByDb.delete(db);
+    activeExperimentsInFlightByDb.delete(db);
     return;
   }
   activeExperimentsCacheByDb = new WeakMap();
+  activeExperimentsInFlightByDb = new WeakMap();
 }
 
 export function clearExperimentsCacheForTest(): void {
@@ -115,17 +121,33 @@ async function loadActiveExperiments(db: D1Database): Promise<ExperimentRow[]> {
     return cached.rows;
   }
 
-  const activeExpsResult = await db
-    .prepare(
-      `SELECT id, name, kind, control_ref, treatment_ref, traffic_pct, status, created_at, updated_at
-       FROM experiments
-       WHERE status = 'active'
-       ORDER BY created_at ASC, id ASC`,
-    )
-    .all<ExperimentRow>();
-  const rows = activeExpsResult.results ?? [];
-  activeExperimentsCacheByDb.set(db, { rows, loadedAtMs: nowMs });
-  return rows;
+  const existingInFlight = activeExperimentsInFlightByDb.get(db);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const loadPromise = (async (): Promise<ExperimentRow[]> => {
+    const activeExpsResult = await db
+      .prepare(
+        `SELECT id, name, kind, control_ref, treatment_ref, traffic_pct, status, created_at, updated_at
+         FROM experiments
+         WHERE status = 'active'
+         ORDER BY created_at ASC, id ASC`,
+      )
+      .all<ExperimentRow>();
+    const rows = activeExpsResult.results ?? [];
+    activeExperimentsCacheByDb.set(db, { rows, loadedAtMs: Date.now() });
+    return rows;
+  })();
+
+  activeExperimentsInFlightByDb.set(db, loadPromise);
+  try {
+    return await loadPromise;
+  } finally {
+    if (activeExperimentsInFlightByDb.get(db) === loadPromise) {
+      activeExperimentsInFlightByDb.delete(db);
+    }
+  }
 }
 
 /**

@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import errno
 import http.client
 import json
 import os
+import random
 import re
 import socket
 import ssl
@@ -16,6 +18,8 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urlparse
 
@@ -72,6 +76,10 @@ SCENARIO_SPECS: dict[str, dict[str, Any]] = {
 }
 
 _THREAD_LOCAL = threading.local()
+_ADDR_CACHE_LOCK = threading.Lock()
+_ADDR_CACHE: dict[tuple[str, int], list[tuple[Any, ...]]] = {}
+_POOL_LOCK = threading.Lock()
+_POOLED_CONNS: dict[int, dict[tuple[str, str, int], http.client.HTTPConnection]] = {}
 _RE_1102 = re.compile(
     r"(?:error\s*code:\s*1102|\bexceededCpu\b|worker\s+exceeded\s+cpu|\"code\"\s*:\s*1102)",
     re.IGNORECASE,
@@ -144,14 +152,28 @@ class ReqMetric:
     coalesced: bool = False
     token_len: int = 0
     plan_max_ttl: int = 0
+    ttl_sec: int = 0
+    transport_retries: int = 0
     note: str = ""
+
+
+def _resolve_ipv4_addrs(host: str, port: int) -> list[tuple[Any, ...]]:
+    key = (host, port)
+    with _ADDR_CACHE_LOCK:
+        cached = _ADDR_CACHE.get(key)
+    if cached is not None:
+        return cached
+    resolved = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    if resolved:
+        with _ADDR_CACHE_LOCK:
+            _ADDR_CACHE.setdefault(key, resolved)
+            return _ADDR_CACHE[key]
+    return resolved
 
 
 def _connect_ipv4_socket(host: str, port: int, timeout: Any) -> socket.socket:
     last_err: OSError | None = None
-    for af, socktype, proto, _, sa in socket.getaddrinfo(
-        host, port, socket.AF_INET, socket.SOCK_STREAM
-    ):
+    for af, socktype, proto, _, sa in _resolve_ipv4_addrs(host, port):
         sock: socket.socket | None = None
         try:
             sock = socket.socket(af, socktype, proto)
@@ -168,6 +190,21 @@ def _connect_ipv4_socket(host: str, port: int, timeout: Any) -> socket.socket:
                 except OSError:
                     pass
     raise last_err if last_err is not None else OSError(f"No IPv4 address for {host}:{port}")
+
+
+def _close_conns_for_tids(tids: set[int]) -> None:
+    to_close: list[http.client.HTTPConnection] = []
+    with _POOL_LOCK:
+        for tid in tids:
+            conns = _POOLED_CONNS.pop(tid, None)
+            if conns:
+                to_close.extend(conns.values())
+                conns.clear()
+    for conn in to_close:
+        try:
+            conn.close()
+        except OSError:
+            pass
 
 
 class IPv4HTTPConnection(http.client.HTTPConnection):
@@ -204,6 +241,8 @@ class StressHttpClient:
         if conns is None:
             conns = {}
             _THREAD_LOCAL.conns = conns
+        with _POOL_LOCK:
+            _POOLED_CONNS[threading.get_ident()] = conns
         key = (self.scheme, self.host, self.port)
         conn = conns.get(key)
         if conn is None or conn.sock is None:
@@ -223,6 +262,20 @@ class StressHttpClient:
         key = (self.scheme, self.host, self.port)
         conn = conns.pop(key, None)
         if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def close_all(self) -> None:
+        key = (self.scheme, self.host, self.port)
+        to_close: list[http.client.HTTPConnection] = []
+        with _POOL_LOCK:
+            for conns in _POOLED_CONNS.values():
+                conn = conns.pop(key, None)
+                if conn is not None:
+                    to_close.append(conn)
+        for conn in to_close:
             try:
                 conn.close()
             except OSError:
@@ -249,8 +302,10 @@ class StressHttpClient:
 
         started = time.perf_counter()
         raw_body = b""
+        retries = 0
         for attempt in range(2):
             conn = self._get_conn()
+            attempt_epoch = time.time()
             try:
                 conn.request(method, full_path, body=body_bytes, headers=req_headers)
                 resp = conn.getresponse()
@@ -286,6 +341,7 @@ class StressHttpClient:
                             total_ms=total_ms,
                             sse_done=False,
                             is_1102=False,
+                            transport_retries=retries,
                             note="client_aborted_mid_stream",
                         ),
                         chunk,
@@ -311,7 +367,9 @@ class StressHttpClient:
                     first_chunk_ms = hdr_ms
 
                 total_ms = (time.perf_counter() - started) * 1000.0
-                if resp.status >= 400 or resp_hdrs.get("connection", "").lower() == "close":
+                conn_hdr = resp_hdrs.get("connection", "").lower()
+                conn_tokens = {tok.strip() for tok in conn_hdr.split(",") if tok.strip()}
+                if resp.status >= 500 or "close" in conn_tokens or bool(getattr(resp, "will_close", False)):
                     self._reset_conn()
 
                 text_preview = raw_body[:4096].decode("utf-8", errors="replace")
@@ -319,6 +377,7 @@ class StressHttpClient:
                 err_code = ""
                 tok_len = 0
                 plan_max_ttl = 0
+                ttl_sec = 0
                 if resp.status >= 400:
                     try:
                         parsed = json.loads(text_preview)
@@ -332,6 +391,20 @@ class StressHttpClient:
                         if isinstance(parsed, dict):
                             tok_len = len(str(parsed.get("token", "")))
                             plan_max_ttl = int(parsed.get("plan_max_ttl_sec", 0) or 0)
+                            if parsed.get("ttl_sec") is not None:
+                                ttl_sec = int(parsed.get("ttl_sec") or 0)
+                            elif isinstance(parsed.get("expire_time"), str) and parsed["expire_time"].strip():
+                                exp_dt = datetime.fromisoformat(
+                                    parsed["expire_time"].strip().replace("Z", "+00:00")
+                                )
+                                ref_ts = attempt_epoch
+                                date_hdr = resp_hdrs.get("date", "")
+                                if date_hdr:
+                                    try:
+                                        ref_ts = parsedate_to_datetime(date_hdr).timestamp()
+                                    except (TypeError, ValueError, IndexError):
+                                        ref_ts = attempt_epoch
+                                ttl_sec = max(0, int(round(exp_dt.timestamp() - ref_ts)))
                     except (json.JSONDecodeError, ValueError):
                         pass
 
@@ -363,14 +436,29 @@ class StressHttpClient:
                         coalesced=resp_hdrs.get("x-gw-coalesced", "").lower() == "true",
                         token_len=tok_len,
                         plan_max_ttl=plan_max_ttl,
+                        ttl_sec=ttl_sec,
+                        transport_retries=retries,
                     ),
                     raw_body,
                 )
             except (http.client.HTTPException, OSError, TimeoutError) as exc:
+                is_connect_phase = conn.sock is None
                 self._reset_conn()
-                if attempt == 0 and isinstance(
+                retryable_pooled = isinstance(
                     exc, (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError)
-                ):
+                )
+                retryable_connect = is_connect_phase and (
+                    isinstance(exc, TimeoutError)
+                    or (
+                        isinstance(exc, OSError)
+                        and exc.errno
+                        in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ECONNRESET, errno.ETIMEDOUT)
+                    )
+                )
+                if attempt == 0 and (retryable_pooled or retryable_connect):
+                    retries += 1
+                    if retryable_connect:
+                        time.sleep(random.uniform(0.035, 0.065))
                     continue
                 total_ms = (time.perf_counter() - started) * 1000.0
                 safe_note = redact_secrets(f"{type(exc).__name__}: {exc}", secrets or [])
@@ -389,6 +477,7 @@ class StressHttpClient:
                         total_ms=total_ms,
                         sse_done=False,
                         is_1102=False,
+                        transport_retries=retries,
                         note=safe_note,
                     ),
                     b"",
@@ -409,6 +498,7 @@ def summarize_metrics(metrics: list[ReqMetric], elapsed_sec: float) -> dict[str,
     error_samples: list[str] = []
     count_1102 = 0
     coalesced_hits = 0
+    transport_retries = 0
 
     for m in metrics:
         sk = str(m.status)
@@ -425,6 +515,7 @@ def summarize_metrics(metrics: list[ReqMetric], elapsed_sec: float) -> dict[str,
             count_1102 += 1
         if m.coalesced:
             coalesced_hits += 1
+        transport_retries += m.transport_retries
         if 200 <= m.status < 300:
             ttfts_ok.append(m.ttft_ms)
             totals_ok.append(m.total_ms)
@@ -445,6 +536,7 @@ def summarize_metrics(metrics: list[ReqMetric], elapsed_sec: float) -> dict[str,
         "rps": round(total_n / elapsed_sec, 2) if elapsed_sec > 0 else 0.0,
         "ok_2xx": ok_2xx,
         "errors_5xx_or_transport": err_5xx,
+        "transport_retries": transport_retries,
         "error_1102": count_1102,
         "coalesced_hits": coalesced_hits,
         "statuses": statuses,
@@ -496,11 +588,31 @@ def run_parallel(
 ) -> tuple[list[ReqMetric], float]:
     t0 = time.perf_counter()
     results: list[ReqMetric] = [None] * len(tasks)  # type: ignore[list-item]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, vus)) as pool:
-        fut_to_idx = {pool.submit(fn, idx, item): idx for idx, item in enumerate(tasks)}
-        for fut in concurrent.futures.as_completed(fut_to_idx):
-            idx = fut_to_idx[fut]
-            results[idx] = fut.result()
+    caller_tid = threading.get_ident()
+    seen_tids: set[int] = set()
+    seen_lock = threading.Lock()
+
+    def _run_task(idx: int, item: Any) -> ReqMetric:
+        tid = threading.get_ident()
+        first_in_thread = False
+        with seen_lock:
+            if tid not in seen_tids:
+                seen_tids.add(tid)
+                first_in_thread = True
+        if first_in_thread and vus > 1:
+            time.sleep(random.uniform(0.002, 0.015))
+        return fn(idx, item)
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, vus)) as pool:
+            fut_to_idx = {pool.submit(_run_task, idx, item): idx for idx, item in enumerate(tasks)}
+            for fut in concurrent.futures.as_completed(fut_to_idx):
+                idx = fut_to_idx[fut]
+                results[idx] = fut.result()
+    finally:
+        worker_tids = {tid for tid in seen_tids if tid != caller_tid}
+        if worker_tids:
+            _close_conns_for_tids(worker_tids)
     return results, max(0.001, time.perf_counter() - t0)
 
 
@@ -824,7 +936,18 @@ def run_s4(
         )[0],
     )
     summary = summarize_metrics(metrics, elapsed)
-    summary["valid_token_len_ok"] = sum(1 for m in metrics if not m.tag.startswith("s4_rl") and m.status == 200 and m.token_len > 0)
+    live_ok = [m for m in metrics if not m.tag.startswith("s4_rl") and m.status == 200]
+    ttl_violations = [
+        {"tag": m.tag, "ttl_sec": m.ttl_sec, "plan_max_ttl": m.plan_max_ttl}
+        for m in live_ok
+        if m.plan_max_ttl > 0 and m.ttl_sec > m.plan_max_ttl + 2
+    ]
+    summary["valid_token_len_ok"] = sum(1 for m in live_ok if m.token_len > 0)
+    summary["ttl_exceeded_plan_max_count"] = len(ttl_violations)
+    summary["max_observed_ttl_sec"] = max((m.ttl_sec for m in live_ok if m.ttl_sec > 0), default=0)
+    summary["min_plan_max_ttl_sec"] = min((m.plan_max_ttl for m in live_ok if m.plan_max_ttl > 0), default=0)
+    if ttl_violations:
+        summary["ttl_violation_samples"] = ttl_violations[:5]
     summary["rl_429_priority_count"] = sum(1 for m in metrics if m.tag == "s4_rl_priority" and m.status == 429)
     summary["rl_404_leak_count"] = sum(1 for m in metrics if m.tag == "s4_rl_priority" and m.status == 404)
     return summary
@@ -889,7 +1012,12 @@ def run_s5(
     att_200 = sum(1 for m in metrics if m.tag == "s5_attacker_rpm15" and m.status == 200)
     att_429 = sum(1 for m in metrics if m.tag == "s5_attacker_rpm15" and m.status == 429)
     strict_gem = sum(1 for m in metrics if m.tag == "s5_strict_privacy" and m.provider == "gemini")
-    budget_402 = sum(1 for m in metrics if m.tag == "s5_budget" and m.status == 402)
+    budget_metrics = [m for m in metrics if m.tag == "s5_budget"]
+    budget_402 = sum(1 for m in budget_metrics if m.status == 402)
+    budget_statuses: dict[str, int] = {}
+    for m in budget_metrics:
+        sk = str(m.status)
+        budget_statuses[sk] = budget_statuses.get(sk, 0) + 1
     good_only = [m for m in metrics if m.tag == "s5_good_tenant"]
 
     summary = summarize_metrics(metrics, elapsed)
@@ -897,6 +1025,16 @@ def run_s5(
     summary["attacker_blocked_429"] = att_429
     summary["strict_privacy_gemini_leaks"] = strict_gem
     summary["budget_402_count"] = budget_402
+    if budget_key is not None:
+        summary["budget_requested"] = True
+        summary["budget_statuses"] = budget_statuses
+        if budget_402 == 0:
+            summary["budget_diagnostic"] = (
+                "No HTTP 402 budget_exceeded responses observed for --budget-tenant-id; "
+                "ensure the tenant exists in D1 'tenants' with daily_budget_usd > 0 "
+                f"and already exhausted/low enough for s5_budget requests (observed statuses: {json.dumps(budget_statuses)})."
+            )
+            print(f"[stress] WARNING: {summary['budget_diagnostic']}", flush=True)
     summary["good_tenant_summary"] = summarize_metrics(good_only, elapsed)
     return summary
 
@@ -1306,16 +1444,88 @@ def run_s9(
     return summarize_metrics(metrics, elapsed)
 
 
+def evaluate_strict(
+    report: dict[str, Any],
+    *,
+    include_modal: bool,
+    budget_requested: bool,
+) -> list[str]:
+    """Return strict gate failure reasons; empty list means all strict assertions pass."""
+    failures: list[str] = []
+    modal_total = int(report.get("modal_requests_total", 0) or 0)
+    if not include_modal and modal_total > 0:
+        failures.append(f"modal_requests_total={modal_total} > 0 while --include-modal is false")
+
+    scenarios = report.get("scenarios", {})
+    if not isinstance(scenarios, dict):
+        return failures
+
+    def _collect_blocks(name: str, obj: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+        blocks: list[tuple[str, dict[str, Any]]] = []
+        if isinstance(obj.get("statuses"), dict):
+            blocks.append((name, obj))
+        for key, val in obj.items():
+            if isinstance(val, dict) and isinstance(val.get("statuses"), dict):
+                blocks.append((f"{name}.{key}", val))
+        return blocks
+
+    for sc_name, sc_res in scenarios.items():
+        if not isinstance(sc_res, dict):
+            continue
+        for label, blk in _collect_blocks(sc_name, sc_res):
+            c1102 = int(blk.get("error_1102", 0) or 0)
+            if c1102 > 0:
+                failures.append(f"{label}: error_1102={c1102} > 0")
+            statuses = blk.get("statuses") or {}
+            worker_5xx = sum(
+                int(cnt)
+                for code, cnt in statuses.items()
+                if str(code).isdigit() and int(code) >= 500
+            )
+            if worker_5xx > 0:
+                failures.append(f"{label}: worker_5xx={worker_5xx} > 0")
+
+    s2 = scenarios.get("S2")
+    if isinstance(s2, dict):
+        first_pro = str(s2.get("cross_tenant_first_pro_cache_status", "") or "")
+        if first_pro in ("HIT-L1", "HIT-L2") or first_pro.startswith("HIT"):
+            failures.append(f"S2: cross_tenant_first_pro_cache_status={first_pro!r} leaked cache")
+
+    s4 = scenarios.get("S4")
+    if isinstance(s4, dict):
+        exceeded = int(s4.get("ttl_exceeded_plan_max_count", 0) or 0)
+        if exceeded > 0:
+            failures.append(f"S4: ttl_exceeded_plan_max_count={exceeded} > 0")
+        elif "ttl_sec" in s4 and "plan_max_ttl" in s4:
+            plan_max = int(s4.get("plan_max_ttl", 0) or 0)
+            ttl_val = int(s4.get("ttl_sec", 0) or 0)
+            if plan_max > 0 and ttl_val > plan_max:
+                failures.append(f"S4: ttl_sec={ttl_val} > plan_max_ttl={plan_max}")
+
+    s5 = scenarios.get("S5")
+    if isinstance(s5, dict):
+        att_429 = int(s5.get("attacker_blocked_429", 0) or 0)
+        if att_429 == 0:
+            failures.append("S5: attacker_blocked_429 == 0")
+        if budget_requested:
+            b402 = int(s5.get("budget_402_count", 0) or 0)
+            if b402 == 0:
+                failures.append("S5: budget_402_count == 0 when --budget-tenant-id was requested")
+
+    return failures
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Edge LLM Gateway M10 Stress Suite (S1-S7)")
+    parser = argparse.ArgumentParser(description="Edge LLM Gateway M10 Stress Suite (S1-S9)")
     parser.add_argument("--url", default=DEFAULT_STAGING_URL, help="Target gateway base URL")
     parser.add_argument("--env-file", default=".env.staging", help="Env file with admin token")
-    parser.add_argument("--scenarios", default=",".join(ALL_SCENARIOS), help="Comma-separated list from S1..S7")
+    parser.add_argument("--scenarios", default=",".join(ALL_SCENARIOS), help="Comma-separated list from S1..S9")
     parser.add_argument("--scale", type=float, default=1.0, help="Request volume multiplier (default 1.0)")
     parser.add_argument("--pro-tenant-id", default="", help="Optional existing Pro tenant ID")
     parser.add_argument("--budget-tenant-id", default="", help="Optional existing low-budget tenant ID")
     parser.add_argument("--dry-run", action="store_true", help="Print plan JSON and exit without network calls")
     parser.add_argument("--include-modal", action="store_true", help="Allow auto:distilled / modal-vllm GPU routes (default off to protect Modal GPU credits)")
+    parser.add_argument("--strict", action="store_true", help="Exit 1 if strict production/staging assertions fail")
     parser.add_argument("--json-out", default="", help="Optional path to write full JSON report")
     args = parser.parse_args(argv)
 
@@ -1334,6 +1544,7 @@ def main(argv: list[str] | None = None) -> int:
         "url": args.url.rstrip("/"),
         "scale": args.scale,
         "include_modal": args.include_modal,
+        "strict": args.strict,
         "scenarios": [
             {
                 "id": sc,
@@ -1360,6 +1571,7 @@ def main(argv: list[str] | None = None) -> int:
         "url": args.url.rstrip("/"),
         "scale": args.scale,
         "include_modal": args.include_modal,
+        "strict": args.strict,
         "started_at": ts,
         "scenarios": {},
         "cleanup": {"revoked_key_ids": [], "prompt_deactivated": False, "cache_purged": False},
@@ -1475,6 +1687,7 @@ def main(argv: list[str] | None = None) -> int:
             {"purge_vectorize": True, "reset_circuit_breakers": True},
         )
         report["cleanup"]["cache_purged"] = cst == 200
+        client.close_all()
 
     modal_requests_total = 0
     for sc_res in report["scenarios"].values():
@@ -1486,6 +1699,15 @@ def main(argv: list[str] | None = None) -> int:
                     modal_requests_total += int(sub["providers"].get("modal-vllm", 0) or 0)
     report["modal_requests_total"] = modal_requests_total
 
+    strict_failures = evaluate_strict(
+        report,
+        include_modal=args.include_modal,
+        budget_requested=bool(args.budget_tenant_id.strip()),
+    )
+    if args.strict:
+        report["strict_passed"] = len(strict_failures) == 0
+        report["strict_failures"] = strict_failures
+
     if args.json_out:
         os.makedirs(os.path.dirname(os.path.abspath(args.json_out)), exist_ok=True)
         with open(args.json_out, "w", encoding="utf-8") as fh:
@@ -1493,6 +1715,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[stress] Report saved to {args.json_out}")
     else:
         print(json.dumps(report, indent=2))
+
+    if args.strict and strict_failures:
+        for reason in strict_failures:
+            print(f"[stress] STRICT FAILURE: {reason}", file=sys.stderr)
+        return 1
     return 0
 
 

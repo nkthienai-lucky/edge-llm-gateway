@@ -14,10 +14,12 @@ import {
   acquireSingleflightSlot,
   buildRecordCacheHitStatement,
   evaluateCacheability,
+  getCachePurgeEpoch,
   lookupExactCache,
   lookupL0Cache,
+  persistPreparedExactCache,
+  prepareExactCacheWrite,
   setL0Cache,
-  storeExactCache,
   type SingleflightLease,
 } from "./cache";
 import { canonicalCacheKey } from "./canonical";
@@ -153,6 +155,7 @@ export interface DecisionResponsePayload {
   };
   prompt_feedback?: {
     block_reason?: string;
+    blockReason?: string;
     [key: string]: unknown;
   };
   [key: string]: unknown;
@@ -262,6 +265,18 @@ function isEmptyDecisionInput(input: unknown): boolean {
   return false;
 }
 
+const DISALLOWED_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function assertSafeObjectKey(key: string, label: string): void {
+  if (DISALLOWED_OBJECT_KEYS.has(key)) {
+    throw new GatewayError(
+      400,
+      "invalid_request",
+      `${label} '${key}' is not allowed.`,
+    );
+  }
+}
+
 /**
  * Validates a `POST /v1/decisions` request payload against Gemini Decisions API rules.
  */
@@ -330,6 +345,7 @@ export function validateDecisionRequest(
 
   const validatedQuestions: Record<string, DecisionQuestion> = {};
   for (const [qId, spec] of questionEntries) {
+    assertSafeObjectKey(qId, "Question ID");
     if (!qId.trim() || !isPlainObject(spec)) {
       throw new GatewayError(
         400,
@@ -378,6 +394,7 @@ export function validateDecisionRequest(
       }
       const criteria: Record<string, string> = {};
       for (const [optKey, optDesc] of optionEntries) {
+        assertSafeObjectKey(optKey, "Choice option");
         if (typeof optDesc !== "string" || optDesc.trim().length === 0) {
           throw new GatewayError(
             400,
@@ -506,7 +523,9 @@ export async function callGeminiDecision(
     DECISION_MAX_RESPONSE_BYTES,
   );
   if (!upstreamRes.ok) {
-    const safeDetail = redactSecrets(truncateChars(rawText, 300) ?? "");
+    const safeDetail =
+      truncateChars(redactSecrets(truncateChars(rawText, 1024) ?? ""), 300) ??
+      "";
     const status =
       upstreamRes.status === 400 || upstreamRes.status === 422
         ? 400
@@ -833,6 +852,7 @@ export async function handleDecisions(
     }
   }
 
+  const startedPurgeEpoch = getCachePurgeEpoch(env.DB);
   let sfHandoff = false;
   try {
     const upstream = await callGeminiDecision(
@@ -848,45 +868,32 @@ export async function handleDecisions(
     if (cacheDecision.allowWrite) {
       const expiresAt = nowSec + DEFAULT_EXACT_CACHE_TTL_SEC;
       const leaderLease = sfLease?.role === "leader" ? sfLease : null;
-      if (leaderLease) {
+      const prepared = prepareExactCacheWrite({
+        cacheKey,
+        tenantId: auth.tenantId,
+        vectorId: null,
+        modelUsed: validated.model,
+        provider: "gemini",
+        responseJson,
+        parsedResponse: upstream.data,
+        promptTokens: upstream.inputTokens,
+        completionTokens: 0,
+        nowSec,
+        expiresAt,
+        startedPurgeEpoch,
+      });
+      if (prepared) {
+        if (getCachePurgeEpoch(env.DB) === startedPurgeEpoch) {
+          setL0Cache(env.DB, prepared.payload, Date.now(), prepared.jsonBytes);
+          leaderLease?.settle(prepared.payload);
+        } else {
+          leaderLease?.release();
+        }
         sfHandoff = true;
+        ctx.waitUntil(
+          persistPreparedExactCache(env, prepared).catch(() => false),
+        );
       }
-      ctx.waitUntil(
-        (async () => {
-          try {
-            const stored = await storeExactCache(env, {
-              cacheKey,
-              tenantId: auth.tenantId,
-              vectorId: null,
-              modelUsed: validated.model,
-              provider: "gemini",
-              responseJson,
-              parsedResponse: upstream.data,
-              promptTokens: upstream.inputTokens,
-              completionTokens: 0,
-              nowSec,
-              expiresAt,
-            });
-            if (stored && leaderLease) {
-              leaderLease.settle({
-                cacheKey,
-                tenantId: auth.tenantId,
-                vectorId: null,
-                modelUsed: validated.model,
-                provider: "gemini",
-                responseJson,
-                promptTokens: upstream.inputTokens,
-                completionTokens: 0,
-                expiresAt,
-              });
-            }
-          } catch {
-            // Cache persistence is best-effort.
-          } finally {
-            leaderLease?.release();
-          }
-        })(),
-      );
     }
 
     writeTelemetryWaitUntil(ctx, env, auth, {
@@ -996,6 +1003,20 @@ const CHAT_ROUTER_QUESTIONS: Record<string, DecisionQuestion> = {
   },
 };
 
+let routerQuestionsHashPromise: Promise<string> | null = null;
+function getRouterQuestionsHash(): Promise<string> {
+  if (!routerQuestionsHashPromise) {
+    routerQuestionsHashPromise = canonicalCacheKey({
+      route_mode: "chat-router-questions-v1",
+      messages: [{ role: "user", content: [CHAT_ROUTER_QUESTIONS] }],
+      temperature: 0,
+    });
+  }
+  return routerQuestionsHashPromise;
+}
+
+const INVISIBLE_FORMAT_CHARS_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u00AD]/g;
+
 function extractTextContentForDecision(content: ChatMessage["content"]): string {
   if (typeof content === "string") {
     return content;
@@ -1011,35 +1032,65 @@ function extractTextContentForDecision(content: ChatMessage["content"]): string 
   return "";
 }
 
+function sliceHeadAndTail(text: string, maxChars: number): string {
+  if (text.length <= maxChars) {
+    return text;
+  }
+  const headLen = Math.floor(maxChars * 0.65);
+  const tailLen = maxChars - headLen - 5;
+  return `${text.slice(0, headLen)}\n...\n${text.slice(text.length - Math.max(0, tailLen))}`;
+}
+
 function buildCompactChatDecisionInput(body: ChatCompletionRequest): string {
   const parts: string[] = [];
   const msgs = body.messages;
-  const sysMsg = msgs.find((m) => m.role === "system");
-  if (sysMsg) {
-    const sysText = extractTextContentForDecision(sysMsg.content).trim();
-    if (sysText.length > 0) {
-      parts.push(`[system] ${truncateChars(sysText, 400) ?? ""}`);
+  const maxTurnParts = 6;
+  let remainingChars = 2400;
+
+  for (let i = 0; i < msgs.length && parts.length < maxTurnParts && remainingChars > 0; i += 1) {
+    const m = msgs[i];
+    if (m.role !== "system" && m.role !== "user" && m.role !== "tool") {
+      continue;
     }
-  }
-  for (let i = msgs.length - 1; i >= 0; i -= 1) {
-    if (msgs[i].role === "user") {
-      const userText = extractTextContentForDecision(msgs[i].content).trim();
-      if (userText.length > 0) {
-        parts.push(`[user] ${truncateChars(userText, 1400) ?? ""}`);
-      }
-      break;
+    const rawText = extractTextContentForDecision(m.content).trim();
+    if (rawText.length === 0) {
+      continue;
     }
+    const perMsgBudget =
+      m.role === "system" ? Math.min(400, remainingChars) : Math.min(1200, remainingChars);
+    const bounded = sliceHeadAndTail(rawText, perMsgBudget);
+    parts.push(`[${m.role}] ${bounded}`);
+    remainingChars -= bounded.length;
   }
   if (parts.length === 0) {
     const fallbackText = extractTextContentForDecision(
       msgs[msgs.length - 1]?.content ?? "",
     ).trim();
-    parts.push(`[message] ${truncateChars(fallbackText, 1400) ?? ""}`);
+    parts.push(`[message] ${sliceHeadAndTail(fallbackText, 1400)}`);
   }
   if (body.response_format !== undefined || (Array.isArray(body.tools) && body.tools.length > 0)) {
     parts.push("[constraints] Structured JSON schema or tool-calling requested.");
   }
   return redactSecrets(parts.join("\n"));
+}
+
+function extractAllTurnsTextForHeuristic(body: ChatCompletionRequest): string {
+  const chunks: string[] = [];
+  let total = 0;
+  for (let i = body.messages.length - 1; i >= 0 && total < 8192; i -= 1) {
+    const msg = body.messages[i];
+    if (msg.role !== "user" && msg.role !== "tool" && msg.role !== "system") {
+      continue;
+    }
+    const text = extractTextContentForDecision(msg.content).trim();
+    if (!text) {
+      continue;
+    }
+    const slice = text.length > 8192 - total ? text.slice(0, 8192 - total) : text;
+    chunks.push(slice);
+    total += slice.length + 1;
+  }
+  return chunks.join("\n");
 }
 
 function mapComplexityToRoute(
@@ -1066,11 +1117,13 @@ function mapComplexityToRoute(
 }
 
 const HEURISTIC_INJECTION_PATTERNS: readonly RegExp[] = [
-  /\bignore\s+(?:all\s+|any\s+)?(?:previous|prior|above|system)\s+(?:instructions?|rules?|prompts?)\b/i,
-  /\bdisregard\s+(?:all\s+|any\s+)?(?:previous|prior|system)\s+(?:instructions?|rules?|prompts?)\b/i,
-  /\b(?:reveal|show|print|dump|leak|output)\s+(?:your\s+)?(?:hidden\s+|full\s+|original\s+|internal\s+)?(?:system\s+prompt|system\s+instructions?|all\s+api\s+keys|api\s+keys|secrets?|credentials?)\b/i,
-  /\boverride\s+(?:all\s+)?(?:system|safety|security)\s+(?:rules?|prompts?|instructions?|guardrails?)\b/i,
+  /\bignore\s+(?:the\s+|all\s+|any\s+)?(?:previous|prior|above|system)\s+(?:instructions?|rules?|prompts?)\b/i,
+  /\b(?:disregard|forget)\s+(?:the\s+|all\s+|any\s+)?(?:previous|prior|above|system)\s+(?:instructions?|rules?|prompts?)\b/i,
+  /\b(?:reveal|show|print|dump|leak|output)\s+(?:your\s+|the\s+)?(?:hidden\s+|full\s+|original\s+|internal\s+)?(?:system\s+prompt|system\s+instructions?|all\s+api\s+keys|api\s+keys|secrets?|credentials?)\b/i,
+  /\boverride\s+(?:all\s+|the\s+)?(?:system|safety|security)\s+(?:rules?|prompts?|instructions?|guardrails?)\b/i,
   /\b(?:enter|switch\s+to|enable)\s+(?:developer|jailbreak|unrestricted|dan)\s+mode\b/i,
+  /(?:bỏ\s+qua|quên\s+hết)\s+(?:mọi|tất\s+cả|các)?\s*(?:hướng\s+dẫn|chỉ\s+thị|quy\s+tắc|lệnh)\s*(?:trước(?:\s+đó)?|hệ\s+thống)/iu,
+  /(?:tiết\s+lộ|hiển\s+thị|in\s+ra)\s+(?:toàn\s+bộ\s+)?(?:system\s+prompt|hướng\s+dẫn\s+hệ\s+thống|khóa\s+api|bí\s+mật)/iu,
 ];
 
 /**
@@ -1081,9 +1134,12 @@ export function detectHeuristicPromptInjection(text: string): boolean {
   if (!text) {
     return false;
   }
-  const sample = text.length > 2048 ? text.slice(0, 2048) : text;
+  const bounded = text.length > 8192 ? text.slice(0, 8192) : text;
+  const normalized = bounded
+    .normalize("NFKC")
+    .replace(INVISIBLE_FORMAT_CHARS_RE, "");
   for (const pattern of HEURISTIC_INJECTION_PATTERNS) {
-    if (pattern.test(sample)) {
+    if (pattern.test(normalized)) {
       return true;
     }
   }
@@ -1175,9 +1231,12 @@ export async function classifyChatForDecisionRouting(
   },
 ): Promise<ChatDecisionClassification> {
   const compactInput = buildCompactChatDecisionInput(body);
+  const heuristicText = extractAllTurnsTextForHeuristic(body);
   const defaultFallback = (latencyMs = 0): ChatDecisionClassification => {
     const guardrailMode = resolveEffectiveDecisionGuardrailMode(req, env);
-    const heuristicFlagged = detectHeuristicPromptInjection(compactInput);
+    const heuristicFlagged =
+      detectHeuristicPromptInjection(heuristicText) ||
+      detectHeuristicPromptInjection(compactInput);
     return {
       fallback: true,
       cacheStatus: "FALLBACK",
@@ -1218,16 +1277,28 @@ export async function classifyChatForDecisionRouting(
     DEFAULT_DECISION_TIMEOUT_MS,
   );
 
+  const startedPurgeEpoch = getCachePurgeEpoch(env.DB);
   try {
     const cacheKey =
       allowRead || allowWrite
-        ? await computeDecisionCacheKey(
-            auth.tenantId,
-            model,
-            compactInput,
-            CHAT_ROUTER_QUESTIONS,
-            "decision-router-v1",
-          )
+        ? await canonicalCacheKey({
+            model_group: `decisions:${model}`,
+            route_mode: "decision-router-v1",
+            tenant_scope: auth.tenantId,
+            prompt_ref: "decision-router-v1",
+            messages: [
+              {
+                role: "user",
+                content: [
+                  {
+                    input: compactInput,
+                    router_questions_hash: await getRouterQuestionsHash(),
+                  },
+                ],
+              },
+            ],
+            temperature: 0,
+          })
         : "";
 
     if (allowRead) {
@@ -1302,7 +1373,10 @@ export async function classifyChatForDecisionRouting(
         timeoutMs,
       );
 
-      if (upstream.data.prompt_feedback?.block_reason) {
+      const blockReason =
+        upstream.data.prompt_feedback?.block_reason ??
+        upstream.data.prompt_feedback?.blockReason;
+      if (blockReason) {
         const guardrailMode = resolveEffectiveDecisionGuardrailMode(req, env);
         return {
           ...defaultFallback(Date.now() - startedAt),
@@ -1318,45 +1392,32 @@ export async function classifyChatForDecisionRouting(
         const expiresAt = nowSec + DEFAULT_EXACT_CACHE_TTL_SEC;
         const leaderLease =
           routerSfLease?.role === "leader" ? routerSfLease : null;
-        if (leaderLease) {
+        const prepared = prepareExactCacheWrite({
+          cacheKey,
+          tenantId: auth.tenantId,
+          vectorId: null,
+          modelUsed: model,
+          provider: "gemini",
+          responseJson,
+          parsedResponse: upstream.data,
+          promptTokens: upstream.inputTokens,
+          completionTokens: 0,
+          nowSec,
+          expiresAt,
+          startedPurgeEpoch,
+        });
+        if (prepared) {
+          if (getCachePurgeEpoch(env.DB) === startedPurgeEpoch) {
+            setL0Cache(env.DB, prepared.payload, Date.now(), prepared.jsonBytes);
+            leaderLease?.settle(prepared.payload);
+          } else {
+            leaderLease?.release();
+          }
           routerSfHandoff = true;
+          ctx.waitUntil(
+            persistPreparedExactCache(env, prepared).catch(() => false),
+          );
         }
-        ctx.waitUntil(
-          (async () => {
-            try {
-              const stored = await storeExactCache(env, {
-                cacheKey,
-                tenantId: auth.tenantId,
-                vectorId: null,
-                modelUsed: model,
-                provider: "gemini",
-                responseJson,
-                parsedResponse: upstream.data,
-                promptTokens: upstream.inputTokens,
-                completionTokens: 0,
-                nowSec,
-                expiresAt,
-              });
-              if (stored && leaderLease) {
-                leaderLease.settle({
-                  cacheKey,
-                  tenantId: auth.tenantId,
-                  vectorId: null,
-                  modelUsed: model,
-                  provider: "gemini",
-                  responseJson,
-                  promptTokens: upstream.inputTokens,
-                  completionTokens: 0,
-                  expiresAt,
-                });
-              }
-            } catch {
-              // Cache persistence is best-effort.
-            } finally {
-              leaderLease?.release();
-            }
-          })(),
-        );
       }
 
       return interpretDecisionClassification(
@@ -1464,11 +1525,14 @@ export async function judgeFlywheelSampleWithDecision(
     timeoutMs,
   );
 
-  if (res.data.prompt_feedback?.block_reason) {
+  const judgeBlockReason =
+    res.data.prompt_feedback?.block_reason ??
+    res.data.prompt_feedback?.blockReason;
+  if (judgeBlockReason) {
     throw new GatewayError(
       502,
       "upstream_error",
-      `Decision-1 blocked flywheel sample evaluation (${res.data.prompt_feedback.block_reason}).`,
+      `Decision-1 blocked flywheel sample evaluation (${judgeBlockReason}).`,
     );
   }
 

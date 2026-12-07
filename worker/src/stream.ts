@@ -1,4 +1,5 @@
 import { MAX_CACHE_RESPONSE_BYTES } from "./cache";
+import { releaseHalfOpenProbe, tryAcquireHalfOpenProbe } from "./circuit-breaker";
 import { GatewayError } from "./errors";
 import {
   MAX_PREVIEW_CHARS,
@@ -25,6 +26,7 @@ import type {
   ChatCompletionRequest,
   Env,
   ProviderCandidate,
+  ProviderHealthRow,
   ProviderId,
   RouteMode,
 } from "./types";
@@ -50,6 +52,7 @@ export interface CacheableCompletionInfo {
   responsePayload: Record<string, unknown>;
   responseJson: string;
   byteLength?: number;
+  prebuiltJsonBytes?: Uint8Array;
   promptTokens: number;
   completionTokens: number;
   modelUsed: string;
@@ -76,6 +79,8 @@ export interface FailoverOptions {
   buildInputPreview?: () => string | null;
   estPromptTokens?: number;
   semanticTopScore?: number | null;
+  db?: D1Database;
+  healthMap?: Map<ProviderId, ProviderHealthRow>;
 }
 
 export class GatewayFailoverError extends GatewayError {
@@ -639,6 +644,7 @@ function notifyCacheableCompletion(
   usage: ParsedUsage,
   candidate: ProviderCandidate,
   byteLength?: number,
+  prebuiltJsonBytes?: Uint8Array,
 ): void {
   if (!callback) {
     return;
@@ -652,6 +658,7 @@ function notifyCacheableCompletion(
       responsePayload,
       responseJson,
       byteLength: actualByteLength,
+      prebuiltJsonBytes,
       promptTokens: usage.promptTokens,
       completionTokens: usage.completionTokens,
       modelUsed: candidate.model,
@@ -833,6 +840,23 @@ export async function executeWithFailover(
       (candidate.provider === "proxyllm" || candidate.provider === "modal-vllm")
         ? Math.max(ttftTimeoutMs, SLOW_PROVIDER_MIN_TTFT_MS)
         : ttftTimeoutMs;
+
+    const candidateHealth = opts.healthMap?.get(candidate.provider);
+    const isHalfOpenCandidate =
+      opts.db !== undefined &&
+      candidateHealth !== undefined &&
+      (candidateHealth.circuit_state === "HALF_OPEN" ||
+        (candidateHealth.circuit_state === "OPEN" &&
+          createdAtSec >= candidateHealth.cooldown_until));
+    const heldHalfOpenProbe = isHalfOpenCandidate
+      ? tryAcquireHalfOpenProbe(
+          opts.db,
+          candidate.provider,
+          attemptTtftTimeoutMs + 1000,
+          attemptStartMs,
+        )
+      : false;
+    let handedOffHalfOpenToStream = false;
 
     ttftTimer = setTimeout(() => {
       controller.abort(new Error("ttft_timeout"));
@@ -1256,6 +1280,7 @@ export async function executeWithFailover(
           usage,
           candidate,
           fullBytes.byteLength,
+          fullBytes,
         );
 
         return new Response(fullBytes, {
@@ -1309,7 +1334,13 @@ export async function executeWithFailover(
         failedAttempts,
         onComplete: opts.onComplete,
         onCacheableCompletion: opts.onCacheableCompletion,
+        onFinalize: heldHalfOpenProbe
+          ? () => releaseHalfOpenProbe(opts.db, candidate.provider)
+          : undefined,
       });
+      if (heldHalfOpenProbe) {
+        handedOffHalfOpenToStream = true;
+      }
 
       return new Response(responseStream, {
         status: 200,
@@ -1339,6 +1370,10 @@ export async function executeWithFailover(
         retryAfterSec: null,
       });
       lastTimedOut = isTimeout;
+    } finally {
+      if (heldHalfOpenProbe && !handedOffHalfOpenToStream) {
+        releaseHalfOpenProbe(opts.db, candidate.provider);
+      }
     }
   }
 
@@ -1386,6 +1421,7 @@ interface SseStreamContext {
   failedAttempts: FailedAttempt[];
   onComplete: (meta: TelemetryRecord) => void;
   onCacheableCompletion?: (info: CacheableCompletionInfo) => void;
+  onFinalize?: () => void;
 }
 
 interface CapturedToolCall {
@@ -1906,11 +1942,25 @@ function createSseResponseStream(
         capturedRawChunks.push(chunk);
         capturedRawBytes += chunk.byteLength;
       } else {
-        if (ctx.collectPreviews && outputPreviewChars < previewLimit && capturedRawBytes > 0) {
-          const decoded = UTF8_DECODER.decode(
-            combineChunks(capturedRawChunks, capturedRawBytes),
+        // Defer decoding to finalize() so overflowing >96 KiB never stalls the
+        // live client stream, while seeding usageTailBuf so split usage frames match.
+        if (ctx.collectPreviews && capturedRawChunks.length > 0 && previewRawBytes < MAX_RAW_PREVIEW_BYTES) {
+          for (const prevChunk of capturedRawChunks) {
+            if (previewRawBytes >= MAX_RAW_PREVIEW_BYTES) {
+              break;
+            }
+            previewRawChunks.push(prevChunk);
+            previewRawBytes += prevChunk.byteLength;
+          }
+        }
+        if (capturedRawChunks.length > 0) {
+          usageTailBuf = new Uint8Array(MAX_USAGE_TAIL_BYTES);
+          usageTailLen = 0;
+          const tailSeed = combineChunks(
+            capturedRawChunks.slice(-2),
+            capturedRawChunks.slice(-2).reduce((acc, c) => acc + c.byteLength, 0),
           );
-          ingestDecodedSseText(decoded, false, true);
+          usageTailLen = appendTailBytes(usageTailBuf, usageTailLen, tailSeed);
         }
         abortCapture();
       }
@@ -1995,9 +2045,10 @@ function createSseResponseStream(
     let finalCompletionTokens = completionTokens;
     if (ok && finalPromptTokens + finalCompletionTokens === 0) {
       finalPromptTokens = ctx.estPromptTokens;
-      const charEstimate =
-        streamedOutputChars > 0 ? streamedOutputChars : streamedRawBytes;
-      finalCompletionTokens = Math.max(1, Math.ceil(charEstimate / 4));
+      finalCompletionTokens =
+        streamedOutputChars > 0
+          ? Math.max(1, Math.ceil(streamedOutputChars / 4))
+          : Math.max(1, Math.ceil(streamedRawBytes / 16));
     }
     const estimatedCostUsd = ok
       ? estimateRequestCostUsd(
@@ -2007,6 +2058,17 @@ function createSseResponseStream(
           finalCompletionTokens,
         )
       : 0;
+
+    const finalFailedAttempts = ok
+      ? ctx.failedAttempts
+      : [
+          ...ctx.failedAttempts,
+          {
+            provider: ctx.candidate.provider,
+            errorCode: errorCode ?? "upstream_stream_error",
+            retryAfterSec: null,
+          },
+        ];
 
     ctx.onComplete({
       requestId: ctx.requestId,
@@ -2026,7 +2088,7 @@ function createSseResponseStream(
       estimatedCostUsd,
       ok,
       createdAtSec: ctx.createdAtSec,
-      failedAttempts: ctx.failedAttempts,
+      failedAttempts: finalFailedAttempts,
       privacyStrict: ctx.privacyStrict,
       inputPreview: ctx.inputPreview,
       buildInputPreview: ctx.buildInputPreview,
@@ -2038,6 +2100,7 @@ function createSseResponseStream(
           : null,
     });
     outputPreviewParts.length = 0;
+    ctx.onFinalize?.();
 
     if (
       ok &&

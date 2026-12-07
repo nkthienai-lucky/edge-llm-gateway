@@ -64,6 +64,7 @@ pub struct QueuedTelemetry {
     pub total_ms: i64,
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
+    pub estimated_cost_usd: f64,
     pub created_at: i64,
 }
 
@@ -667,7 +668,9 @@ fn apply_writer_batch(writer_conn: &Mutex<Connection>, batch: &mut Vec<DbWriteCm
                 &rollups,
                 &provider_events,
             );
-            let _ = tx.commit();
+            if let Err(err) = tx.commit() {
+                tracing::error!(error = %err, "failed to commit SQLite writer batch transaction");
+            }
         } else {
             flush_writes_on_conn(
                 &conn,
@@ -770,11 +773,16 @@ fn flush_writes_on_conn(
                prompt_ref, experiment_ref, cache_status, status_code, error_code,
                ttft_ms, total_ms, prompt_tokens, completion_tokens,
                estimated_cost_usd, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0.0, ?16)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         )
     {
         for t in telemetries {
             let req_id_str = std::str::from_utf8(&t.request_id).unwrap_or("");
+            let safe_cost = if t.estimated_cost_usd.is_finite() && t.estimated_cost_usd > 0.0 {
+                t.estimated_cost_usd
+            } else {
+                0.0
+            };
             let _ = stmt.execute(params![
                 req_id_str,
                 &*t.tenant_id,
@@ -791,6 +799,7 @@ fn flush_writes_on_conn(
                 t.total_ms.max(0),
                 t.prompt_tokens.max(0),
                 t.completion_tokens.max(0),
+                safe_cost,
                 t.created_at,
             ]);
         }
@@ -1035,6 +1044,91 @@ pub fn estimate_input_tokens(serialized_json: &str) -> i64 {
     estimate_input_tokens_from_len(serialized_json.len())
 }
 
+/// Estimates shadow request cost in USD from provider, model, and token counts
+/// matching `worker/src/ratelimit.ts`.
+pub fn estimate_request_cost_usd(
+    provider: &str,
+    model: &str,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+) -> f64 {
+    if provider == "cache" || provider == "none" {
+        return 0.0;
+    }
+    let safe_prompt = prompt_tokens.max(0) as f64;
+    let safe_completion = completion_tokens.max(0) as f64;
+    if safe_prompt == 0.0 && safe_completion == 0.0 {
+        return 0.0;
+    }
+
+    let normalized_model = model.to_ascii_lowercase();
+    let (input_per_1m, output_per_1m) = match provider {
+        "groq" => {
+            if normalized_model.contains("70b") {
+                (0.59, 0.79)
+            } else if normalized_model.contains("27b") || normalized_model.contains("32b") {
+                (0.2, 0.6)
+            } else {
+                (0.08, 0.12)
+            }
+        }
+        "gemini" => {
+            if normalized_model.contains("pro") {
+                (1.25, 10.0)
+            } else if normalized_model.contains("lite") {
+                (0.1, 0.4)
+            } else {
+                (0.15, 0.6)
+            }
+        }
+        "mistral" => {
+            if normalized_model.contains("large") {
+                (2.0, 6.0)
+            } else {
+                (0.1, 0.3)
+            }
+        }
+        "sambanova" | "openrouter" | "custom-openai" | "proxyllm" => (0.2, 0.6),
+        "nvidia-nim" => (0.15, 0.45),
+        "cerebras-opt" => (0.1, 0.3),
+        "workers-ai" => {
+            if normalized_model.contains("embedding") || normalized_model.contains("bge") {
+                (0.02, 0.0)
+            } else {
+                (0.05, 0.1)
+            }
+        }
+        "cf-byo-lora" => (0.08, 0.16),
+        "modal-vllm" => (0.1, 0.25),
+        _ => (0.15, 0.45),
+    };
+
+    (safe_prompt * input_per_1m + safe_completion * output_per_1m) / 1_000_000.0
+}
+
+/// Reads the current UTC day's accumulated shadow spend (`estimated_cost_usd`)
+/// for `tenant_id` from `request_logs`.
+pub fn read_tenant_daily_spend(
+    conn: &Connection,
+    tenant_id: &str,
+    utc_midnight: i64,
+    next_utc_midnight: i64,
+) -> Result<f64, GatewayError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT COALESCE(SUM(estimated_cost_usd), 0.0)
+             FROM request_logs
+             WHERE tenant_id = ?1 AND created_at >= ?2 AND created_at < ?3",
+        )
+        .map_err(|_| GatewayError::internal("Failed to prepare daily budget query."))?;
+    stmt.query_row(params![tenant_id, utc_midnight, next_utc_midnight], |row| {
+        row.get::<_, f64>(0)
+    })
+    .optional()
+    .map_err(|_| GatewayError::internal("Failed to read daily budget."))
+    .map(|o| o.unwrap_or(0.0))
+}
+
 /// Seeds current `rpm`, `rpd`, `tpm`, and `daily_budget_usd` spend from SQLite.
 pub fn read_rate_limit_seed(
     conn: &Connection,
@@ -1082,18 +1176,7 @@ pub fn read_rate_limit_seed(
     };
 
     let today_spent: f64 = if auth.daily_budget_usd > 0.0 {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT COALESCE(SUM(estimated_cost_usd), 0.0)
-                 FROM request_logs
-                 WHERE tenant_id = ?1 AND created_at >= ?2 AND created_at < ?3",
-            )
-            .map_err(|_| GatewayError::internal("Failed to prepare daily budget query."))?;
-        stmt.query_row(
-            params![&*auth.tenant_id, utc_midnight, next_utc_midnight],
-            |row| row.get(0),
-        )
-        .map_err(|_| GatewayError::internal("Failed to read daily budget."))?
+        read_tenant_daily_spend(conn, &auth.tenant_id, utc_midnight, next_utc_midnight)?
     } else {
         0.0
     };

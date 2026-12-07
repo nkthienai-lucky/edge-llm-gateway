@@ -29,6 +29,69 @@ let healthCache: Map<ProviderId, ProviderHealthRow> | null = null;
 let healthCacheLoadedAtSec = -1;
 let healthCacheToday = "";
 let healthCacheDb: D1Database | null = null;
+let healthLoadInFlightByDb = new WeakMap<
+  D1Database,
+  Promise<Map<ProviderId, ProviderHealthRow>>
+>();
+let halfOpenProbeInFlightByDb = new WeakMap<D1Database, Map<ProviderId, number>>();
+
+export function clearHalfOpenProbesForTest(): void {
+  halfOpenProbeInFlightByDb = new WeakMap();
+}
+
+export function isHalfOpenProbeActive(
+  db: D1Database | undefined,
+  provider: ProviderId,
+  nowMs = Date.now(),
+): boolean {
+  if (!db) {
+    return false;
+  }
+  const map = halfOpenProbeInFlightByDb.get(db);
+  if (!map) {
+    return false;
+  }
+  const expiresAtMs = map.get(provider);
+  if (expiresAtMs === undefined) {
+    return false;
+  }
+  if (nowMs >= expiresAtMs) {
+    map.delete(provider);
+    return false;
+  }
+  return true;
+}
+
+export function tryAcquireHalfOpenProbe(
+  db: D1Database | undefined,
+  provider: ProviderId,
+  ttlMs: number,
+  nowMs = Date.now(),
+): boolean {
+  if (!db) {
+    return true;
+  }
+  if (isHalfOpenProbeActive(db, provider, nowMs)) {
+    return false;
+  }
+  let map = halfOpenProbeInFlightByDb.get(db);
+  if (!map) {
+    map = new Map<ProviderId, number>();
+    halfOpenProbeInFlightByDb.set(db, map);
+  }
+  map.set(provider, nowMs + Math.max(1000, ttlMs));
+  return true;
+}
+
+export function releaseHalfOpenProbe(
+  db: D1Database | undefined,
+  provider: ProviderId,
+): void {
+  if (!db) {
+    return;
+  }
+  halfOpenProbeInFlightByDb.get(db)?.delete(provider);
+}
 
 export function normalizeNowSec(nowSec: number): number {
   return Number.isFinite(nowSec)
@@ -45,6 +108,8 @@ export function clearHealthCache(): void {
   healthCacheLoadedAtSec = -1;
   healthCacheToday = "";
   healthCacheDb = null;
+  healthLoadInFlightByDb = new WeakMap();
+  halfOpenProbeInFlightByDb = new WeakMap();
 }
 
 export function clearHealthCacheForTest(): void {
@@ -155,33 +220,49 @@ export async function loadProviderHealthRaw(
     return healthCache;
   }
 
-  const queryResult = await db
-    .prepare(
-      `SELECT provider, circuit_state, ewma_ttft_ms, consecutive_failures,
-              cooldown_until, daily_requests, daily_tokens, quota_day,
-              last_error_code, updated_at, warm_until
-       FROM provider_health`,
-    )
-    .all<ProviderHealthRow>();
-
-  const fresh = new Map<ProviderId, ProviderHealthRow>();
-  for (const provider of ALL_PROVIDER_IDS) {
-    fresh.set(provider, defaultHealthRow(provider, today, ts));
+  const existingInFlight = healthLoadInFlightByDb.get(db);
+  if (existingInFlight) {
+    return existingInFlight;
   }
 
-  for (const row of queryResult.results ?? []) {
-    if (!isProviderId(row.provider)) {
-      continue;
+  const loadPromise = (async (): Promise<Map<ProviderId, ProviderHealthRow>> => {
+    const queryResult = await db
+      .prepare(
+        `SELECT provider, circuit_state, ewma_ttft_ms, consecutive_failures,
+                cooldown_until, daily_requests, daily_tokens, quota_day,
+                last_error_code, updated_at, warm_until
+         FROM provider_health`,
+      )
+      .all<ProviderHealthRow>();
+
+    const fresh = new Map<ProviderId, ProviderHealthRow>();
+    for (const provider of ALL_PROVIDER_IDS) {
+      fresh.set(provider, defaultHealthRow(provider, today, ts));
     }
-    fresh.set(row.provider, normalizeRowForToday(row, today));
+
+    for (const row of queryResult.results ?? []) {
+      if (!isProviderId(row.provider)) {
+        continue;
+      }
+      fresh.set(row.provider, normalizeRowForToday(row, today));
+    }
+
+    healthCache = fresh;
+    healthCacheLoadedAtSec = ts;
+    healthCacheToday = today;
+    healthCacheDb = db;
+
+    return fresh;
+  })();
+
+  healthLoadInFlightByDb.set(db, loadPromise);
+  try {
+    return await loadPromise;
+  } finally {
+    if (healthLoadInFlightByDb.get(db) === loadPromise) {
+      healthLoadInFlightByDb.delete(db);
+    }
   }
-
-  healthCache = fresh;
-  healthCacheLoadedAtSec = ts;
-  healthCacheToday = today;
-  healthCacheDb = db;
-
-  return fresh;
 }
 
 /**
@@ -223,6 +304,7 @@ export function buildProviderOutcomeSuccessStatement(
   ttftMs: number | null,
   nowSec: number,
   tokensDelta = 0,
+  refreshModalWarm = true,
 ): D1PreparedStatement {
   const ts = normalizeNowSec(nowSec);
   const today = utcDateYYYYMMDD(ts);
@@ -236,7 +318,8 @@ export function buildProviderOutcomeSuccessStatement(
     validTtft !== null
       ? EWMA_ALPHA * validTtft + (1 - EWMA_ALPHA) * DEFAULT_EWMA_TTFT_MS
       : DEFAULT_EWMA_TTFT_MS;
-  const warmUntilTarget = provider === "modal-vllm" ? ts + MODAL_WARM_TTL_SEC : 0;
+  const warmUntilTarget =
+    provider === "modal-vllm" && refreshModalWarm ? ts + MODAL_WARM_TTL_SEC : 0;
 
   return db
     .prepare(

@@ -39,7 +39,11 @@ function appendCanonicalValue(out: string[], val: unknown, depth = 0): void {
   }
   if (typeof val === "number") {
     if (!Number.isFinite(val)) {
-      throw new Error("Canonical cache input contains a non-finite number");
+      throw new GatewayError(
+        400,
+        "invalid_request",
+        "Request payload contains a non-finite number.",
+      );
     }
     out.push(JSON.stringify(Object.is(val, -0) ? 0 : val));
     return;

@@ -3033,3 +3033,383 @@ async fn memory_l1_bytes_cache_hit_sse_reuse_purge_and_sync_revoke_invalidation(
         .unwrap();
     assert_eq!(after_revoke.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn cache_control_no_store_bypasses_body_memo_read_and_write() {
+    let (upstream_url, upstream_hits) = spawn_mock_openai_upstream().await;
+    let (base_url, state) = spawn_gateway(LocalConfig {
+        sqlite_path: ":memory:".to_string(),
+        llm_base_url: upstream_url,
+        llm_model: "Qwen/Qwen3.5-9B".to_string(),
+        mock_upstream: false,
+        admin_token: Some(ADMIN_TOKEN.to_string()),
+        key_pepper: Some(KEY_PEPPER.to_string()),
+        ..LocalConfig::default()
+    })
+    .await;
+
+    let client = Client::new();
+    let created = create_virtual_key(&client, &base_url, "no-store-key", 100, None).await;
+    let raw_key = created["raw_key"].as_str().unwrap().to_string();
+
+    // 1. Seed cache and BodyMemoCache with a normal cacheable request
+    let cached_body = json!({
+        "model": "auto:fastest",
+        "messages": [{ "role": "user", "content": "cache-control test" }],
+        "temperature": 0,
+        "stream": false
+    });
+    let r1 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&cached_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r1.headers().get("x-gw-cache-status").unwrap(), "MISS");
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Identical body + Cache-Control: private, NO-STORE must bypass BodyMemoCache & L1 read
+    for hdr_val in ["no-store", "private, NO-STORE"] {
+        let r_bypass = client
+            .post(format!("{base_url}/v1/chat/completions"))
+            .bearer_auth(&raw_key)
+            .header("cache-control", hdr_val)
+            .json(&cached_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bypass.status(), StatusCode::OK);
+        assert_eq!(
+            r_bypass.headers().get("x-gw-cache-status").unwrap(),
+            "BYPASS"
+        );
+    }
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 3);
+
+    // 3. Lookalike directives must NOT bypass
+    for lookalike in ["x-no-store", "no-store-extra"] {
+        let r_hit = client
+            .post(format!("{base_url}/v1/chat/completions"))
+            .bearer_auth(&raw_key)
+            .header("cache-control", lookalike)
+            .json(&cached_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_hit.status(), StatusCode::OK);
+        assert_eq!(r_hit.headers().get("x-gw-cache-status").unwrap(), "HIT-L1");
+    }
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 3);
+
+    // 4. Fresh prompt with Cache-Control: no-store must NOT write to exact_cache
+    let fresh_body = json!({
+        "model": "auto:fastest",
+        "messages": [{ "role": "user", "content": "fresh no-store write check" }],
+        "temperature": 0,
+        "stream": false
+    });
+    let r_no_write = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .header("cache-control", "no-store")
+        .json(&fresh_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_no_write.status(), StatusCode::OK);
+    assert_eq!(
+        r_no_write.headers().get("x-gw-cache-status").unwrap(),
+        "BYPASS"
+    );
+
+    let r_after = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&fresh_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_after.status(), StatusCode::OK);
+    assert_eq!(r_after.headers().get("x-gw-cache-status").unwrap(), "MISS");
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 5);
+    wait_for_exact_cache_count(&state, 2).await;
+}
+
+#[tokio::test]
+async fn non_streaming_body_uses_idle_chunk_timeout_and_sse_event_error_aborts_cache() {
+    let upstream_app = Router::new().route(
+        "/v1/chat/completions",
+        post(|body: Bytes| async move {
+            let parsed: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+            let mode = parsed["messages"][0]["content"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+
+            if mode == "slow-body-ok" {
+                let payload = json!({
+                    "id": "chatcmpl-chunked-ok",
+                    "object": "chat.completion",
+                    "created": 1700000000,
+                    "model": "Qwen/Qwen3.5-9B",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": "chunked-body-ok" },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8 }
+                })
+                .to_string();
+                let bytes = payload.into_bytes();
+                let third = bytes.len() / 3;
+                let p1 = Bytes::copy_from_slice(&bytes[..third]);
+                let p2 = Bytes::copy_from_slice(&bytes[third..third * 2]);
+                let p3 = Bytes::copy_from_slice(&bytes[third * 2..]);
+                let stream = futures_util::stream::unfold(0u8, move |step| {
+                    let c1 = p1.clone();
+                    let c2 = p2.clone();
+                    let c3 = p3.clone();
+                    async move {
+                        match step {
+                            0 => Some((Ok::<Bytes, std::convert::Infallible>(c1), 1)),
+                            1 => {
+                                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                                Some((Ok(c2), 2))
+                            }
+                            2 => {
+                                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                                Some((Ok(c3), 3))
+                            }
+                            _ => None,
+                        }
+                    }
+                });
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from_stream(stream))
+                    .unwrap();
+            }
+
+            if mode == "slow-body-stall" {
+                let stream = futures_util::stream::unfold(0u8, |step| async move {
+                    match step {
+                        0 => Some((
+                            Ok::<Bytes, std::convert::Infallible>(Bytes::from_static(b"{\"id\":")),
+                            1,
+                        )),
+                        1 => {
+                            tokio::time::sleep(std::time::Duration::from_millis(320)).await;
+                            Some((Ok(Bytes::from_static(b"\"late\"}")), 2))
+                        }
+                        _ => None,
+                    }
+                });
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from_stream(stream))
+                    .unwrap();
+            }
+
+            // mode == "sse-event-error"
+            let sse_stream = futures_util::stream::iter([
+                Ok::<Bytes, std::convert::Infallible>(Bytes::from_static(
+                    b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n",
+                )),
+                Ok(Bytes::from_static(
+                    b"event: error\ndata: {\"message\":\"downstream boom\"}\n\ndata: [DONE]\n\n",
+                )),
+            ]);
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(axum::body::Body::from_stream(sse_stream))
+                .unwrap()
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+
+    let (base_url, state) = spawn_gateway(LocalConfig {
+        sqlite_path: ":memory:".to_string(),
+        llm_base_url: format!("http://{upstream_addr}/v1"),
+        mock_upstream: false,
+        admin_token: Some(ADMIN_TOKEN.to_string()),
+        key_pepper: Some(KEY_PEPPER.to_string()),
+        ttft_timeout_ms: 110,
+        idle_chunk_timeout_ms: 200,
+        ..LocalConfig::default()
+    })
+    .await;
+
+    let client = Client::new();
+    let created = create_virtual_key(&client, &base_url, "chunk-timeout-key", 100, None).await;
+    let raw_key = created["raw_key"].as_str().unwrap().to_string();
+
+    // 1. Total transfer ~160ms > ttft_timeout_ms (110ms), but each gap ~80ms < idle_chunk_timeout_ms (200ms) -> 200 OK
+    let r_ok = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "messages": [{ "role": "user", "content": "slow-body-ok" }],
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), StatusCode::OK);
+    let ok_json: Value = r_ok.json().await.unwrap();
+    assert_eq!(
+        ok_json["choices"][0]["message"]["content"],
+        "chunked-body-ok"
+    );
+
+    // 2. Body chunk stalls 320ms > idle_chunk_timeout_ms (200ms) -> 504 upstream_timeout
+    let r_stall = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "messages": [{ "role": "user", "content": "slow-body-stall" }],
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_stall.status(), StatusCode::GATEWAY_TIMEOUT);
+    let stall_err: Value = r_stall.json().await.unwrap();
+    assert_eq!(stall_err["error"]["code"], "upstream_timeout");
+
+    // 3. SSE event: error aborts cache capture and logs status 502 upstream_stream_error
+    let r_sse = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json!({
+            "messages": [{ "role": "user", "content": "sse-event-error" }],
+            "temperature": 0,
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_sse.status(), StatusCode::OK);
+    let _ = r_sse.text().await.unwrap();
+
+    wait_for_request_logs_count(&state, 3).await;
+    let (cache_count, logs): (i64, Vec<(i64, Option<String>)>) = state
+        .with_db(|conn| {
+            let c: i64 = conn.query_row("SELECT COUNT(*) FROM exact_cache", [], |r| r.get(0))?;
+            let mut stmt = conn
+                .prepare("SELECT status_code, error_code FROM request_logs ORDER BY rowid ASC")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok((c, out))
+        })
+        .unwrap();
+    assert_eq!(
+        cache_count, 1,
+        "only slow-body-ok caches; event: error stream must not cache"
+    );
+    assert_eq!(logs[0], (200, None));
+    assert_eq!(logs[1], (504, Some("upstream_timeout".to_string())));
+    assert_eq!(logs[2], (502, Some("upstream_stream_error".to_string())));
+}
+
+#[tokio::test]
+async fn live_cost_accounting_persists_request_logs_and_enforces_402_budget_exceeded() {
+    let (base_url, state) = spawn_gateway(LocalConfig {
+        sqlite_path: ":memory:".to_string(),
+        mock_upstream: true,
+        admin_token: Some(ADMIN_TOKEN.to_string()),
+        key_pepper: Some(KEY_PEPPER.to_string()),
+        ..LocalConfig::default()
+    })
+    .await;
+
+    // Give ten_default a tiny daily budget that a single mock completion exceeds (~$0.0000045)
+    let now_sec = gw_local::db::unix_now_sec();
+    state
+        .with_db(|conn| {
+            conn.execute(
+                "INSERT INTO tenants (id, name, plan, privacy_mode, daily_budget_usd, is_active, created_at)
+                 VALUES ('ten_budget', 'Budget Tenant', 'free', 'standard', 0.000003, 1, ?1)",
+                [now_sec],
+            )
+        })
+        .unwrap();
+
+    let client = Client::new();
+    let mut keys = Vec::new();
+    for name in ["budget-k1", "budget-k2"] {
+        let resp = client
+            .post(format!("{base_url}/admin/keys"))
+            .bearer_auth(ADMIN_TOKEN)
+            .json(&json!({
+                "name": name,
+                "tenant_id": "ten_budget",
+                "rpm_limit": 100,
+                "rpd_limit": 500,
+                "tpm_limit": 40000
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let val: Value = resp.json().await.unwrap();
+        keys.push(val["raw_key"].as_str().unwrap().to_string());
+    }
+
+    // First request succeeds and records real non-zero estimated_cost_usd
+    let r1 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&keys[0])
+        .json(&json!({
+            "messages": [{ "role": "user", "content": "hello budget" }],
+            "temperature": 0.7,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+
+    wait_for_request_logs_count(&state, 1).await;
+    let logged_cost: f64 = state
+        .with_db(|conn| {
+            conn.query_row(
+                "SELECT estimated_cost_usd FROM request_logs WHERE tenant_id = 'ten_budget' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    assert!(
+        logged_cost > 0.000003,
+        "expected persisted estimated_cost_usd > 0.000003, got {logged_cost}"
+    );
+
+    // Second request using a DIFFERENT key of the same tenant immediately gets 402 budget_exceeded
+    let r2 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&keys[1])
+        .json(&json!({
+            "messages": [{ "role": "user", "content": "over budget" }],
+            "temperature": 0.7,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::PAYMENT_REQUIRED);
+    let err_json: Value = r2.json().await.unwrap();
+    assert_eq!(err_json["error"]["code"], "budget_exceeded");
+}

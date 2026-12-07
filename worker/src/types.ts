@@ -204,6 +204,8 @@ export interface StoreExactCacheInput {
   responseJson: string;
   parsedResponse?: Record<string, unknown>;
   byteLength?: number;
+  prebuiltJsonBytes?: Uint8Array;
+  startedPurgeEpoch?: number;
   promptTokens: number;
   completionTokens: number;
   ttlSec?: number;

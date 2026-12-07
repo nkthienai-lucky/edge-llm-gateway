@@ -2,6 +2,7 @@ import {
   ALL_PROVIDER_IDS,
   DEFAULT_EWMA_TTFT_MS,
   MODAL_WARM_TTL_SEC,
+  isHalfOpenProbeActive,
   normalizeNowSec,
   updateHealthCacheFromRow,
   utcDateYYYYMMDD,
@@ -652,6 +653,7 @@ export function isProviderEligible(
   nowSec: number,
   hasExplicitModel = false,
   forCanary = false,
+  db?: D1Database,
 ): boolean {
   if (!isProviderConfigured(provider, env, hasExplicitModel)) {
     return false;
@@ -696,6 +698,16 @@ export function isProviderEligible(
 
   const health = healthMap.get(provider);
   if (health && health.circuit_state === "OPEN" && nowSec < health.cooldown_until) {
+    return false;
+  }
+  if (
+    db &&
+    !hasExplicitModel &&
+    health &&
+    (health.circuit_state === "HALF_OPEN" ||
+      (health.circuit_state === "OPEN" && nowSec >= health.cooldown_until)) &&
+    isHalfOpenProbeActive(db, provider)
+  ) {
     return false;
   }
 
@@ -758,6 +770,7 @@ function rankChainByScore(
   nowSec: number,
   today: string,
   excluded?: ProviderId,
+  db?: D1Database,
 ): ProviderCandidate[] {
   const scored: ScoredCandidate[] = [];
   for (let i = 0; i < chain.length; i++) {
@@ -765,7 +778,7 @@ function rankChainByScore(
     if (provider === excluded) {
       continue;
     }
-    if (!isProviderEligible(provider, ctx, healthMap, env, nowSec)) {
+    if (!isProviderEligible(provider, ctx, healthMap, env, nowSec, false, false, db)) {
       continue;
     }
     const model = defaultModelForProvider(provider, ctx.routeMode, env);
@@ -790,6 +803,7 @@ export function selectCandidates(
   healthMap: Map<ProviderId, ProviderHealthRow>,
   env: Env,
   nowSec: number,
+  db?: D1Database,
 ): ProviderCandidate[] {
   const ts = normalizeNowSec(nowSec);
   const today = utcDateYYYYMMDD(ts);
@@ -800,7 +814,7 @@ export function selectCandidates(
       if (
         ctx.explicitProvider &&
         ctx.explicitModel &&
-        isProviderEligible(ctx.explicitProvider, ctx, healthMap, env, ts, true)
+        isProviderEligible(ctx.explicitProvider, ctx, healthMap, env, ts, true, false, db)
       ) {
         results.push(
           scoreProvider(
@@ -823,19 +837,20 @@ export function selectCandidates(
         ts,
         today,
         ctx.explicitProvider,
+        db,
       );
       return results.concat(fallbacks);
     }
 
     case "auto:fastest":
-      return rankChainByScore(FASTEST_CHAIN, ctx, healthMap, env, ts, today);
+      return rankChainByScore(FASTEST_CHAIN, ctx, healthMap, env, ts, today, undefined, db);
 
     case "auto:smart": {
       const chain =
         ctx.estInputTokens > SMART_LONG_CONTEXT_THRESHOLD
           ? SMART_LONG_CHAIN
           : SMART_SHORT_CHAIN;
-      return rankChainByScore(chain, ctx, healthMap, env, ts, today);
+      return rankChainByScore(chain, ctx, healthMap, env, ts, today, undefined, db);
     }
 
     case "auto:quota":
@@ -843,7 +858,7 @@ export function selectCandidates(
       const scored: ScoredCandidate[] = [];
       for (let i = 0; i < QUOTA_TIE_ORDER.length; i++) {
         const provider = QUOTA_TIE_ORDER[i];
-        if (!isProviderEligible(provider, ctx, healthMap, env, ts)) {
+        if (!isProviderEligible(provider, ctx, healthMap, env, ts, false, false, db)) {
           continue;
         }
         const model = defaultModelForProvider(provider, ctx.routeMode, env);
@@ -872,6 +887,8 @@ export function selectCandidates(
         env,
         ts,
         today,
+        undefined,
+        db,
       );
       const fallbacks = rankChainByScore(
         DISTILLED_FALLBACK_CHAIN,
@@ -880,8 +897,15 @@ export function selectCandidates(
         env,
         ts,
         today,
+        undefined,
+        db,
       );
-      return excludeColdModalWhenUnwarm(students.concat(fallbacks), env, healthMap, ts);
+      return excludeColdModalWhenUnwarm(
+        students.concat(fallbacks),
+        env,
+        healthMap,
+        ts,
+      );
     }
   }
 }

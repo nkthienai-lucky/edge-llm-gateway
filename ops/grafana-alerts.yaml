@@ -81,7 +81,7 @@ groups:
               to: 0
             datasourceUid: $__env{GRAFANA_PROMETHEUS_UID}
             model:
-              expr: 'max by (gw_provider) (quantile_over_time(0.95, gw_ttft_ms_milliseconds{gw_cache_status="MISS",gw_route="auto:fastest"}[10m]))'
+              expr: 'max by (gw_provider) (quantile_over_time(0.95, gw_ttft_ms_milliseconds{gw_cache_status=~"MISS|BYPASS",gw_route="auto:fastest"}[10m]))'
               instant: true
               refId: A
           - refId: B
@@ -112,7 +112,7 @@ groups:
         execErrState: Error
         for: 10m
         annotations:
-          summary: "Upstream TTFT P95 exceeded 2500ms for 10m (auto:fastest MISS)"
+          summary: "Upstream TTFT P95 exceeded 2500ms for 10m (auto:fastest MISS/BYPASS)"
           runbook: "docs/08-RUNBOOKS-AND-INCIDENTS.md#rb-01-bão-429-too-many-requests--chạm-8000-tpm-từ-groq--gemini--mistral"
         labels:
           severity: warning

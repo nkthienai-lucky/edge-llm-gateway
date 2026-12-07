@@ -104,6 +104,20 @@ class TestGrafanaDashboard(unittest.TestCase):
             self.assertIn(metric, all_exprs)
 
         panels_by_id = {panel.get("id"): panel for panel in data["panels"] if isinstance(panel, dict)}
+        self.assertIn(102, panels_by_id)
+        panel_102_targets = panels_by_id[102].get("targets", [])
+        self.assertEqual(len(panel_102_targets), 3)
+        for target in panel_102_targets:
+            self.assertIn("or (0 * sum(rate(gw_requests_total[5m])))", target.get("expr", ""))
+
+        self.assertIn(201, panels_by_id)
+        panel_201_exprs = " ".join(
+            target.get("expr", "")
+            for target in panels_by_id[201].get("targets", [])
+            if isinstance(target, dict)
+        )
+        self.assertIn('gw_cache_status=~"MISS|BYPASS"', panel_201_exprs)
+
         self.assertIn(501, panels_by_id)
         panel_501_exprs = " ".join(
             target.get("expr", "")
@@ -226,6 +240,31 @@ class TestGrafanaAlerts(unittest.TestCase):
             "gw_outcome",
         ):
             self.assertIn(label, all_exprs)
+
+        gw02_expr = rules_by_uid["gw-02-upstream-ttft-p95"]["data"][0]["model"]["expr"]
+        self.assertIn('gw_cache_status=~"MISS|BYPASS"', gw02_expr)
+
+        expected_runbook_prefixes = {
+            "gw-01-availability-5xx": "rb-01-",
+            "gw-02-upstream-ttft-p95": "rb-01-",
+            "gw-03-cache-hit-p95": "rb-03-",
+            "gw-04-canary-availability": "rb-04-",
+            "gw-05-provider-failover-spike": "rb-01-",
+            "gw-06-rate-limit-429-burst": "rb-01-",
+        }
+        for uid, prefix in expected_runbook_prefixes.items():
+            anchor = rules_by_uid[uid]["annotations"]["runbook"].split("#", 1)[1]
+            self.assertTrue(
+                anchor.startswith(prefix),
+                f"{uid} runbook anchor #{anchor} must start with {prefix}",
+            )
+
+        header_rb02 = re.search(
+            r"docs/08-RUNBOOKS-AND-INCIDENTS\.md#(rb-02-[^\s]+)",
+            self.text,
+        )
+        self.assertIsNotNone(header_rb02)
+        self.assertIn(header_rb02.group(1), valid_anchors)
 
         gw04_expr = rules_by_uid["gw-04-canary-availability"]["data"][0]["model"]["expr"]
         self.assertIn("gw_canary_attempts_total", gw04_expr)
@@ -497,6 +536,310 @@ class TestStressSuite(unittest.TestCase):
         self.assertEqual(proc_modal.returncode, 0)
         plan_modal = json.loads(proc_modal.stdout)
         self.assertIs(plan_modal["include_modal"], True)
+
+        proc_strict = subprocess.run(
+            [sys.executable, str(stress_path), "--dry-run", "--strict"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(proc_strict.returncode, 0)
+        plan_strict = json.loads(proc_strict.stdout)
+        self.assertIs(plan_strict["strict"], True)
+
+    def _import_stress_suite(self):
+        if str(OPS_DIR) not in sys.path:
+            sys.path.insert(0, str(OPS_DIR))
+        return importlib.import_module("stress_suite")
+
+    def test_socket_reuse_4xx_vs_reset_5xx_and_close_and_dns_cache(self) -> None:
+        stress = self._import_stress_suite()
+
+        class _TestHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/400":
+                    code, body, close = 400, b'{"error":{"code":"bad_request"}}', False
+                elif self.path == "/402":
+                    code, body, close = 402, b'{"error":{"code":"budget_exceeded"}}', False
+                elif self.path == "/429":
+                    code, body, close = 429, b'{"error":{"code":"rate_limit_exceeded"}}', False
+                elif self.path == "/500":
+                    code, body, close = 500, b'{"error":{"code":"internal_error"}}', False
+                elif self.path == "/close":
+                    code, body, close = 200, b'{"ok":true}', True
+                else:
+                    code, body, close = 200, b'{"ok":true}', False
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                if close:
+                    self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        server = _ThreadingHTTPServer(("127.0.0.1", 0), _TestHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        connect_calls = 0
+        getaddrinfo_calls = 0
+        orig_connect = stress._connect_ipv4_socket
+        orig_getaddrinfo = stress.socket.getaddrinfo
+
+        def counted_connect(host: str, p: int, timeout: object):
+            nonlocal connect_calls
+            connect_calls += 1
+            return orig_connect(host, p, timeout)
+
+        def counted_getaddrinfo(*args: object, **kwargs: object):
+            nonlocal getaddrinfo_calls
+            getaddrinfo_calls += 1
+            return orig_getaddrinfo(*args, **kwargs)
+
+        client = stress.StressHttpClient(f"http://127.0.0.1:{port}", timeout_sec=5.0)
+        stress._ADDR_CACHE.clear()
+        stress._connect_ipv4_socket = counted_connect
+        stress.socket.getaddrinfo = counted_getaddrinfo
+        try:
+            for path, expected_status in (
+                ("/200", 200),
+                ("/400", 400),
+                ("/402", 402),
+                ("/429", 429),
+                ("/200", 200),
+            ):
+                m, _ = client.request("GET", path, tag="reuse")
+                self.assertEqual(m.status, expected_status)
+            self.assertEqual(connect_calls, 1, "Clean 4xx responses must reuse pooled keep-alive socket")
+            self.assertEqual(getaddrinfo_calls, 1, "IPv4 getaddrinfo must be cached per (host, port)")
+
+            # 500 must reset connection, so next request opens a second connection
+            m500, _ = client.request("GET", "/500", tag="reset_500")
+            self.assertEqual(m500.status, 500)
+            m200, _ = client.request("GET", "/200", tag="after_500")
+            self.assertEqual(m200.status, 200)
+            self.assertEqual(connect_calls, 2)
+
+            # Connection: close must reset connection, so next request opens a third connection
+            mclose, _ = client.request("GET", "/close", tag="close_hdr")
+            self.assertEqual(mclose.status, 200)
+            m200_2, _ = client.request("GET", "/200", tag="after_close")
+            self.assertEqual(m200_2.status, 200)
+            self.assertEqual(connect_calls, 3)
+            self.assertEqual(getaddrinfo_calls, 1)
+
+            # run_parallel must close worker thread pooled connections cleanly
+            par_metrics, _ = stress.run_parallel(
+                4,
+                list(range(8)),
+                lambda idx, _: client.request("GET", "/200", tag=f"par_{idx}")[0],
+            )
+            self.assertEqual(len(par_metrics), 8)
+            self.assertTrue(all(m.status == 200 for m in par_metrics))
+            caller_tid = threading.get_ident()
+            with stress._POOL_LOCK:
+                stray_tids = [tid for tid in stress._POOLED_CONNS if tid != caller_tid]
+            self.assertEqual(stray_tids, [])
+        finally:
+            client.close_all()
+            stress._connect_ipv4_socket = orig_connect
+            stress.socket.getaddrinfo = orig_getaddrinfo
+            stress._ADDR_CACHE.clear()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_connect_phase_transient_retry_and_summary(self) -> None:
+        import errno as errno_mod
+
+        stress = self._import_stress_suite()
+
+        class _OkHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:  # noqa: N802
+                body = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        server = _ThreadingHTTPServer(("127.0.0.1", 0), _OkHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        orig_connect = stress._connect_ipv4_socket
+        orig_sleep = stress.time.sleep
+        attempts = 0
+        sleeps: list[float] = []
+
+        def flaky_connect(host: str, p: int, timeout: object):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise OSError(errno_mod.EHOSTUNREACH, "No route to host")
+            return orig_connect(host, p, timeout)
+
+        def fake_sleep(sec: float) -> None:
+            sleeps.append(sec)
+
+        client = stress.StressHttpClient(f"http://127.0.0.1:{port}", timeout_sec=5.0)
+        stress._connect_ipv4_socket = flaky_connect
+        stress.time.sleep = fake_sleep
+        try:
+            metric, _ = client.request("GET", "/health", tag="flaky")
+            self.assertEqual(metric.status, 200)
+            self.assertEqual(metric.transport_retries, 1)
+            self.assertEqual(attempts, 2)
+            self.assertEqual(len(sleeps), 1)
+            self.assertGreaterEqual(sleeps[0], 0.03)
+            self.assertLessEqual(sleeps[0], 0.07)
+
+            summary = stress.summarize_metrics([metric], 0.1)
+            self.assertEqual(summary["transport_retries"], 1)
+
+            # Both attempts timing out -> status 0 transport_error with transport_retries=1
+            attempts = 0
+
+            def always_timeout(host: str, p: int, timeout: object):
+                raise TimeoutError("connect timed out")
+
+            client.close_all()
+            stress._connect_ipv4_socket = always_timeout
+            fail_m, _ = client.request("GET", "/health", tag="timeout")
+            self.assertEqual(fail_m.status, 0)
+            self.assertEqual(fail_m.error_code, "transport_error")
+            self.assertEqual(fail_m.transport_retries, 1)
+        finally:
+            client.close_all()
+            stress._connect_ipv4_socket = orig_connect
+            stress.time.sleep = orig_sleep
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_evaluate_strict_and_budget_diagnostic(self) -> None:
+        stress = self._import_stress_suite()
+
+        passing_report = {
+            "modal_requests_total": 0,
+            "scenarios": {
+                "S1": {"error_1102": 0, "statuses": {"200": 10}},
+                "S2": {
+                    "cold_stampede": {"error_1102": 0, "statuses": {"200": 5}},
+                    "cross_tenant_first_pro_cache_status": "MISS",
+                },
+                "S4": {"error_1102": 0, "statuses": {"200": 5}, "ttl_exceeded_plan_max_count": 0},
+                "S5": {
+                    "error_1102": 0,
+                    "statuses": {"200": 10, "429": 5, "402": 3},
+                    "attacker_blocked_429": 5,
+                    "budget_402_count": 3,
+                },
+            },
+        }
+        self.assertEqual(
+            stress.evaluate_strict(passing_report, include_modal=False, budget_requested=True),
+            [],
+        )
+
+        # Modal disallowed by default
+        bad_modal = json.loads(json.dumps(passing_report))
+        bad_modal["modal_requests_total"] = 2
+        self.assertTrue(stress.evaluate_strict(bad_modal, include_modal=False, budget_requested=True))
+        self.assertEqual(stress.evaluate_strict(bad_modal, include_modal=True, budget_requested=True), [])
+
+        # 1102 and Worker 5xx
+        bad_1102 = json.loads(json.dumps(passing_report))
+        bad_1102["scenarios"]["S2"]["cold_stampede"]["error_1102"] = 1
+        bad_1102["scenarios"]["S1"]["statuses"]["502"] = 1
+        errs = stress.evaluate_strict(bad_1102, include_modal=False, budget_requested=True)
+        self.assertEqual(len(errs), 2)
+
+        # S2 cross-tenant cache leak
+        bad_s2 = json.loads(json.dumps(passing_report))
+        bad_s2["scenarios"]["S2"]["cross_tenant_first_pro_cache_status"] = "HIT-L1"
+        self.assertTrue(stress.evaluate_strict(bad_s2, include_modal=False, budget_requested=True))
+
+        # S4 ttl_sec > plan_max_ttl
+        bad_s4 = json.loads(json.dumps(passing_report))
+        bad_s4["scenarios"]["S4"]["ttl_exceeded_plan_max_count"] = 1
+        self.assertTrue(stress.evaluate_strict(bad_s4, include_modal=False, budget_requested=True))
+
+        # S5 attacker 429 == 0 or requested budget 402 == 0
+        bad_s5 = json.loads(json.dumps(passing_report))
+        bad_s5["scenarios"]["S5"]["attacker_blocked_429"] = 0
+        bad_s5["scenarios"]["S5"]["budget_402_count"] = 0
+        errs_s5 = stress.evaluate_strict(bad_s5, include_modal=False, budget_requested=True)
+        self.assertEqual(len(errs_s5), 2)
+        errs_s5_no_budget = stress.evaluate_strict(bad_s5, include_modal=False, budget_requested=False)
+        self.assertEqual(len(errs_s5_no_budget), 1)
+
+        # run_s5 budget_diagnostic when budget_key is requested and server returns 200 instead of 402
+        class _BudgetMockHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:  # noqa: N802
+                body = b'{"data":[]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                if length > 0:
+                    self.rfile.read(length)
+                auth = self.headers.get("Authorization", "")
+                if "attacker" in auth:
+                    code, body = 429, b'{"error":{"code":"rate_limit_exceeded"}}'
+                else:
+                    code, body = 200, b'{"choices":[{"message":{"content":"ok"}}]}'
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        server = _ThreadingHTTPServer(("127.0.0.1", 0), _BudgetMockHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        client = stress.StressHttpClient(f"http://127.0.0.1:{port}", timeout_sec=5.0)
+        try:
+            s5_summary = stress.run_s5(
+                client,
+                attacker_key="attacker-k",
+                budget_key="budget-k",
+                good_key_1="good1-k",
+                good_key_2="good2-k",
+                scale=0.05,
+                secrets=[],
+            )
+            self.assertTrue(s5_summary["budget_requested"])
+            self.assertEqual(s5_summary["budget_402_count"], 0)
+            self.assertIn("200", s5_summary["budget_statuses"])
+            self.assertIn("budget_diagnostic", s5_summary)
+        finally:
+            client.close_all()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ const L0_MAX_BYTES = 4_194_304; // 4 MiB (< 3.2% of 128 MiB Worker isolate RAM)
 const L0_TTL_MS = 60_000;
 
 const SINGLEFLIGHT_MAX_ENTRIES = 128;
-const SINGLEFLIGHT_WAIT_TIMEOUT_MS = 12_000;
+const SINGLEFLIGHT_WAIT_TIMEOUT_MS = 16_000;
 
 interface SingleflightSlot {
   promise: Promise<CachedCompletionPayload | null>;
@@ -42,10 +42,27 @@ const singleflightByDb = new WeakMap<
   Map<string, SingleflightSlot>
 >();
 
+let purgeEpochByDb = new WeakMap<D1Database, number>();
+
+export function getCachePurgeEpoch(db: D1Database | undefined): number {
+  if (!db) {
+    return 0;
+  }
+  return purgeEpochByDb.get(db) ?? 0;
+}
+
+function bumpPurgeEpoch(db: D1Database | undefined): void {
+  if (!db) {
+    return;
+  }
+  purgeEpochByDb.set(db, (purgeEpochByDb.get(db) ?? 0) + 1);
+}
+
 export interface L0CacheEntry {
   payload: CachedCompletionPayload;
   jsonBytes: Uint8Array;
   sseBytes?: Uint8Array;
+  outputPreview?: string | null;
   cachedAtMs: number;
 }
 
@@ -80,6 +97,7 @@ export function clearL0CacheForDb(db: D1Database | undefined): void {
   if (!db) {
     return;
   }
+  bumpPurgeEpoch(db);
   l0CacheByDb.delete(db);
   const sfStore = singleflightByDb.get(db);
   if (sfStore) {
@@ -112,6 +130,7 @@ export function invalidateL0Cache(
     clearL0CacheForDb(db);
     return;
   }
+  bumpPurgeEpoch(db);
   const sfStore = singleflightByDb.get(db);
   if (sfStore && sfStore.size > 0) {
     const keySet = cacheKeys && cacheKeys.length > 0 ? new Set(cacheKeys) : null;
@@ -260,12 +279,15 @@ export function acquireSingleflightSlot(
   }
   const mapKey = l0EntryKey(tenantId, cacheKey);
   const existing = store.get(mapKey);
-  if (existing && nowMs - existing.startedAtMs < SINGLEFLIGHT_WAIT_TIMEOUT_MS) {
+  const remainingWaitMs = existing
+    ? SINGLEFLIGHT_WAIT_TIMEOUT_MS - (nowMs - existing.startedAtMs)
+    : 0;
+  if (existing && remainingWaitMs > 0) {
     let waitTimer: ReturnType<typeof setTimeout> | undefined;
     const boundedPromise = Promise.race<CachedCompletionPayload | null>([
       existing.promise,
       new Promise<null>((resolve) => {
-        waitTimer = setTimeout(() => resolve(null), SINGLEFLIGHT_WAIT_TIMEOUT_MS);
+        waitTimer = setTimeout(() => resolve(null), remainingWaitMs);
       }),
     ]).finally(() => {
       if (waitTimer !== undefined) {
@@ -797,6 +819,13 @@ export async function lookupExactCacheBatch(
   if (orderedKeys.length === 0) {
     return null;
   }
+  for (const key of orderedKeys) {
+    const l0Hit = lookupL0Cache(env.DB, key, tenantId, nowSec);
+    if (l0Hit) {
+      await recordCacheHit(env, l0Hit.payload.cacheKey, tenantId, ctx);
+      return l0Hit.payload;
+    }
+  }
   if (orderedKeys.length === 1) {
     return lookupExactCache(env, orderedKeys[0], tenantId, nowSec, ctx);
   }
@@ -860,23 +889,31 @@ export async function lookupExactCacheBatch(
   return null;
 }
 
+export interface PreparedExactCacheWrite {
+  payload: CachedCompletionPayload;
+  jsonBytes: Uint8Array;
+  nowSec: number;
+  effectiveTtlSec: number;
+  startedPurgeEpoch?: number;
+}
+
 /**
- * Validates payload size (`<= 32 KB`), JSON well-formedness, and optional
- * `json_schema` conformance before writing an L1 cache entry to D1 and Upstash.
+ * Synchronously validates payload size (`<= 32 KB`), JSON well-formedness,
+ * decision feedback flags, and optional `json_schema` conformance, producing a
+ * ready-to-cache L0/Singleflight payload without waiting on D1/Upstash network I/O.
  */
-export async function storeExactCache(
-  env: Env,
+export function prepareExactCacheWrite(
   entry: StoreExactCacheInput,
-): Promise<boolean> {
+): PreparedExactCacheWrite | null {
   if (typeof entry.responseJson !== "string" || entry.responseJson.length === 0) {
-    return false;
+    return null;
   }
   const byteLength =
     typeof entry.byteLength === "number" && Number.isFinite(entry.byteLength)
       ? entry.byteLength
       : utf8ByteLength(entry.responseJson);
   if (byteLength > MAX_CACHE_RESPONSE_BYTES) {
-    return false;
+    return null;
   }
 
   let parsedResponse: unknown = entry.parsedResponse;
@@ -884,7 +921,7 @@ export async function storeExactCache(
     try {
       parsedResponse = JSON.parse(entry.responseJson);
     } catch {
-      return false;
+      return null;
     }
   }
   if (
@@ -893,7 +930,7 @@ export async function storeExactCache(
     (!Array.isArray(parsedResponse.choices) &&
       !isPlainObject(parsedResponse.answers))
   ) {
-    return false;
+    return null;
   }
 
   if (
@@ -901,15 +938,19 @@ export async function storeExactCache(
     isPlainObject(parsedResponse.answers)
   ) {
     const promptFeedback = parsedResponse.prompt_feedback;
-    if (
-      isPlainObject(promptFeedback) &&
-      typeof promptFeedback.block_reason === "string" &&
-      promptFeedback.block_reason.trim().length > 0
-    ) {
-      return false;
+    if (isPlainObject(promptFeedback)) {
+      const reason =
+        typeof promptFeedback.block_reason === "string"
+          ? promptFeedback.block_reason
+          : typeof promptFeedback.blockReason === "string"
+            ? promptFeedback.blockReason
+            : "";
+      if (reason.trim().length > 0) {
+        return null;
+      }
     }
     if (Object.keys(parsedResponse.answers).length === 0) {
-      return false;
+      return null;
     }
   }
 
@@ -919,17 +960,17 @@ export async function storeExactCache(
     if (Array.isArray(parsedResponse.choices)) {
       const content = extractAssistantContent(parsedResponse);
       if (content === null) {
-        return false;
+        return null;
       }
       try {
         targetForValidation = JSON.parse(content);
       } catch {
-        return false;
+        return null;
       }
     }
     const validation = validateJsonAgainstSchema(targetForValidation, schema);
     if (!validation.valid) {
-      return false;
+      return null;
     }
   }
 
@@ -963,7 +1004,31 @@ export async function storeExactCache(
     completionTokens,
     expiresAt,
   };
+  const jsonBytes = entry.prebuiltJsonBytes ?? TEXT_ENCODER.encode(entry.responseJson);
+  return {
+    payload,
+    jsonBytes,
+    nowSec,
+    effectiveTtlSec,
+    startedPurgeEpoch: entry.startedPurgeEpoch,
+  };
+}
 
+/**
+ * Persists a pre-validated cache write to D1 (`exact_cache`) and Upstash (if configured),
+ * aborting safely if a cache purge occurred after the upstream call started.
+ */
+export async function persistPreparedExactCache(
+  env: Env,
+  prepared: PreparedExactCacheWrite,
+): Promise<boolean> {
+  if (
+    prepared.startedPurgeEpoch !== undefined &&
+    getCachePurgeEpoch(env.DB) !== prepared.startedPurgeEpoch
+  ) {
+    return false;
+  }
+  const { payload, nowSec, effectiveTtlSec } = prepared;
   const d1Write = env.DB.prepare(
     `INSERT INTO exact_cache (
        cache_key, tenant_id, vector_id, model_used, provider,
@@ -981,16 +1046,16 @@ export async function storeExactCache(
        expires_at = excluded.expires_at`,
   )
     .bind(
-      entry.cacheKey,
-      entry.tenantId,
-      vectorId,
-      entry.modelUsed,
-      entry.provider,
-      entry.responseJson,
-      promptTokens,
-      completionTokens,
+      payload.cacheKey,
+      payload.tenantId,
+      payload.vectorId,
+      payload.modelUsed,
+      payload.provider,
+      payload.responseJson,
+      payload.promptTokens,
+      payload.completionTokens,
       nowSec,
-      expiresAt,
+      payload.expiresAt,
     )
     .run();
 
@@ -999,9 +1064,28 @@ export async function storeExactCache(
     storeUpstashCache(env, payload, effectiveTtlSec),
   ]);
 
-  setL0Cache(env.DB, payload);
-
+  if (
+    prepared.startedPurgeEpoch === undefined ||
+    getCachePurgeEpoch(env.DB) === prepared.startedPurgeEpoch
+  ) {
+    setL0Cache(env.DB, payload, Date.now(), prepared.jsonBytes);
+  }
   return true;
+}
+
+/**
+ * Validates payload size (`<= 32 KB`), JSON well-formedness, and optional
+ * `json_schema` conformance before writing an L1 cache entry to D1 and Upstash.
+ */
+export async function storeExactCache(
+  env: Env,
+  entry: StoreExactCacheInput,
+): Promise<boolean> {
+  const prepared = prepareExactCacheWrite(entry);
+  if (!prepared) {
+    return false;
+  }
+  return persistPreparedExactCache(env, prepared);
 }
 
 function synthesizeCacheHitSse(

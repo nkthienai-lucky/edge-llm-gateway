@@ -85,17 +85,17 @@
       "id": 102,
       "targets": [
         {
-          "expr": "sum(rate(gw_requests_total{http_status_code=~\"2..\"}[5m])) / clamp_min(sum(rate(gw_requests_total[5m])), 1e-9)",
+          "expr": "sum(rate(gw_requests_total{http_status_code=~\"2..\"}[5m])) / clamp_min(sum(rate(gw_requests_total[5m])), 1e-9) or (0 * sum(rate(gw_requests_total[5m])))",
           "legendFormat": "2xx %",
           "refId": "A"
         },
         {
-          "expr": "sum(rate(gw_requests_total{http_status_code=\"429\"}[5m])) / clamp_min(sum(rate(gw_requests_total[5m])), 1e-9)",
+          "expr": "sum(rate(gw_requests_total{http_status_code=\"429\"}[5m])) / clamp_min(sum(rate(gw_requests_total[5m])), 1e-9) or (0 * sum(rate(gw_requests_total[5m])))",
           "legendFormat": "429 %",
           "refId": "B"
         },
         {
-          "expr": "sum(rate(gw_requests_total{http_status_code=~\"5..\"}[5m])) / clamp_min(sum(rate(gw_requests_total[5m])), 1e-9)",
+          "expr": "sum(rate(gw_requests_total{http_status_code=~\"5..\"}[5m])) / clamp_min(sum(rate(gw_requests_total[5m])), 1e-9) or (0 * sum(rate(gw_requests_total[5m])))",
           "legendFormat": "5xx Error % (alert > 2%)",
           "refId": "C"
         }

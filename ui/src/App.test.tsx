@@ -475,7 +475,9 @@ describe("Edge LLM Gateway Admin Console", () => {
     expect(headersFile).toContain("X-Frame-Options: DENY");
     expect(headersFile).toContain("X-Content-Type-Options: nosniff");
     expect(headersFile).toContain("Referrer-Policy: no-referrer");
-    expect(headersFile).toContain("Content-Security-Policy: frame-ancestors 'none'");
+    expect(headersFile).toContain("Content-Security-Policy:");
+    expect(headersFile).toContain("default-src 'self'");
+    expect(headersFile).toContain("frame-ancestors 'none'");
 
     const indexHtml = readFileSync(resolve(__dirname, "../index.html"), "utf8");
     expect(indexHtml).toContain("base-uri 'self'");

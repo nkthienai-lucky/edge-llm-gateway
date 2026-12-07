@@ -20,13 +20,19 @@ let promptCacheByDb = new WeakMap<
   D1Database,
   Map<string, { value: ResolvedPrompt; expiresAt: number }>
 >();
+let promptInFlightByDb = new WeakMap<
+  D1Database,
+  Map<string, Promise<ResolvedPrompt>>
+>();
 
 export function clearPromptCache(db?: D1Database): void {
   if (db) {
     promptCacheByDb.delete(db);
+    promptInFlightByDb.delete(db);
     return;
   }
   promptCacheByDb = new WeakMap();
+  promptInFlightByDb = new WeakMap();
 }
 
 export function clearPromptCacheForTest(): void {
@@ -242,22 +248,58 @@ export async function loadPromptBySpec(
 ): Promise<ResolvedPrompt> {
   const parsed = parsePromptSpec(spec);
   const nowMs = Date.now();
+  const cacheKey =
+    parsed.version !== null ? `${parsed.slug}@v${parsed.version}` : parsed.slug;
 
-  if (parsed.version !== null) {
-    const cacheKey = `${parsed.slug}@v${parsed.version}`;
-    const cached = getCachedPrompt(db, cacheKey, nowMs);
-    if (cached) {
-      return cached;
+  const cached = getCachedPrompt(db, cacheKey, nowMs);
+  if (cached) {
+    return cached;
+  }
+
+  let inFlightMap = promptInFlightByDb.get(db);
+  if (!inFlightMap) {
+    inFlightMap = new Map<string, Promise<ResolvedPrompt>>();
+    promptInFlightByDb.set(db, inFlightMap);
+  }
+  const existingInFlight = inFlightMap.get(cacheKey);
+  if (existingInFlight) {
+    return await existingInFlight;
+  }
+
+  const loadPromise = (async (): Promise<ResolvedPrompt> => {
+    if (parsed.version !== null) {
+      const row = await db
+        .prepare(
+          `SELECT id, slug, version, system_template, json_schema, default_route, is_active, created_at
+           FROM prompts
+           WHERE slug = ?1 AND version = ?2 AND is_active = 1
+           LIMIT 1`,
+        )
+        .bind(parsed.slug, parsed.version)
+        .first<PromptRow>();
+
+      if (!row) {
+        throw new GatewayError(
+          404,
+          "not_found",
+          `Active prompt '${spec.trim()}' was not found.`,
+        );
+      }
+
+      const resolved = await buildEnrichedPrompt(row);
+      setCachedPrompt(db, cacheKey, resolved, Date.now());
+      return resolved;
     }
 
     const row = await db
       .prepare(
         `SELECT id, slug, version, system_template, json_schema, default_route, is_active, created_at
          FROM prompts
-         WHERE slug = ?1 AND version = ?2 AND is_active = 1
+         WHERE slug = ?1 AND is_active = 1
+         ORDER BY version DESC
          LIMIT 1`,
       )
-      .bind(parsed.slug, parsed.version)
+      .bind(parsed.slug)
       .first<PromptRow>();
 
     if (!row) {
@@ -269,38 +311,18 @@ export async function loadPromptBySpec(
     }
 
     const resolved = await buildEnrichedPrompt(row);
-    setCachedPrompt(db, cacheKey, resolved, nowMs);
+    const loadedAtMs = Date.now();
+    setCachedPrompt(db, parsed.slug, resolved, loadedAtMs);
+    setCachedPrompt(db, resolved.promptRef, resolved, loadedAtMs);
     return resolved;
+  })();
+
+  inFlightMap.set(cacheKey, loadPromise);
+  try {
+    return await loadPromise;
+  } finally {
+    inFlightMap.delete(cacheKey);
   }
-
-  const cachedLatest = getCachedPrompt(db, parsed.slug, nowMs);
-  if (cachedLatest) {
-    return cachedLatest;
-  }
-
-  const row = await db
-    .prepare(
-      `SELECT id, slug, version, system_template, json_schema, default_route, is_active, created_at
-       FROM prompts
-       WHERE slug = ?1 AND is_active = 1
-       ORDER BY version DESC
-       LIMIT 1`,
-    )
-    .bind(parsed.slug)
-    .first<PromptRow>();
-
-  if (!row) {
-    throw new GatewayError(
-      404,
-      "not_found",
-      `Active prompt '${spec.trim()}' was not found.`,
-    );
-  }
-
-  const resolved = await buildEnrichedPrompt(row);
-  setCachedPrompt(db, parsed.slug, resolved, nowMs);
-  setCachedPrompt(db, resolved.promptRef, resolved, nowMs);
-  return resolved;
 }
 
 /**
@@ -330,7 +352,8 @@ export async function listPromptRecords(
   const sql = `SELECT id, slug, version, system_template, json_schema, default_route, is_active, created_at
     FROM prompts
     ${whereClause}
-    ORDER BY slug ASC, version DESC`;
+    ORDER BY slug ASC, version DESC
+    LIMIT 500`;
 
   const result = await db
     .prepare(sql)
@@ -411,7 +434,7 @@ export function applyPromptToBody(
       type: "json_schema",
       json_schema: {
         name: prompt.slug.replace(/[^a-zA-Z0-9_-]/g, "_"),
-        strict: true,
+        strict: prompt.strictSchemaCompatible ?? true,
         schema: prompt.jsonSchema,
       },
     };

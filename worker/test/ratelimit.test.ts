@@ -387,12 +387,19 @@ describe("Task 3: Atomic D1 Rate Limiting (rpm, rpd, tpm, daily_budget_usd)", ()
     const batchSpy = vi.spyOn(env.DB, "batch");
     const prepareSpy = vi.spyOn(env.DB, "prepare");
 
-    // 3 allowed calls: each with preloadedSnapshot issues 1 db.batch call (no separate .first() round-trips)
+    // 3 allowed calls: each with preloadedSnapshot issues 1 db.batch call (0 separate pre-SELECT calls)
     for (let i = 0; i < 3; i++) {
       await checkAndIncrementRateLimit(env.DB, auth, 10, nowSec, preloadedSnapshot);
     }
     expect(batchSpy).toHaveBeenCalledTimes(3);
-    expect(prepareSpy.mock.calls.filter((c) => String(c[0]).includes("FROM rate_limit_windows"))).toHaveLength(0);
+    const selectCostTpmCalls = prepareSpy.mock.calls.filter((c) => {
+      const sql = String(c[0]);
+      return (
+        sql.includes("window_type = 'tpm'") ||
+        sql.includes("window_type = 'cost'")
+      );
+    });
+    expect(selectCostTpmCalls).toHaveLength(0);
 
     // 4th call hits RPM limit in D1 (no preloaded currentRpm): rejected 429 must NOT touch RPD!
     await expect(
@@ -439,5 +446,72 @@ describe("Task 3: Atomic D1 Rate Limiting (rpm, rpd, tpm, daily_budget_usd)", ()
       code: "rate_limit_exceeded",
       retryAfterSec: Math.floor(Date.parse("2026-12-04T00:00:00Z") / 1000) - nowSec,
     });
+  });
+
+  it("9. Cycle 5: concurrent RPD-429 burst never burns RPM quota and bounds nesting depth", async () => {
+    const nowSec = Math.floor(Date.parse("2026-12-03T17:15:20Z") / 1000);
+    const minuteBucket = Math.floor(nowSec / 60);
+    const rpdBurstAuth = makeAuth({
+      apiKeyId: "key_cycle5_rpd_burst",
+      tenantId: "ten_cycle5_rpd_burst",
+      rpmLimit: 10,
+      rpdLimit: 3,
+      tpmLimit: 0,
+      dailyBudgetUsd: 0,
+    });
+    const staleSnap = {
+      minuteBucket,
+      utcDay: "20261203",
+      currentRpm: 0,
+      currentRpd: 0,
+      currentTpm: 0,
+      windowMicroUsd: 0,
+    };
+
+    const outcomes = await Promise.allSettled(
+      Array.from({ length: 12 }, () =>
+        checkAndIncrementRateLimit(env.DB, rpdBurstAuth, 10, nowSec, staleSnap),
+      ),
+    );
+    const okCount = outcomes.filter((o) => o.status === "fulfilled").length;
+    const rejCount = outcomes.filter((o) => o.status === "rejected").length;
+    expect(okCount).toBe(3);
+    expect(rejCount).toBe(9);
+
+    for (const o of outcomes) {
+      if (o.status === "rejected") {
+        expect(o.reason).toMatchObject({
+          status: 429,
+          code: "rate_limit_exceeded",
+          retryAfterSec: Math.floor(Date.parse("2026-12-04T00:00:00Z") / 1000) - nowSec,
+        });
+      }
+    }
+
+    const rpmAfter = await env.DB.prepare(
+      "SELECT count FROM rate_limit_windows WHERE scope_key = ?1 AND window_type = 'rpm'",
+    )
+      .bind(`rpm:key_cycle5_rpd_burst:${minuteBucket}`)
+      .first<{ count: number }>();
+    const rpdAfter = await env.DB.prepare(
+      "SELECT count FROM rate_limit_windows WHERE scope_key = ?1 AND window_type = 'rpd'",
+    )
+      .bind("rpd:key_cycle5_rpd_burst:20261203")
+      .first<{ count: number }>();
+    expect(rpmAfter?.count).toBe(3);
+    expect(rpdAfter?.count).toBe(3);
+
+    // Deeply nested JSON (>32 levels) throws 400 invalid_request instead of RangeError
+    let deep: unknown = 1;
+    for (let i = 0; i < 45; i++) {
+      deep = [deep];
+    }
+    expect(() => estimateInputTokens(deep)).toThrowError(GatewayError);
+    try {
+      estimateInputTokens(deep);
+    } catch (err) {
+      expect((err as GatewayError).status).toBe(400);
+      expect((err as GatewayError).code).toBe("invalid_request");
+    }
   });
 });

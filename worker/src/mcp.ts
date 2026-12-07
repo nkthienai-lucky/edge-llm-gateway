@@ -1118,6 +1118,14 @@ export async function handleMcpRequest(
       return jsonRpcResult(safeId, { tools: MCP_TOOLS });
 
     case "prompts/list": {
+      const rlNowSec = Math.floor(Date.now() / 1000);
+      await checkAndIncrementRateLimit(
+        env.DB,
+        auth,
+        0,
+        rlNowSec,
+        prefetchedRateLimit,
+      );
       const items = await listActivePrompts(env.DB);
       return jsonRpcResult(safeId, {
         prompts: items.map((p) => ({
@@ -1133,8 +1141,17 @@ export async function handleMcpRequest(
       });
     }
 
-    case "prompts/get":
+    case "prompts/get": {
+      const rlNowSec = Math.floor(Date.now() / 1000);
+      await checkAndIncrementRateLimit(
+        env.DB,
+        auth,
+        0,
+        rlNowSec,
+        prefetchedRateLimit,
+      );
       return await handlePromptsGet(safeId, rawBody.params, env);
+    }
 
     case "tools/call":
       return await handleToolsCall(

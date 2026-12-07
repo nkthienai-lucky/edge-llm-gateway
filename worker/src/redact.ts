@@ -1,6 +1,6 @@
 const MAX_REDACT_DEPTH = 32;
 
-const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=:-]{6,}(?=\s|$|["'\\,;\)\}\]>])/gi;
+const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=:-]{6,}/gi;
 const BEARER_CHECK_RE = /bearer/i;
 const PREFIX_UNDERSCORE_KEY_RE = /\b(?:gw_live|gsk|sk|pk|gem|mis|pxy)_[A-Za-z0-9_-]{6,}/g;
 const LF_KEY_RE = /\b(?:sk|pk)-lf-[A-Za-z0-9_-]{6,}/g;
@@ -13,7 +13,8 @@ const CSK_KEY_RE = /\bcsk-[A-Za-z0-9_-]{8,}/g;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9._-]{8,}/g;
 
 const HAS_DIGIT_RE = /\d/;
-const EMAIL_RE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+const EMAIL_RE =
+  /(?<![a-zA-Z0-9._%+-])[a-zA-Z0-9._%+-]+@(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}/g;
 const VN_MOBILE_RE =
   /(?<!\w)(?:\+?84|\(\+84\)|0)[-\s.]?[35789](?:\d{8}|\d{2}[.\s-]\d{3}[.\s-]\d{3}|\d[.\s-]\d{3}[.\s-]\d{4})\b/g;
 const VN_LANDLINE_RE =
@@ -37,6 +38,7 @@ export function redactSecrets(text: string): string {
     ((text.indexOf("B") !== -1 || text.indexOf("b") !== -1) &&
       BEARER_CHECK_RE.test(text));
   const hasUnderscoreKey =
+    text.indexOf("gsk_") !== -1 ||
     text.indexOf("sk_") !== -1 ||
     text.indexOf("pk_") !== -1 ||
     text.indexOf("gw_live_") !== -1 ||
@@ -150,9 +152,18 @@ export function redactPiiJsonValue(value: unknown, depth = 0): unknown {
     return value.map((item) => redactPiiJsonValue(item, depth + 1));
   }
   if (typeof value === "object" && value !== null) {
-    const out: Record<string, unknown> = {};
+    const out: Record<string, unknown> = Object.create(null) as Record<
+      string,
+      unknown
+    >;
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = redactPiiJsonValue(v, depth + 1);
+      const safeKey = redactPiiText(k);
+      Object.defineProperty(out, safeKey, {
+        value: redactPiiJsonValue(v, depth + 1),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out;
   }

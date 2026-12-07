@@ -185,18 +185,6 @@ async function embedSemanticQuery(
     return primaryVec;
   }
 
-  if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
-    return null;
-  }
-
-  if (primaryModel !== FALLBACK_EMBEDDING_MODEL) {
-    return await runSingleEmbedding(
-      env.AI,
-      FALLBACK_EMBEDDING_MODEL,
-      queryText,
-    );
-  }
-
   return null;
 }
 

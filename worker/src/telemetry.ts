@@ -57,6 +57,7 @@ export interface TelemetryRecord {
   inputPreviewPreScrubbed?: boolean;
   outputPreviewPreScrubbed?: boolean;
   semanticTopScore?: number | null;
+  chargeTokensAndCost?: boolean;
   extraDbStatements?: D1PreparedStatement[];
 }
 
@@ -200,6 +201,8 @@ export async function writeTelemetryNow(
   let successProvider: ProviderId | null = null;
 
   if (record.ok && record.provider !== "none" && record.provider !== "cache") {
+    const refreshModalWarm =
+      record.routeMode === "auto:distilled" || record.routeMode === "explicit";
     successOutcomeStmtIdx = dbStatements.length;
     successProvider = record.provider;
     dbStatements.push(
@@ -209,15 +212,18 @@ export async function writeTelemetryNow(
         record.ttftMs,
         record.createdAtSec,
         totalTokens,
+        refreshModalWarm,
       ),
     );
-    if (record.provider === "modal-vllm") {
+    if (record.provider === "modal-vllm" && refreshModalWarm) {
       markModalWarmInIsolate(env);
     }
   }
 
+  const shouldChargeTokensAndCost = Boolean(record.ok || record.chargeTokensAndCost);
+
   if (
-    record.ok &&
+    shouldChargeTokensAndCost &&
     totalTokens > 0 &&
     record.provider !== "cache" &&
     record.provider !== "none"
@@ -234,7 +240,7 @@ export async function writeTelemetryNow(
   }
 
   if (
-    record.ok &&
+    shouldChargeTokensAndCost &&
     record.estimatedCostUsd > 0 &&
     record.provider !== "cache" &&
     record.provider !== "none"

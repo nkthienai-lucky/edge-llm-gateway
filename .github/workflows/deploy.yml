@@ -317,23 +317,50 @@ jobs:
           npx --no-install wrangler d1 migrations apply DB --remote --env production --force
           npx --no-install wrangler deploy --env production
 
-      - name: Verify production /health returns 200
+      - name: Verify production /health and /admin/overview return 200
         env:
           PRODUCTION_GATEWAY_URL: ${{ vars.PRODUCTION_GATEWAY_URL }}
+          PRODUCTION_ADMIN_TOKEN: ${{ secrets.PRODUCTION_ADMIN_TOKEN || secrets.ADMIN_TOKEN }}
         run: |
           set -euo pipefail
-          if [ -z "${PRODUCTION_GATEWAY_URL:-}" ]; then
-            echo "::error::PRODUCTION_GATEWAY_URL must be configured in the 'production' environment."
+          if [ -z "${PRODUCTION_GATEWAY_URL:-}" ] || [ -z "${PRODUCTION_ADMIN_TOKEN:-}" ]; then
+            echo "::error::PRODUCTION_GATEWAY_URL and PRODUCTION_ADMIN_TOKEN (or ADMIN_TOKEN) must be configured in the 'production' environment."
             exit 1
           fi
-          status=$(curl -sS -o /tmp/prod-health.json -w '%{http_code}' --retry 3 --retry-delay 2 "${PRODUCTION_GATEWAY_URL%/}/health")
-          test "$status" = "200"
+          trap 'rm -f /tmp/prod-health.json /tmp/prod-overview.json' EXIT
+
+          health_status=$(curl -sS -o /tmp/prod-health.json -w '%{http_code}' --retry 3 --retry-delay 2 "${PRODUCTION_GATEWAY_URL%/}/health")
+          if [ "$health_status" != "200" ]; then
+            echo "::error::Production /health returned HTTP ${health_status}"
+            exit 1
+          fi
+
+          overview_status=$(curl -sS -o /tmp/prod-overview.json -w '%{http_code}' --retry 3 --retry-delay 2 \
+            -H "Authorization: Bearer ${PRODUCTION_ADMIN_TOKEN}" \
+            "${PRODUCTION_GATEWAY_URL%/}/admin/overview")
+          if [ "$overview_status" != "200" ]; then
+            echo "::error::Production /admin/overview returned HTTP ${overview_status} (check Worker secrets ADMIN_TOKEN/KEY_PEPPER and D1 schema)"
+            exit 1
+          fi
+
           python3 - <<'PY'
           import json, sys
           with open("/tmp/prod-health.json", encoding="utf-8") as fh:
-              data = json.load(fh)
-          if data.get("status") != "ok":
-              print(f"::error::Production /health returned unexpected payload: {data}", file=sys.stderr)
+              health = json.load(fh)
+          if health.get("status") != "ok":
+              print(f"::error::Production /health returned unexpected payload: {health}", file=sys.stderr)
               sys.exit(1)
-          print(json.dumps(data))
+
+          with open("/tmp/prod-overview.json", encoding="utf-8") as fh:
+              overview = json.load(fh)
+          if not isinstance(overview, dict) or not isinstance(overview.get("providers"), list) or "total_requests" not in overview:
+              print(f"::error::Production /admin/overview returned unexpected payload: {overview}", file=sys.stderr)
+              sys.exit(1)
+
+          print(json.dumps({
+              "health": health,
+              "overview_window_hours": overview.get("window_hours"),
+              "overview_total_requests": overview.get("total_requests"),
+              "overview_provider_count": len(overview.get("providers", [])),
+          }))
           PY

@@ -241,8 +241,9 @@ fn scrub_pii_redacts_ipv4_cmnd_extended_vn_phones_and_langfuse_public_keys() {
     }
 
     assert_eq!(scrubbed.matches("[REDACTED_IP]").count(), 2);
-    assert_eq!(scrubbed.matches("[REDACTED_NUM]").count(), 2);
-    assert_eq!(scrubbed.matches("[REDACTED_PHONE]").count(), 7);
+    // 123456789 -> [REDACTED_NUM]; 024123456 matches VN_PLAIN_PHONE_RE (0\d{8,10}) -> [REDACTED_PHONE]
+    assert_eq!(scrubbed.matches("[REDACTED_NUM]").count(), 1);
+    assert_eq!(scrubbed.matches("[REDACTED_PHONE]").count(), 8);
     assert_eq!(scrubbed.matches("[REDACTED_API_KEY]").count(), 1);
 
     // Version numbers and Vietnamese prices remain untouched

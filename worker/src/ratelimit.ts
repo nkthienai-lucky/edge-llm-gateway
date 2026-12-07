@@ -6,6 +6,7 @@ const CHARS_PER_TOKEN_ESTIMATE = 3.2;
 const SECONDS_PER_MINUTE = 60;
 const SECONDS_PER_DAY = 86400;
 const RPD_EXPIRY_GRACE_SECONDS = 3600;
+const MAX_TOKEN_ESTIMATE_DEPTH = 32;
 const NEEDS_JSON_ESCAPE_RE = /["\\\x00-\x1f]/;
 const CIRCULAR_OR_UNSERIALIZABLE = new Error("unserializable");
 
@@ -78,23 +79,28 @@ function getWindowContext(
   };
 }
 
-function buildAtomicCounterIncrement(
+function buildAtomicRpmIncrementGuardedByRpd(
   db: D1Database,
-  scopeKey: string,
-  windowType: "rpm" | "rpd",
-  expiresAt: number,
-  limit: number,
+  rpmScopeKey: string,
+  rpmExpiresAt: number,
+  rpmLimit: number,
+  rpdScopeKey: string,
+  rpdLimit: number,
 ): D1PreparedStatement {
   return db
     .prepare(
       `INSERT INTO rate_limit_windows (scope_key, window_type, count, expires_at)
-       VALUES (?1, ?2, 1, ?3)
+       SELECT ?1, 'rpm', 1, ?2
+       WHERE COALESCE(
+         (SELECT count FROM rate_limit_windows WHERE scope_key = ?4 AND window_type = 'rpd' LIMIT 1),
+         0
+       ) < ?5
        ON CONFLICT(scope_key, window_type) DO UPDATE SET
-         count = count + 1
-       WHERE rate_limit_windows.count < ?4
+         count = rate_limit_windows.count + 1
+       WHERE rate_limit_windows.count < ?3
        RETURNING count`,
     )
-    .bind(scopeKey, windowType, expiresAt, limit);
+    .bind(rpmScopeKey, rpmExpiresAt, rpmLimit, rpdScopeKey, rpdLimit);
 }
 
 /**
@@ -135,7 +141,15 @@ function estimateJsonStringLength(str: string): number {
 function estimateSerializedJsonLength(
   val: unknown,
   seen: Set<object>,
+  depth = 0,
 ): number {
+  if (depth > MAX_TOKEN_ESTIMATE_DEPTH) {
+    throw new GatewayError(
+      400,
+      "invalid_request",
+      "Request JSON nesting depth exceeds maximum allowed limit.",
+    );
+  }
   if (val === null) {
     return 4;
   }
@@ -173,7 +187,7 @@ function estimateSerializedJsonLength(
           ) {
             len += 4;
           } else {
-            len += estimateSerializedJsonLength(item, seen);
+            len += estimateSerializedJsonLength(item, seen, depth + 1);
           }
         }
       } else {
@@ -194,7 +208,7 @@ function estimateSerializedJsonLength(
             len += 1;
           }
           first = false;
-          len += estimateJsonStringLength(k) + 1 + estimateSerializedJsonLength(prop, seen);
+          len += estimateJsonStringLength(k) + 1 + estimateSerializedJsonLength(prop, seen, depth + 1);
         }
       }
       seen.delete(obj);
@@ -222,7 +236,10 @@ export function estimateInputTokens(body: unknown): number {
   let serializedLen: number;
   try {
     serializedLen = estimateSerializedJsonLength(body, new Set<object>());
-  } catch {
+  } catch (err) {
+    if (err instanceof GatewayError) {
+      throw err;
+    }
     return 0;
   }
 
@@ -318,6 +335,9 @@ export function estimateRequestCostUsd(
     case "custom-openai":
     case "proxyllm":
       [inputPer1M, outputPer1M] = [0.2, 0.6];
+      break;
+    case "paid-overflow":
+      [inputPer1M, outputPer1M] = [3.0, 15.0];
       break;
     default:
       [inputPer1M, outputPer1M] = [0.15, 0.45];
@@ -483,15 +503,17 @@ export async function checkAndIncrementRateLimit(
     );
   }
 
-  // Enforce RPM before touching RPD in a single D1 batch round-trip so 429
-  // RPM bursts never burn daily RPD (`changes() > 0` gates RPD on RPM commit).
-  const [rpmBatchRes, rpdBatchRes] = await db.batch([
-    buildAtomicCounterIncrement(
+  // Enforce RPM (gated on RPD headroom inside SQLite) and conditional RPD in
+  // 1 D1 batch round-trip so neither RPM 429 bursts burn RPD nor concurrent RPD
+  // 429 bursts burn RPM, while Stmt 3 reads RPD count for exact Retry-After.
+  const [rpmBatchRes, rpdBatchRes, rpdReadRes] = await db.batch([
+    buildAtomicRpmIncrementGuardedByRpd(
       db,
       win.minuteScopeRpm,
-      "rpm",
       win.minuteExpiresAt,
       auth.rpmLimit,
+      win.dayScopeRpd,
+      auth.rpdLimit,
     ),
     buildConditionalRpdIncrement(
       db,
@@ -499,10 +521,29 @@ export async function checkAndIncrementRateLimit(
       win.rpdExpiresAt,
       auth.rpdLimit,
     ),
+    db
+      .prepare(
+        `SELECT count
+         FROM rate_limit_windows
+         WHERE scope_key = ?1 AND window_type = 'rpd'
+         LIMIT 1`,
+      )
+      .bind(win.dayScopeRpd),
   ]);
 
   const rpmRow = rpmBatchRes?.results?.[0] as { count?: number } | undefined;
   if (!rpmRow || typeof rpmRow.count !== "number") {
+    const rpdReadCount = Number(
+      (rpdReadRes?.results?.[0] as { count?: number } | undefined)?.count ?? 0,
+    );
+    if (rpdReadCount >= auth.rpdLimit) {
+      throw new GatewayError(
+        429,
+        "rate_limit_exceeded",
+        `Virtual key RPD limit exceeded. Retry after ${win.dayRetryAfterSec}s.`,
+        win.dayRetryAfterSec,
+      );
+    }
     throw new GatewayError(
       429,
       "rate_limit_exceeded",

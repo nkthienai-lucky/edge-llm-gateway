@@ -5,8 +5,11 @@ import {
   buildCacheHitResponseFromL0,
   buildRecordCacheHitStatement,
   evaluateCacheability,
+  getCachePurgeEpoch,
   lookupExactCache,
   lookupL0Cache,
+  persistPreparedExactCache,
+  prepareExactCacheWrite,
   setL0Cache,
   storeExactCache,
   type SingleflightLease,
@@ -391,6 +394,9 @@ export async function executeChatPipeline(
       effectiveEstTokens,
     );
   } catch (prepErr) {
+    if (prepErr instanceof GatewayError && prepErr.status === 403) {
+      throw prepErr;
+    }
     // Preserve 429/402 priority over prompt/routing validation errors.
     await runRateLimitCheck(baseEstTokens);
     throw prepErr;
@@ -495,15 +501,20 @@ export async function executeChatPipeline(
   const isStream = Boolean(effectiveBody.stream);
   const needExactCacheKey = cacheDecision.allowRead || cacheDecision.allowWrite;
   const omitSystemForSemantic = promptRef !== null;
-  const semanticEligible = isSemanticCacheEligible(
-    effectiveBody,
-    cacheDecision,
-    env,
-    omitSystemForSemantic,
-  );
-  const semanticQueryText = semanticEligible
-    ? extractSingleTurnSemanticText(effectiveBody, omitSystemForSemantic)
-    : null;
+  const semanticQueryText =
+    cacheDecision.cacheControl === "default" &&
+    env.ENABLE_SEMANTIC_CACHE?.trim().toLowerCase() === "true" &&
+    Boolean(env.AI && env.VEC)
+      ? extractSingleTurnSemanticText(effectiveBody, omitSystemForSemantic)
+      : null;
+  const semanticEligible =
+    semanticQueryText !== null &&
+    isSemanticCacheEligible(
+      effectiveBody,
+      cacheDecision,
+      env,
+      omitSystemForSemantic,
+    );
 
   const cacheModelGroup = routingCtx.commercialSafe
     ? `${modelGroup}:commercial`
@@ -591,8 +602,14 @@ export async function executeChatPipeline(
         failedAttempts: [],
         privacyStrict,
         buildInputPreview,
-        buildOutputPreview: () =>
-          extractResponsePreviewFromJson(l0Hit.payload.responseJson),
+        buildOutputPreview: () => {
+          if (l0Hit.outputPreview === undefined) {
+            l0Hit.outputPreview = extractResponsePreviewFromJson(
+              l0Hit.payload.responseJson,
+            );
+          }
+          return l0Hit.outputPreview;
+        },
         extraDbStatements: [
           buildRecordCacheHitStatement(env.DB, exactCacheKey, auth.tenantId),
         ],
@@ -689,7 +706,7 @@ export async function executeChatPipeline(
       !guardrailBlockMode &&
       !canaryCandidateSpec &&
       !pipelineOpts?.canaryOverrideCandidate &&
-      !shadowExperiment &&
+      !shadowCandidateSpec &&
       exactCacheKey.length > 0;
 
     if (singleflightEligible) {
@@ -905,6 +922,7 @@ export async function executeChatPipeline(
             ...record,
             promptTokens: record.promptTokens + decisionExtraTokens,
             estimatedCostUsd: record.estimatedCostUsd + decisionExtraCost,
+            chargeTokensAndCost: true,
           }
         : record;
     void writeTelemetryNow(env, auth, enrichedRecord).finally(() => {
@@ -1094,6 +1112,7 @@ export async function executeChatPipeline(
       effectiveHealthMap,
       env,
       nowSec,
+      env.DB,
     );
     const rawCanaryCandidate: ProviderCandidate | undefined =
       pipelineOpts?.canaryOverrideCandidate ??
@@ -1157,6 +1176,7 @@ export async function executeChatPipeline(
       !(decisionInfo?.requiresFreshInfo ?? false) &&
       !(decisionInfo?.injectionFlagged ?? false);
 
+    const startedPurgeEpoch = getCachePurgeEpoch(env.DB);
     const leaderLease = sfLease?.role === "leader" ? sfLease : null;
     const onCacheableCompletion = allowCacheWriteAfterDecision
       ? (info: CacheableCompletionInfo) => {
@@ -1166,6 +1186,33 @@ export async function executeChatPipeline(
             ? buildSemanticVectorId(auth.tenantId, exactCacheKey)
             : null;
           const expiresAt = nowSec + DEFAULT_EXACT_CACHE_TTL_SEC;
+          const prepared = prepareExactCacheWrite({
+            cacheKey: exactCacheKey,
+            tenantId: auth.tenantId,
+            vectorId,
+            modelUsed: info.modelUsed,
+            provider: info.provider,
+            responseJson: info.responseJson,
+            parsedResponse: info.responsePayload,
+            byteLength: info.byteLength,
+            prebuiltJsonBytes: info.prebuiltJsonBytes,
+            startedPurgeEpoch,
+            promptTokens: info.promptTokens,
+            completionTokens: info.completionTokens,
+            nowSec,
+            expiresAt,
+            responseFormat: effectiveBody.response_format,
+          });
+          if (!prepared) {
+            leaderLease?.release();
+            return;
+          }
+          if (getCachePurgeEpoch(env.DB) === startedPurgeEpoch) {
+            setL0Cache(env.DB, prepared.payload, Date.now(), prepared.jsonBytes);
+            leaderLease?.settle(prepared.payload);
+          } else {
+            leaderLease?.release();
+          }
           if (leaderLease) {
             sfHandoffToCacheWrite = true;
           }
@@ -1173,34 +1220,7 @@ export async function executeChatPipeline(
           ctx.waitUntil(
             (async () => {
               try {
-                const stored = await storeExactCache(env, {
-                  cacheKey: exactCacheKey,
-                  tenantId: auth.tenantId,
-                  vectorId,
-                  modelUsed: info.modelUsed,
-                  provider: info.provider,
-                  responseJson: info.responseJson,
-                  parsedResponse: info.responsePayload,
-                  byteLength: info.byteLength,
-                  promptTokens: info.promptTokens,
-                  completionTokens: info.completionTokens,
-                  nowSec,
-                  expiresAt,
-                  responseFormat: effectiveBody.response_format,
-                });
-                if (stored && leaderLease) {
-                  leaderLease.settle({
-                    cacheKey: exactCacheKey,
-                    tenantId: auth.tenantId,
-                    vectorId,
-                    modelUsed: info.modelUsed,
-                    provider: info.provider,
-                    responseJson: info.responseJson,
-                    promptTokens: info.promptTokens,
-                    completionTokens: info.completionTokens,
-                    expiresAt,
-                  });
-                }
+                const stored = await persistPreparedExactCache(env, prepared);
                 if (
                   stored &&
                   shouldWriteSemantic &&
@@ -1242,6 +1262,8 @@ export async function executeChatPipeline(
     const res = await executeWithFailover(candidates, effectiveBody, env, {
       ttftTimeoutMs,
       idleChunkTimeoutMs,
+      db: env.DB,
+      healthMap: effectiveHealthMap,
       requestId,
       routeMode,
       cacheStatus,

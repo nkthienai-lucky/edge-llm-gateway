@@ -33,6 +33,9 @@ export function errorResponse(err: unknown, requestId: string): Response {
 
   const headers = new Headers({
     "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
     "X-GW-Request-Id": requestId,
   });
 

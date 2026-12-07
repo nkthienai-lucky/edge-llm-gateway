@@ -109,6 +109,29 @@ export function buildMessagesPreview(
     let boundedMsg: unknown = msg;
     if (typeof msg.content === "string" && msg.content.length > maxChars) {
       boundedMsg = { ...msg, content: msg.content.slice(0, maxChars) };
+    } else if (Array.isArray(msg.content)) {
+      let rem = maxChars;
+      const boundedParts: unknown[] = [];
+      for (const part of msg.content) {
+        if (rem <= 0) {
+          break;
+        }
+        if (
+          typeof part === "object" &&
+          part !== null &&
+          typeof (part as { text?: unknown }).text === "string"
+        ) {
+          const t = (part as { text: string }).text;
+          const sliced = t.length > rem ? t.slice(0, rem) : t;
+          rem -= sliced.length;
+          boundedParts.push(
+            sliced.length === t.length ? part : { ...part, text: sliced },
+          );
+        } else {
+          boundedParts.push(part);
+        }
+      }
+      boundedMsg = { ...msg, content: boundedParts };
     }
     let piece: string;
     try {

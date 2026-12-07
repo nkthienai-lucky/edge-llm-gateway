@@ -293,10 +293,19 @@ export function markSchemaStrictCompatible(
  * object schemas where `additionalProperties !== false`, object schemas where
  * `properties` / `required` do not match 1:1, or unsupported dynamic keywords.
  */
+export const MAX_STRICT_SCHEMA_DEPTH = 32;
+
+/**
+ * Checks whether a JSON Schema satisfies OpenAI strict structured output rules.
+ */
 export function isStrictJsonSchemaCompatible(
   node: unknown,
   seen = new Set<unknown>(),
+  depth = 0,
 ): boolean {
+  if (depth > MAX_STRICT_SCHEMA_DEPTH) {
+    return false;
+  }
   if (!isPlainObject(node)) {
     return false;
   }
@@ -349,7 +358,7 @@ export function isStrictJsonSchemaCompatible(
       if (!requiredSet.has(key)) {
         return false;
       }
-      if (!isStrictJsonSchemaCompatible(propSchema, seen)) {
+      if (!isStrictJsonSchemaCompatible(propSchema, seen, depth + 1)) {
         return false;
       }
     }
@@ -362,11 +371,11 @@ export function isStrictJsonSchemaCompatible(
     }
     if (Array.isArray(child)) {
       for (const item of child) {
-        if (!isStrictJsonSchemaCompatible(item, seen)) {
+        if (!isStrictJsonSchemaCompatible(item, seen, depth + 1)) {
           return false;
         }
       }
-    } else if (!isStrictJsonSchemaCompatible(child, seen)) {
+    } else if (!isStrictJsonSchemaCompatible(child, seen, depth + 1)) {
       return false;
     }
   }
@@ -380,7 +389,7 @@ export function isStrictJsonSchemaCompatible(
       return false;
     }
     for (const item of list) {
-      if (!isStrictJsonSchemaCompatible(item, seen)) {
+      if (!isStrictJsonSchemaCompatible(item, seen, depth + 1)) {
         return false;
       }
     }
@@ -395,7 +404,7 @@ export function isStrictJsonSchemaCompatible(
       return false;
     }
     for (const defSchema of Object.values(defs)) {
-      if (!isStrictJsonSchemaCompatible(defSchema, seen)) {
+      if (!isStrictJsonSchemaCompatible(defSchema, seen, depth + 1)) {
         return false;
       }
     }
@@ -656,8 +665,25 @@ export async function invokeWorkersAi(
   if (body.temperature !== undefined) {
     inputs.temperature = body.temperature;
   }
-  if (body.max_tokens !== undefined) {
-    inputs.max_tokens = body.max_tokens;
+  const maxTokens =
+    body.max_tokens ??
+    (typeof body.max_completion_tokens === "number"
+      ? body.max_completion_tokens
+      : undefined);
+  if (maxTokens !== undefined) {
+    inputs.max_tokens = maxTokens;
+  }
+  if (body.top_p !== undefined) {
+    inputs.top_p = body.top_p;
+  }
+  if (body.stop !== undefined) {
+    inputs.stop = body.stop;
+  }
+  if (body.seed !== undefined) {
+    inputs.seed = body.seed;
+  }
+  if (body.response_format !== undefined) {
+    inputs.response_format = body.response_format;
   }
   if (candidate.provider === "cf-byo-lora" && env.CF_BYO_LORA_ID?.trim()) {
     inputs.lora = env.CF_BYO_LORA_ID.trim();

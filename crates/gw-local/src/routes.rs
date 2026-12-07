@@ -1700,10 +1700,20 @@ const NON_CANONICAL_MODIFIERS: &[&str] = &[
     "reasoning_effort",
 ];
 
+fn has_cache_control_no_store(headers: &HeaderMap) -> bool {
+    headers.get_all("cache-control").iter().any(|val| {
+        val.to_str().is_ok_and(|raw| {
+            raw.split(',')
+                .any(|directive| directive.trim().eq_ignore_ascii_case("no-store"))
+        })
+    })
+}
+
 fn evaluate_cacheability(headers: &HeaderMap, body: &Value, auth: &AuthContext) -> (bool, bool) {
     let cache_hdr = header_str(headers, "x-gw-cache")
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
+    let cache_control_no_store = has_cache_control_no_store(headers);
     let body_cache = body
         .get("cache")
         .and_then(Value::as_str)
@@ -1720,7 +1730,7 @@ fn evaluate_cacheability(headers: &HeaderMap, body: &Value, auth: &AuthContext) 
     let multi_n = body
         .get("n")
         .is_some_and(|v| !v.is_null() && v.as_f64() != Some(1.0));
-    let is_bypass = cache_hdr == "bypass" || body_cache == "bypass";
+    let is_bypass = cache_hdr == "bypass" || cache_control_no_store || body_cache == "bypass";
     let is_strict = privacy_hdr == "strict" || auth.privacy_mode == "strict";
     let has_non_canonical_modifier = NON_CANONICAL_MODIFIERS
         .iter()
@@ -1800,6 +1810,7 @@ fn serve_l1_or_l2_hit(
             total_ms,
             prompt_tokens: 0,
             completion_tokens: 0,
+            estimated_cost_usd: 0.0,
             created_at: now_sec,
         });
         let resp = build_memory_cache_hit_response(
@@ -1854,6 +1865,7 @@ fn serve_l1_or_l2_hit(
             total_ms,
             prompt_tokens: 0,
             completion_tokens: 0,
+            estimated_cost_usd: 0.0,
             created_at: now_sec,
         });
         let resp = build_memory_cache_hit_response(
@@ -1882,6 +1894,7 @@ async fn execute_chat_pipeline_bytes(
     let route_hdr = header_str(headers, "x-gw-route");
     let model_hdr = header_str(headers, "x-gw-model");
     let cache_hdr = header_str(headers, "x-gw-cache");
+    let cache_control_no_store = has_cache_control_no_store(headers);
     let privacy_hdr = header_str(headers, "x-data-privacy");
     let prompt_hdr = header_str(headers, "x-gw-prompt");
     let prompt_mode_hdr = header_str(headers, "x-gw-prompt-mode");
@@ -1896,6 +1909,7 @@ async fn execute_chat_pipeline_bytes(
         route_hdr,
         model_hdr,
         cache_hdr,
+        cache_control_no_store,
         privacy_hdr,
         prompt_hdr,
         prompt_mode_hdr,
@@ -2066,6 +2080,7 @@ async fn execute_chat_pipeline_bytes(
         route_hdr: route_hdr.map(Box::from),
         model_hdr: model_hdr.map(Box::from),
         cache_hdr: cache_hdr.map(Box::from),
+        cache_control_no_store,
         privacy_hdr: privacy_hdr.map(Box::from),
         prompt_hdr: prompt_hdr.map(Box::from),
         prompt_mode_hdr: prompt_mode_hdr.map(Box::from),

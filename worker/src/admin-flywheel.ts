@@ -999,7 +999,8 @@ async function listModelVersions(env: Env, url: URL): Promise<Response> {
             p95_ttft_ms, status, created_at
      FROM model_versions
      ${whereClause}
-     ORDER BY created_at DESC, id ASC`,
+     ORDER BY created_at DESC, id ASC
+     LIMIT 500`,
   )
     .bind(...binds)
     .all<ModelVersionRow>();

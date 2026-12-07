@@ -1,5 +1,6 @@
 import {
   DEFAULT_EXACT_CACHE_TTL_SEC,
+  acquireSingleflightSlot,
   buildCacheHitResponse,
   buildCacheHitResponseFromL0,
   buildRecordCacheHitStatement,
@@ -8,6 +9,7 @@ import {
   lookupL0Cache,
   setL0Cache,
   storeExactCache,
+  type SingleflightLease,
 } from "./cache";
 import { canonicalCacheKey } from "./canonical";
 import {
@@ -556,6 +558,8 @@ export async function executeChatPipeline(
 
   let l2QueryVector: number[] | null = null;
   let semanticTopScore: number | null = null;
+  let sfLease: SingleflightLease | null = null;
+  let sfHandoffToCacheWrite = false;
   const guardrailBlockMode =
     routeMode === "auto:decision" &&
     resolveEffectiveDecisionGuardrailMode(req, env) === "block";
@@ -672,25 +676,105 @@ export async function executeChatPipeline(
           );
     }
 
-    const [loadedHealthMap, l2Result] = await Promise.all([
-      healthMap !== null
-        ? Promise.resolve(healthMap)
-        : loadProviderHealthRaw(env.DB, nowSec),
-      semanticEligible && semanticQueryText !== null
-        ? getSchemaHash().then((schemaHash) =>
-            lookupSemanticCacheWithVector(env, {
-              queryText: semanticQueryText,
-              tenantId: auth.tenantId,
-              modelGroup: cacheModelGroup,
-              promptRef: promptRef ?? "none",
-              schemaHash,
-              experimentVariant,
-              nowSec,
-              ctx,
-            }),
-          )
-        : Promise.resolve(null),
-    ]);
+    const singleflightEligible =
+      cacheDecision.allowRead &&
+      cacheDecision.allowWrite &&
+      !privacyStrict &&
+      !guardrailBlockMode &&
+      !canaryCandidateSpec &&
+      !pipelineOpts?.canaryOverrideCandidate &&
+      !shadowExperiment &&
+      exactCacheKey.length > 0;
+
+    if (singleflightEligible) {
+      sfLease = acquireSingleflightSlot(env.DB, auth.tenantId, exactCacheKey);
+      if (sfLease.role === "follower") {
+        const coalesced = await sfLease.promise;
+        if (coalesced !== null) {
+          const populatedL0 = setL0Cache(env.DB, coalesced);
+          const totalMs = Math.max(0, Date.now() - requestStartMs);
+          writeTelemetryWaitUntil(ctx, env, auth, {
+            requestId,
+            routeMode,
+            provider: "cache",
+            modelUsed: coalesced.modelUsed,
+            promptRef,
+            experimentRef,
+            sessionId,
+            cacheStatus: "HIT-L1",
+            statusCode: 200,
+            errorCode: null,
+            ttftMs: totalMs,
+            totalMs,
+            promptTokens: 0,
+            completionTokens: 0,
+            estimatedCostUsd: 0,
+            ok: true,
+            createdAtSec: nowSec,
+            failedAttempts: [],
+            privacyStrict,
+            buildInputPreview,
+            buildOutputPreview: () =>
+              extractResponsePreviewFromJson(coalesced.responseJson),
+            extraDbStatements: [
+              buildRecordCacheHitStatement(env.DB, exactCacheKey, auth.tenantId),
+            ],
+          });
+          const hitRes = populatedL0
+            ? buildCacheHitResponseFromL0(
+                env.DB,
+                populatedL0,
+                isStream,
+                "HIT-L1",
+                requestId,
+                routeMode,
+                promptRef,
+                experimentRef,
+                totalMs,
+              )
+            : buildCacheHitResponse(
+                coalesced,
+                isStream,
+                "HIT-L1",
+                requestId,
+                routeMode,
+                promptRef,
+                experimentRef,
+                totalMs,
+              );
+          hitRes.headers.set("X-GW-Coalesced", "true");
+          return hitRes;
+        }
+        sfLease = null;
+      }
+    }
+
+    let loadedHealthMap: Map<ProviderId, ProviderHealthRow>;
+    let l2Result: Awaited<ReturnType<typeof lookupSemanticCacheWithVector>> | null;
+    try {
+      [loadedHealthMap, l2Result] = await Promise.all([
+        healthMap !== null
+          ? Promise.resolve(healthMap)
+          : loadProviderHealthRaw(env.DB, nowSec),
+        semanticEligible && semanticQueryText !== null
+          ? getSchemaHash().then((schemaHash) =>
+              lookupSemanticCacheWithVector(env, {
+                queryText: semanticQueryText,
+                tenantId: auth.tenantId,
+                modelGroup: cacheModelGroup,
+                promptRef: promptRef ?? "none",
+                schemaHash,
+                experimentVariant,
+                nowSec,
+                ctx,
+              }),
+            )
+          : Promise.resolve(null),
+      ]);
+    } catch (preErr) {
+      sfLease?.release();
+      throw preErr;
+    }
     healthMap = loadedHealthMap;
 
     if (l2Result) {
@@ -710,6 +794,7 @@ export async function executeChatPipeline(
           expiresAt: l2Hit.payload.expiresAt,
         };
         const promotedL0 = setL0Cache(env.DB, promotedPayload);
+        sfLease?.settle(promotedPayload);
         ctx.waitUntil(
           storeExactCache(env, {
             cacheKey: exactCacheKey,
@@ -1066,6 +1151,7 @@ export async function executeChatPipeline(
       !(decisionInfo?.requiresFreshInfo ?? false) &&
       !(decisionInfo?.injectionFlagged ?? false);
 
+    const leaderLease = sfLease?.role === "leader" ? sfLease : null;
     const onCacheableCompletion = allowCacheWriteAfterDecision
       ? (info: CacheableCompletionInfo) => {
           const shouldWriteSemantic =
@@ -1074,6 +1160,9 @@ export async function executeChatPipeline(
             ? buildSemanticVectorId(auth.tenantId, exactCacheKey)
             : null;
           const expiresAt = nowSec + DEFAULT_EXACT_CACHE_TTL_SEC;
+          if (leaderLease) {
+            sfHandoffToCacheWrite = true;
+          }
 
           ctx.waitUntil(
             (async () => {
@@ -1093,6 +1182,19 @@ export async function executeChatPipeline(
                   expiresAt,
                   responseFormat: effectiveBody.response_format,
                 });
+                if (stored && leaderLease) {
+                  leaderLease.settle({
+                    cacheKey: exactCacheKey,
+                    tenantId: auth.tenantId,
+                    vectorId,
+                    modelUsed: info.modelUsed,
+                    provider: info.provider,
+                    responseJson: info.responseJson,
+                    promptTokens: info.promptTokens,
+                    completionTokens: info.completionTokens,
+                    expiresAt,
+                  });
+                }
                 if (
                   stored &&
                   shouldWriteSemantic &&
@@ -1115,11 +1217,21 @@ export async function executeChatPipeline(
                 }
               } catch {
                 // Cache persistence is best-effort and must never fail responses.
+              } finally {
+                leaderLease?.release();
               }
             })(),
           );
         }
       : undefined;
+
+    if (leaderLease) {
+      void telemetryDone.finally(() => {
+        if (!sfHandoffToCacheWrite) {
+          leaderLease.release();
+        }
+      });
+    }
 
     const res = await executeWithFailover(candidates, effectiveBody, env, {
       ttftTimeoutMs,
@@ -1183,6 +1295,7 @@ export async function executeChatPipeline(
       decisionInfo,
     );
   } catch (err) {
+    sfLease?.release();
     const isFailoverErr = err instanceof GatewayFailoverError;
     const isGatewayErr = err instanceof GatewayError;
 

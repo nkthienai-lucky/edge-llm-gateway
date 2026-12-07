@@ -16,9 +16,31 @@ import type {
 export const DEFAULT_EXACT_CACHE_TTL_SEC = 3600;
 export const MAX_CACHE_RESPONSE_BYTES = 32768;
 
-const L0_MAX_ENTRIES = 64;
-const L0_MAX_BYTES = 1_572_864; // 1.5 MiB
-const L0_TTL_MS = 30_000;
+const L0_MAX_ENTRIES = 256;
+const L0_MAX_BYTES = 4_194_304; // 4 MiB (< 3.2% of 128 MiB Worker isolate RAM)
+const L0_TTL_MS = 60_000;
+
+const SINGLEFLIGHT_MAX_ENTRIES = 128;
+const SINGLEFLIGHT_WAIT_TIMEOUT_MS = 12_000;
+
+interface SingleflightSlot {
+  promise: Promise<CachedCompletionPayload | null>;
+  resolve: (payload: CachedCompletionPayload | null) => void;
+  settled: boolean;
+  startedAtMs: number;
+}
+
+export interface SingleflightLease {
+  role: "leader" | "follower";
+  promise: Promise<CachedCompletionPayload | null>;
+  settle: (payload: CachedCompletionPayload | null) => void;
+  release: () => void;
+}
+
+const singleflightByDb = new WeakMap<
+  D1Database,
+  Map<string, SingleflightSlot>
+>();
 
 export interface L0CacheEntry {
   payload: CachedCompletionPayload;
@@ -55,8 +77,20 @@ function evictL0Overflow(store: L0CacheStore): void {
 }
 
 export function clearL0CacheForDb(db: D1Database | undefined): void {
-  if (db) {
-    l0CacheByDb.delete(db);
+  if (!db) {
+    return;
+  }
+  l0CacheByDb.delete(db);
+  const sfStore = singleflightByDb.get(db);
+  if (sfStore) {
+    for (const slot of sfStore.values()) {
+      if (!slot.settled) {
+        slot.settled = true;
+        slot.resolve(null);
+      }
+    }
+    sfStore.clear();
+    singleflightByDb.delete(db);
   }
 }
 
@@ -75,8 +109,28 @@ export function invalidateL0Cache(
   const cacheKey = filter?.cacheKey ?? null;
   const cacheKeys = filter?.cacheKeys;
   if (tenantId === null && cacheKey === null && !cacheKeys) {
-    l0CacheByDb.delete(db);
+    clearL0CacheForDb(db);
     return;
+  }
+  const sfStore = singleflightByDb.get(db);
+  if (sfStore && sfStore.size > 0) {
+    const keySet = cacheKeys && cacheKeys.length > 0 ? new Set(cacheKeys) : null;
+    for (const [mapKey, slot] of sfStore.entries()) {
+      const sep = mapKey.indexOf("\0");
+      const entryTenant = sep >= 0 ? mapKey.slice(0, sep) : "";
+      const entryKey = sep >= 0 ? mapKey.slice(sep + 1) : mapKey;
+      const matchesKeySet = keySet !== null && keySet.has(entryKey);
+      const matchesFilter =
+        (tenantId === null || entryTenant === tenantId) &&
+        (cacheKey === null || entryKey === cacheKey);
+      if (matchesKeySet || (keySet === null && matchesFilter)) {
+        if (!slot.settled) {
+          slot.settled = true;
+          slot.resolve(null);
+        }
+        sfStore.delete(mapKey);
+      }
+    }
   }
   const store = l0CacheByDb.get(db);
   if (!store || store.entries.size === 0) {
@@ -177,6 +231,107 @@ export function setL0Cache(
   store.totalBytes += jsonBytes.byteLength;
   evictL0Overflow(store);
   return entry;
+}
+
+const NOOP_SINGLEFLIGHT_LEASE: SingleflightLease = {
+  role: "leader",
+  promise: Promise.resolve(null),
+  settle: () => {},
+  release: () => {},
+};
+
+/**
+ * Acquires a bounded, tenant-scoped in-isolate singleflight slot so concurrent
+ * identical cold cacheable requests coalesce onto a single upstream call.
+ */
+export function acquireSingleflightSlot(
+  db: D1Database | undefined,
+  tenantId: string,
+  cacheKey: string,
+  nowMs = Date.now(),
+): SingleflightLease {
+  if (!db || !cacheKey) {
+    return NOOP_SINGLEFLIGHT_LEASE;
+  }
+  let store = singleflightByDb.get(db);
+  if (!store) {
+    store = new Map<string, SingleflightSlot>();
+    singleflightByDb.set(db, store);
+  }
+  const mapKey = l0EntryKey(tenantId, cacheKey);
+  const existing = store.get(mapKey);
+  if (existing && nowMs - existing.startedAtMs < SINGLEFLIGHT_WAIT_TIMEOUT_MS) {
+    let waitTimer: ReturnType<typeof setTimeout> | undefined;
+    const boundedPromise = Promise.race<CachedCompletionPayload | null>([
+      existing.promise,
+      new Promise<null>((resolve) => {
+        waitTimer = setTimeout(() => resolve(null), SINGLEFLIGHT_WAIT_TIMEOUT_MS);
+      }),
+    ]).finally(() => {
+      if (waitTimer !== undefined) {
+        clearTimeout(waitTimer);
+      }
+    });
+    return {
+      role: "follower",
+      promise: boundedPromise,
+      settle: () => {},
+      release: () => {},
+    };
+  }
+  if (existing) {
+    if (!existing.settled) {
+      existing.settled = true;
+      existing.resolve(null);
+    }
+    store.delete(mapKey);
+  }
+
+  if (store.size >= SINGLEFLIGHT_MAX_ENTRIES) {
+    for (const [k, s] of store.entries()) {
+      if (nowMs - s.startedAtMs >= SINGLEFLIGHT_WAIT_TIMEOUT_MS || s.settled) {
+        if (!s.settled) {
+          s.settled = true;
+          s.resolve(null);
+        }
+        store.delete(k);
+      }
+    }
+    if (store.size >= SINGLEFLIGHT_MAX_ENTRIES) {
+      return NOOP_SINGLEFLIGHT_LEASE;
+    }
+  }
+
+  let resolveFn!: (payload: CachedCompletionPayload | null) => void;
+  const promise = new Promise<CachedCompletionPayload | null>((resolve) => {
+    resolveFn = resolve;
+  });
+  const slot: SingleflightSlot = {
+    promise,
+    resolve: resolveFn,
+    settled: false,
+    startedAtMs: nowMs,
+  };
+  store.set(mapKey, slot);
+
+  const settle = (payload: CachedCompletionPayload | null): void => {
+    if (slot.settled) {
+      return;
+    }
+    slot.settled = true;
+    const currentStore = singleflightByDb.get(db);
+    if (currentStore && currentStore.get(mapKey) === slot) {
+      currentStore.delete(mapKey);
+    }
+    slot.resolve(payload);
+  };
+
+  return {
+    role: "leader",
+    promise,
+    settle,
+    release: () => settle(null),
+  };
 }
 
 export async function purgeExactCache(

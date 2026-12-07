@@ -86,7 +86,9 @@ Request chỉ đi qua L1/L2 Cache khi thỏa mãn **tất cả**:
 - **Không bypass cache khi chạy A/B hay Canary:** thay vì tắt cache, biến thể `experiment_variant` (`<exp_id>:<variant>` hoặc `"none"`) được đưa thẳng vào **Canonical Cache Key** và **Vectorize metadata** để giữ sạch số liệu giữa Control và Treatment mà vẫn tận dụng cache.
 - **Streaming + `json_schema` (Proposed Call):** khi `stream: true`, Edge Worker tích lũy delta text tới tối đa `32 KB` (vượt `32 KB` thì bỏ qua bước lưu cache/flywheel để bảo vệ `128 MB` RAM và `10 ms` CPU); trước khi lưu cache phải pass `JSON.parse()` + kiểm tra các trường `required`.
 
-### 4.2 L1 Exact Cache (D1 `exact_cache` / Optional Upstash Redis)
+### 4.2 L0 In-Isolate, Singleflight Coalescing & L1 Exact Cache (D1 `exact_cache` / Optional Upstash Redis)
+- **L0 Isolate RAM Cache (`cache.ts`):** LRU giới hạn `256` mục / `4 MiB` / TTL `60 giây` trong RAM isolate (`WeakMap<D1Database>`), lưu sẵn `jsonBytes` + `sseBytes` để trả hit `HIT-L1` không tốn RTT D1, và tự động xóa khi gọi `/admin/cache/purge`.
+- **Singleflight Request Coalescing (`acquireSingleflightSlot`):** Giới hạn `128` slot đồng thời / timeout `12 giây` theo `(tenant_id, cache_key)` cho `/v1/chat/completions`, `POST /v1/decisions` và `auto:decision` (tắt cho `strict` privacy, `bypass`, `no-store`, `guardrailBlockMode`, `canary`, `shadow`). Các request trùng pha lạnh đi sau chỉ đợi leader hoàn tất `storeExactCache` hợp lệ rồi nhận ngay `X-GW-Cache-Status: HIT-L1` kèm `X-GW-Coalesced: true` thay vì bắn lặp lên upstream LLM; mọi purge/lỗi/timeout đều tự nhả slot (`null`) để follower fall-through an toàn.
 - **Canonical Key Contract (đồng bộ test vector giữa TS `worker/` và Rust `gw-core`):**
   1. Chuẩn hóa Unicode **NFC** toàn bộ chuỗi văn bản.
   2. Khóa object gồm đúng các trường (sắp xếp key tăng dần theo ASCII trước khi `JSON.stringify`):

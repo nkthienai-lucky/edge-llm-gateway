@@ -1303,4 +1303,111 @@ describe("Phase M10: Gemini Decisions API, auto:decision, Live Ephemeral Tokens,
     expect(structuredFallbackRes.headers.get("X-GW-Decision-Route")).toBe("auto:smart");
     expect(structuredFallbackRes.headers.get("X-GW-Decision-Cache")).toBe("FALLBACK");
   });
+
+  it("9. Singleflight coalesces concurrent cold /v1/decisions and auto:decision stampedes into 1 Gemini Decision call", async () => {
+    const { rawKey } = await createKey({ rpmLimit: 500 });
+    let decisionCalls = 0;
+    let chatCalls = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://generativelanguage.googleapis.com/v1beta/decisions") {
+        decisionCalls += 1;
+        await new Promise((r) => setTimeout(r, 35));
+        return new Response(
+          JSON.stringify({
+            answers: {
+              urgent: { type: "noul", noul: 0.91 },
+              prompt_injection: { type: "noul", noul: 0.01 },
+              complexity: { type: "choice", choice: "trivial_faq" },
+              requires_fresh_info: { type: "noul", noul: 0.02 },
+              escalation_needed: { type: "noul", noul: 0.05 },
+            },
+            usage: { total_input_tokens: 42, total_output_tokens: 0 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      chatCalls += 1;
+      await new Promise((r) => setTimeout(r, 35));
+      return new Response(
+        JSON.stringify({
+          id: "chatcmpl-dec-sf",
+          object: "chat.completion",
+          created: 1700000200,
+          model: "openai/gpt-oss-20b",
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: "Coalesced auto:decision ok" },
+              finish_reason: "stop",
+            },
+          ],
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    // 9a. 4 concurrent cold POST /v1/decisions -> 1 upstream decision call
+    const decBody = JSON.stringify({
+      input: "Stampede decision cold test #9a",
+      questions: { urgent: { type: "noul", instructions: "Urgent?" } },
+    });
+    const decRes = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        callWorker(
+          new Request("http://gateway.local/v1/decisions", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${rawKey}`,
+              "Content-Type": "application/json",
+            },
+            body: decBody,
+          }),
+        ),
+      ),
+    );
+    expect(decisionCalls).toBe(1);
+    for (const r of decRes) {
+      expect(r.status).toBe(200);
+    }
+    expect(decRes.filter((r) => r.headers.get("X-GW-Cache-Status") === "MISS")).toHaveLength(1);
+    expect(
+      decRes.filter(
+        (r) =>
+          r.headers.get("X-GW-Cache-Status") === "HIT-L1" &&
+          r.headers.get("X-GW-Coalesced") === "true",
+      ),
+    ).toHaveLength(3);
+
+    // 9b. 4 concurrent cold auto:decision chat -> 1 decision call + 1 chat call
+    decisionCalls = 0;
+    chatCalls = 0;
+    const chatBody = JSON.stringify({
+      model: "auto:decision",
+      temperature: 0,
+      messages: [{ role: "user", content: "Stampede auto:decision chat #9b" }],
+    });
+    const chatRes = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        callWorker(
+          new Request("http://gateway.local/v1/chat/completions", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${rawKey}`,
+              "Content-Type": "application/json",
+            },
+            body: chatBody,
+          }),
+        ),
+      ),
+    );
+    expect(decisionCalls).toBe(1);
+    expect(chatCalls).toBe(1);
+    expect(chatRes.every((r) => r.status === 200)).toBe(true);
+    expect(
+      chatRes.filter((r) => r.headers.get("X-GW-Coalesced") === "true"),
+    ).toHaveLength(3);
+  });
 });

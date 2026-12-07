@@ -485,8 +485,8 @@ class TestStressSuite(unittest.TestCase):
         plan = json.loads(proc.stdout)
         self.assertTrue(plan["dry_run"])
         self.assertIs(plan["include_modal"], False)
-        self.assertEqual([s["id"] for s in plan["scenarios"]], ["S1", "S2", "S3", "S4", "S5", "S6", "S7"])
-        self.assertGreaterEqual(plan["total_planned_requests"], 2000)
+        self.assertEqual([s["id"] for s in plan["scenarios"]], ["S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9"])
+        self.assertGreaterEqual(plan["total_planned_requests"], 3000)
 
         proc_modal = subprocess.run(
             [sys.executable, str(stress_path), "--dry-run", "--include-modal"],

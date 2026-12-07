@@ -11,12 +11,14 @@ import type {
 } from "./types";
 import {
   DEFAULT_EXACT_CACHE_TTL_SEC,
+  acquireSingleflightSlot,
   buildRecordCacheHitStatement,
   evaluateCacheability,
   lookupExactCache,
   lookupL0Cache,
   setL0Cache,
   storeExactCache,
+  type SingleflightLease,
 } from "./cache";
 import { canonicalCacheKey } from "./canonical";
 import {
@@ -580,17 +582,22 @@ function buildDecisionResponse(
   model: string,
   requestId: string,
   ttftMs: number,
+  coalesced = false,
 ): Response {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json; charset=utf-8",
+    "X-GW-Provider": cacheStatus.startsWith("HIT") ? "cache" : "gemini",
+    "X-GW-Model-Used": model,
+    "X-GW-Cache-Status": cacheStatus,
+    "X-GW-TTFT-Ms": String(Math.round(ttftMs)),
+    "X-GW-Request-Id": requestId,
+  };
+  if (coalesced) {
+    headers["X-GW-Coalesced"] = "true";
+  }
   return new Response(body as BodyInit, {
     status: 200,
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-      "X-GW-Provider": cacheStatus.startsWith("HIT") ? "cache" : "gemini",
-      "X-GW-Model-Used": model,
-      "X-GW-Cache-Status": cacheStatus,
-      "X-GW-TTFT-Ms": String(Math.round(ttftMs)),
-      "X-GW-Request-Id": requestId,
-    },
+    headers,
   });
 }
 
@@ -778,6 +785,52 @@ export async function handleDecisions(
     env.DECISION_TIMEOUT_MS,
     EXPLICIT_DECISION_TIMEOUT_MS,
   );
+  let sfLease: SingleflightLease | null = null;
+  if (cacheDecision.allowRead && cacheDecision.allowWrite && cacheKey.length > 0) {
+    sfLease = acquireSingleflightSlot(env.DB, auth.tenantId, cacheKey);
+    if (sfLease.role === "follower") {
+      const coalesced = await sfLease.promise;
+      if (coalesced !== null) {
+        setL0Cache(env.DB, coalesced);
+        const totalMs = Math.max(0, Date.now() - startMs);
+        writeTelemetryWaitUntil(ctx, env, auth, {
+          requestId,
+          routeMode: "decisions",
+          provider: "cache",
+          modelUsed: coalesced.modelUsed,
+          promptRef: null,
+          experimentRef: null,
+          sessionId,
+          cacheStatus: "HIT-L1",
+          statusCode: 200,
+          errorCode: null,
+          ttftMs: totalMs,
+          totalMs,
+          promptTokens: 0,
+          completionTokens: 0,
+          estimatedCostUsd: 0,
+          ok: true,
+          createdAtSec: nowSec,
+          failedAttempts: [],
+          privacyStrict,
+          extraDbStatements: [
+            buildRecordCacheHitStatement(env.DB, cacheKey, auth.tenantId),
+          ],
+        });
+        return buildDecisionResponse(
+          coalesced.responseJson,
+          "HIT-L1",
+          coalesced.modelUsed,
+          requestId,
+          totalMs,
+          true,
+        );
+      }
+      sfLease = null;
+    }
+  }
+
+  let sfHandoff = false;
   try {
     const upstream = await callGeminiDecision(
       validated,
@@ -791,20 +844,45 @@ export async function handleDecisions(
 
     if (cacheDecision.allowWrite) {
       const expiresAt = nowSec + DEFAULT_EXACT_CACHE_TTL_SEC;
+      const leaderLease = sfLease?.role === "leader" ? sfLease : null;
+      if (leaderLease) {
+        sfHandoff = true;
+      }
       ctx.waitUntil(
-        storeExactCache(env, {
-          cacheKey,
-          tenantId: auth.tenantId,
-          vectorId: null,
-          modelUsed: validated.model,
-          provider: "gemini",
-          responseJson,
-          parsedResponse: upstream.data,
-          promptTokens: upstream.inputTokens,
-          completionTokens: 0,
-          nowSec,
-          expiresAt,
-        }).catch(() => false),
+        (async () => {
+          try {
+            const stored = await storeExactCache(env, {
+              cacheKey,
+              tenantId: auth.tenantId,
+              vectorId: null,
+              modelUsed: validated.model,
+              provider: "gemini",
+              responseJson,
+              parsedResponse: upstream.data,
+              promptTokens: upstream.inputTokens,
+              completionTokens: 0,
+              nowSec,
+              expiresAt,
+            });
+            if (stored && leaderLease) {
+              leaderLease.settle({
+                cacheKey,
+                tenantId: auth.tenantId,
+                vectorId: null,
+                modelUsed: validated.model,
+                provider: "gemini",
+                responseJson,
+                promptTokens: upstream.inputTokens,
+                completionTokens: 0,
+                expiresAt,
+              });
+            }
+          } catch {
+            // Cache persistence is best-effort.
+          } finally {
+            leaderLease?.release();
+          }
+        })(),
       );
     }
 
@@ -875,6 +953,10 @@ export async function handleDecisions(
         : [],
     });
     throw err;
+  } finally {
+    if (!sfHandoff) {
+      sfLease?.release();
+    }
   }
 }
 
@@ -1181,55 +1263,113 @@ export async function classifyChatForDecisionRouting(
       }
     }
 
-    const upstream = await callGeminiDecision(
-      {
-        model,
-        input: compactInput,
-        questions: CHAT_ROUTER_QUESTIONS,
-      },
-      env,
-      timeoutMs,
-    );
-
-    if (upstream.data.prompt_feedback?.block_reason) {
-      const guardrailMode = resolveEffectiveDecisionGuardrailMode(req, env);
-      return {
-        ...defaultFallback(Date.now() - startedAt),
-        injectionFlagged: true,
-        injectionBlocked: guardrailMode === "block",
-        injectionProbability: 1.0,
-        inputTokens: upstream.inputTokens,
-      };
+    let routerSfLease: SingleflightLease | null = null;
+    if (allowRead && allowWrite && cacheKey.length > 0) {
+      routerSfLease = acquireSingleflightSlot(env.DB, auth.tenantId, cacheKey);
+      if (routerSfLease.role === "follower") {
+        const coalesced = await routerSfLease.promise;
+        if (coalesced !== null) {
+          setL0Cache(env.DB, coalesced);
+          const parsed = JSON.parse(
+            coalesced.responseJson,
+          ) as DecisionResponsePayload;
+          return interpretDecisionClassification(
+            parsed.answers,
+            env,
+            req,
+            hasStructuredOrTools,
+            "HIT-L1",
+            0,
+            Date.now() - startedAt,
+          );
+        }
+        routerSfLease = null;
+      }
     }
 
-    if (allowWrite) {
-      const responseJson = JSON.stringify(upstream.data);
-      ctx.waitUntil(
-        storeExactCache(env, {
-          cacheKey,
-          tenantId: auth.tenantId,
-          vectorId: null,
-          modelUsed: model,
-          provider: "gemini",
-          responseJson,
-          parsedResponse: upstream.data,
-          promptTokens: upstream.inputTokens,
-          completionTokens: 0,
-          nowSec,
-          expiresAt: nowSec + DEFAULT_EXACT_CACHE_TTL_SEC,
-        }).catch(() => false),
+    let routerSfHandoff = false;
+    try {
+      const upstream = await callGeminiDecision(
+        {
+          model,
+          input: compactInput,
+          questions: CHAT_ROUTER_QUESTIONS,
+        },
+        env,
+        timeoutMs,
       );
-    }
 
-    return interpretDecisionClassification(
-      upstream.data.answers,
-      env,
-      req,
-      hasStructuredOrTools,
-      "MISS",
-      upstream.inputTokens,
-      upstream.latencyMs,
-    );
+      if (upstream.data.prompt_feedback?.block_reason) {
+        const guardrailMode = resolveEffectiveDecisionGuardrailMode(req, env);
+        return {
+          ...defaultFallback(Date.now() - startedAt),
+          injectionFlagged: true,
+          injectionBlocked: guardrailMode === "block",
+          injectionProbability: 1.0,
+          inputTokens: upstream.inputTokens,
+        };
+      }
+
+      if (allowWrite) {
+        const responseJson = JSON.stringify(upstream.data);
+        const expiresAt = nowSec + DEFAULT_EXACT_CACHE_TTL_SEC;
+        const leaderLease =
+          routerSfLease?.role === "leader" ? routerSfLease : null;
+        if (leaderLease) {
+          routerSfHandoff = true;
+        }
+        ctx.waitUntil(
+          (async () => {
+            try {
+              const stored = await storeExactCache(env, {
+                cacheKey,
+                tenantId: auth.tenantId,
+                vectorId: null,
+                modelUsed: model,
+                provider: "gemini",
+                responseJson,
+                parsedResponse: upstream.data,
+                promptTokens: upstream.inputTokens,
+                completionTokens: 0,
+                nowSec,
+                expiresAt,
+              });
+              if (stored && leaderLease) {
+                leaderLease.settle({
+                  cacheKey,
+                  tenantId: auth.tenantId,
+                  vectorId: null,
+                  modelUsed: model,
+                  provider: "gemini",
+                  responseJson,
+                  promptTokens: upstream.inputTokens,
+                  completionTokens: 0,
+                  expiresAt,
+                });
+              }
+            } catch {
+              // Cache persistence is best-effort.
+            } finally {
+              leaderLease?.release();
+            }
+          })(),
+        );
+      }
+
+      return interpretDecisionClassification(
+        upstream.data.answers,
+        env,
+        req,
+        hasStructuredOrTools,
+        "MISS",
+        upstream.inputTokens,
+        upstream.latencyMs,
+      );
+    } finally {
+      if (!routerSfHandoff) {
+        routerSfLease?.release();
+      }
+    }
   } catch {
     return defaultFallback(Date.now() - startedAt);
   }

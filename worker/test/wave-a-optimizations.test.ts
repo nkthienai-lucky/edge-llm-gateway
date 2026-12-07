@@ -812,4 +812,137 @@ describe("Wave A: Extreme Edge Worker Optimizations", () => {
       }),
     ).toContain('{"a":2,"content":"hi","role":"user","z":1}');
   });
+
+  it("6. Singleflight coalesces concurrent cold JSON & SSE chat stampedes into 1 upstream call, isolates tenants, and releases cleanly on upstream 502", async () => {
+    const key1 = await createVirtualKey({ rpmLimit: 500 });
+    await env.DB.prepare(
+      `INSERT OR IGNORE INTO tenants (id, name, plan, privacy_mode, daily_budget_usd, is_active, created_at)
+       VALUES ('ten_sf_other', 'SF Other', 'free', 'standard', 0.0, 1, ?1)`,
+    )
+      .bind(Math.floor(Date.now() / 1000))
+      .run();
+    const key2 = await createVirtualKey({ rpmLimit: 500, tenantId: "ten_sf_other" });
+
+    let upstreamCalls = 0;
+    let mode: "ok" | "fail_502" = "ok";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        upstreamCalls++;
+        await new Promise((r) => setTimeout(r, 40));
+        if (mode === "fail_502") {
+          return new Response("upstream failure", { status: 502 });
+        }
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+          messages?: Array<{ content?: string }>;
+        };
+        const content = parsed.messages?.[0]?.content ?? "";
+        return new Response(makeCompletionJson(`Coalesced answer for ${content}`), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+
+    // 6a. 5 concurrent identical cold requests (3 non-stream + 2 stream) on ten_default -> 1 upstream call
+    const coldBody = {
+      model: "auto:fastest",
+      temperature: 0,
+      messages: [{ role: "user", content: "Unique cold stampede prompt 6a" }],
+    };
+    const stampedeReqs = [false, true, false, true, false].map((isStream) =>
+      callWorker(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${key1.rawKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ ...coldBody, stream: isStream }),
+        }),
+      ),
+    );
+    const stampedeRes = await Promise.all(stampedeReqs);
+    expect(upstreamCalls).toBe(1);
+    for (const r of stampedeRes) {
+      expect(r.status).toBe(200);
+      expect(await r.text()).toContain("Unique cold stampede prompt 6a");
+    }
+    const misses = stampedeRes.filter(
+      (r) => r.headers.get("x-gw-cache-status") === "MISS",
+    );
+    const coalesced = stampedeRes.filter(
+      (r) =>
+        r.headers.get("x-gw-cache-status") === "HIT-L1" &&
+        r.headers.get("x-gw-coalesced") === "true",
+    );
+    expect(misses).toHaveLength(1);
+    expect(coalesced).toHaveLength(4);
+
+    // 6b. Concurrent cold requests from different tenants must NOT coalesce across tenants
+    upstreamCalls = 0;
+    const crossBody = JSON.stringify({
+      model: "auto:fastest",
+      temperature: 0,
+      messages: [{ role: "user", content: "Cross tenant cold stampede 6b" }],
+    });
+    const [resT1, resT2] = await Promise.all([
+      callWorker(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${key1.rawKey}`,
+            "Content-Type": "application/json",
+          },
+          body: crossBody,
+        }),
+      ),
+      callWorker(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${key2.rawKey}`,
+            "Content-Type": "application/json",
+          },
+          body: crossBody,
+        }),
+      ),
+    ]);
+    expect(resT1.status).toBe(200);
+    expect(resT2.status).toBe(200);
+    expect(upstreamCalls).toBe(2);
+    expect(resT1.headers.get("x-gw-coalesced")).toBeNull();
+    expect(resT2.headers.get("x-gw-coalesced")).toBeNull();
+
+    // 6c. Leader 502 releases followers cleanly without deadlock
+    mode = "fail_502";
+    const failBody = JSON.stringify({
+      model: "auto:fastest",
+      temperature: 0,
+      messages: [{ role: "user", content: "Fail release prompt 6c" }],
+    });
+    const failRes = await Promise.all([
+      callWorker(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${key1.rawKey}`,
+            "Content-Type": "application/json",
+          },
+          body: failBody,
+        }),
+      ),
+      callWorker(
+        new Request("http://gateway.local/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${key1.rawKey}`,
+            "Content-Type": "application/json",
+          },
+          body: failBody,
+        }),
+      ),
+    ]);
+    expect(failRes.every((r) => r.status === 502)).toBe(true);
+  });
 });

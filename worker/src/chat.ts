@@ -610,15 +610,21 @@ export async function executeChatPipeline(
       );
     }
 
-    const [rlSettled, l1Settled] = await Promise.allSettled([
+    const [rlSettled, l1Settled, healthSettled] = await Promise.allSettled([
       runRateLimitCheck(effectiveEstTokens),
       lookupExactCache(env, exactCacheKey, auth.tenantId, nowSec, ctx, {
         deferHitRecord: true,
         useL0: false,
       }),
+      healthMap !== null
+        ? Promise.resolve(healthMap)
+        : loadProviderHealthRaw(env.DB, nowSec),
     ]);
     if (rlSettled.status === "rejected") {
       throw rlSettled.reason;
+    }
+    if (healthSettled.status === "fulfilled") {
+      healthMap = healthSettled.value;
     }
     pipelineOpts?.onPromptResolved?.(resolved.prompt);
 

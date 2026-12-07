@@ -1,5 +1,5 @@
 import { env } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { GatewayError } from "../src/errors";
 import {
   checkAndIncrementRateLimit,
@@ -358,5 +358,86 @@ describe("Task 3: Atomic D1 Rate Limiting (rpm, rpd, tpm, daily_budget_usd)", ()
     await expect(
       checkAndIncrementRateLimit(env.DB, auth, 10, nowSec),
     ).rejects.toMatchObject({ status: 402, code: "budget_exceeded" });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("8. Cycle 4: collapses RPM + conditional RPD increment into 1 db.batch call and protects RPD on RPM 429", async () => {
+    const nowSec = Math.floor(Date.parse("2026-12-03T16:10:15Z") / 1000);
+    const minuteBucket = Math.floor(nowSec / 60);
+    const auth = makeAuth({
+      apiKeyId: "key_cycle4_batch",
+      tenantId: "ten_cycle4_batch",
+      rpmLimit: 3,
+      rpdLimit: 10,
+      tpmLimit: 0,
+      dailyBudgetUsd: 0,
+    });
+    const preloadedSnapshot = {
+      minuteBucket,
+      utcDay: "20261203",
+      currentRpm: 0,
+      currentRpd: 0,
+      currentTpm: 0,
+      windowMicroUsd: 0,
+    };
+
+    const batchSpy = vi.spyOn(env.DB, "batch");
+    const prepareSpy = vi.spyOn(env.DB, "prepare");
+
+    // 3 allowed calls: each with preloadedSnapshot issues 1 db.batch call (no separate .first() round-trips)
+    for (let i = 0; i < 3; i++) {
+      await checkAndIncrementRateLimit(env.DB, auth, 10, nowSec, preloadedSnapshot);
+    }
+    expect(batchSpy).toHaveBeenCalledTimes(3);
+    expect(prepareSpy.mock.calls.filter((c) => String(c[0]).includes("FROM rate_limit_windows"))).toHaveLength(0);
+
+    // 4th call hits RPM limit in D1 (no preloaded currentRpm): rejected 429 must NOT touch RPD!
+    await expect(
+      checkAndIncrementRateLimit(env.DB, auth, 10, nowSec, preloadedSnapshot),
+    ).rejects.toMatchObject({
+      status: 429,
+      code: "rate_limit_exceeded",
+      retryAfterSec: 45,
+    });
+
+    batchSpy.mockRestore();
+    prepareSpy.mockRestore();
+
+    const rpdAfter = await env.DB.prepare(
+      "SELECT count FROM rate_limit_windows WHERE scope_key = ?1 AND window_type = 'rpd'",
+    )
+      .bind("rpd:key_cycle4_batch:20261203")
+      .first<{ count: number }>();
+    expect(rpdAfter?.count).toBe(3);
+
+    // Saturated RPD (higher RPM limit) still rejects with dayRetryAfterSec
+    const rpdSatAuth = makeAuth({
+      apiKeyId: "key_cycle4_rpd_sat",
+      tenantId: "ten_cycle4_rpd_sat",
+      rpmLimit: 10,
+      rpdLimit: 2,
+      tpmLimit: 0,
+      dailyBudgetUsd: 0,
+    });
+    const freshSnap = {
+      minuteBucket,
+      utcDay: "20261203",
+      currentRpm: 0,
+      currentRpd: 0,
+      currentTpm: 0,
+      windowMicroUsd: 0,
+    };
+    await checkAndIncrementRateLimit(env.DB, rpdSatAuth, 10, nowSec, freshSnap);
+    await checkAndIncrementRateLimit(env.DB, rpdSatAuth, 10, nowSec, freshSnap);
+    await expect(
+      checkAndIncrementRateLimit(env.DB, rpdSatAuth, 10, nowSec, freshSnap),
+    ).rejects.toMatchObject({
+      status: 429,
+      code: "rate_limit_exceeded",
+      retryAfterSec: Math.floor(Date.parse("2026-12-04T00:00:00Z") / 1000) - nowSec,
+    });
   });
 });

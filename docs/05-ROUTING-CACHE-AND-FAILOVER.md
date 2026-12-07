@@ -59,7 +59,10 @@ Trong đó:
 ```
 - **Ngưỡng mở mạch (`CLOSED -> OPEN`):** `3` lỗi liên tiếp (`401`, `402`, `403`, `408`, `429`, `>= 500`, hoặc TTFT timeout). Lỗi payload phía client (`400`/`422`) dừng ngay (`400 invalid_request`) và **không** phạt `provider_health`.
 - **Thời gian hạ nhiệt (`cooldown`):** `60 giây` mặc định cho lỗi tạm thời (`429` có `Retry-After` lấy `max(60s, Retry-After)`), nhưng các lỗi billing/auth bền vững (`http_402`, `http_401`) nhảy thẳng **`300 giây`** (`MAX_COOLDOWN_SEC`) ngay khi mở mạch để tránh re-probe liên tục mỗi phút; nhân đôi tối đa `300 giây` nếu `HALF_OPEN` probe tiếp tục thất bại.
-- **Tối ưu CPU trên Edge:** Isolate cache `provider_health` trong RAM tối đa `15 giây` để tránh đọc D1 lặp lại mỗi request; khi có lỗi chuyển mạch mới ghi thẳng D1.
+- **Tối ưu CPU & D1 Round-Trip trên Edge:**
+  - Isolate cache `provider_health` trong RAM tối đa `15 giây` và tải song song với `checkAndIncrementRateLimit` + `lookupExactCache` khi miss L0 (`Promise.allSettled`) để loại bỏ thêm `1` D1 RTT nối tiếp khi isolate mới khởi tạo; chỉ ghi thẳng D1 khi có lỗi chuyển mạch.
+  - **`verifyVirtualKeyWithRateLimit` + Single-Batch RPM/Conditional-RPD (`ratelimit.ts`, `auth.ts`):** Mọi endpoint data-plane (`/v1/chat/completions`, `/v1/decisions`, `/v1/live/token`, `/v1/embeddings`, `/v1/models`, `/mcp`) prefetch 4 scalar counter trong cùng `1` D1 `SELECT` khi xác thực Bearer key (tính `hmacKeyHash` qua bounded LRU `128` mục trong RAM isolate nhưng **luôn** đọc live `is_active`/`expires_at` từ D1 để thu hồi `DELETE /admin/keys/:id -> 401` có hiệu lực tức thì mọi PoP), đồng thời đọc song song JSON request body (`preReadBodyPromise` chỉ chạy sau khi có header auth, luôn giữ thứ tự `401 -> 403 -> 413/400`).
+  - **1 D1 Batch Round-Trip cho Rate Limit (`db.batch` + `WHERE changes() > 0`):** Gộp tăng `rpm` và tăng `rpd` thành **duy nhất `1` `env.DB.batch([...])`**, trong đó câu `rpd` chỉ chạy khi `changes() > 0` từ câu `rpm` cùng batch — cắt hoàn toàn `1` D1 network round-trip (`~90–130 ms`) khỏi mọi request trên cả 6 endpoint mà **tuyệt đối không** đốt RPD khi burst `429` vượt trần RPM.
 
 ---
 

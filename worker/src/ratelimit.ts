@@ -98,6 +98,31 @@ function buildAtomicCounterIncrement(
 }
 
 /**
+ * Conditionally increments the daily RPD counter in the same `db.batch(...)`
+ * transaction as the minute RPM increment. Relying on SQLite `changes() > 0`
+ * (and `WHERE` to avoid INSERT..SELECT..ON CONFLICT parsing ambiguity) ensures
+ * 429 RPM bursts never consume daily RPD quota while saving a D1 round-trip.
+ */
+function buildConditionalRpdIncrement(
+  db: D1Database,
+  scopeKey: string,
+  expiresAt: number,
+  limit: number,
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `INSERT INTO rate_limit_windows (scope_key, window_type, count, expires_at)
+       SELECT ?1, 'rpd', 1, ?2
+       WHERE changes() > 0
+       ON CONFLICT(scope_key, window_type) DO UPDATE SET
+         count = rate_limit_windows.count + 1
+       WHERE rate_limit_windows.count < ?3
+       RETURNING count`,
+    )
+    .bind(scopeKey, expiresAt, limit);
+}
+
+/**
  * Estimates input token count using ~3.2 chars/token, returning a safe
  * non-negative integer even for unserializable or empty payloads.
  */
@@ -458,15 +483,25 @@ export async function checkAndIncrementRateLimit(
     );
   }
 
-  // Enforce RPM before touching RPD so 429 RPM bursts never burn daily RPD.
-  const rpmRow = await buildAtomicCounterIncrement(
-    db,
-    win.minuteScopeRpm,
-    "rpm",
-    win.minuteExpiresAt,
-    auth.rpmLimit,
-  ).first<{ count?: number }>();
+  // Enforce RPM before touching RPD in a single D1 batch round-trip so 429
+  // RPM bursts never burn daily RPD (`changes() > 0` gates RPD on RPM commit).
+  const [rpmBatchRes, rpdBatchRes] = await db.batch([
+    buildAtomicCounterIncrement(
+      db,
+      win.minuteScopeRpm,
+      "rpm",
+      win.minuteExpiresAt,
+      auth.rpmLimit,
+    ),
+    buildConditionalRpdIncrement(
+      db,
+      win.dayScopeRpd,
+      win.rpdExpiresAt,
+      auth.rpdLimit,
+    ),
+  ]);
 
+  const rpmRow = rpmBatchRes?.results?.[0] as { count?: number } | undefined;
   if (!rpmRow || typeof rpmRow.count !== "number") {
     throw new GatewayError(
       429,
@@ -476,14 +511,7 @@ export async function checkAndIncrementRateLimit(
     );
   }
 
-  const rpdRow = await buildAtomicCounterIncrement(
-    db,
-    win.dayScopeRpd,
-    "rpd",
-    win.rpdExpiresAt,
-    auth.rpdLimit,
-  ).first<{ count?: number }>();
-
+  const rpdRow = rpdBatchRes?.results?.[0] as { count?: number } | undefined;
   if (!rpdRow || typeof rpdRow.count !== "number") {
     throw new GatewayError(
       429,

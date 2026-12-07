@@ -178,6 +178,7 @@ export async function handleEmbeddings(
   auth: AuthContext,
   requestId: string,
   rateLimitSnapshot?: RateLimitSnapshot,
+  preReadBodyPromise?: Promise<{ data: unknown; rawChars: number }>,
 ): Promise<Response> {
   if (!auth.scopes.includes("embed")) {
     throw new GatewayError(
@@ -191,7 +192,9 @@ export async function handleEmbeddings(
     env.MAX_REQUEST_BYTES,
     DEFAULT_MAX_REQUEST_BYTES,
   );
-  const rawBody = await parseJsonBody<unknown>(req, maxBytes);
+  const rawBody = preReadBodyPromise
+    ? (await preReadBodyPromise).data
+    : await parseJsonBody<unknown>(req, maxBytes);
   const { texts, requestedModel } = validateEmbeddingsBody(rawBody);
 
   const sessionId = parseSessionHeader(req);

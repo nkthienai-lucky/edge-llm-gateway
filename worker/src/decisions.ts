@@ -612,6 +612,7 @@ export async function handleDecisions(
   auth: AuthContext,
   requestId: string,
   prefetchedRateLimit?: RateLimitSnapshot,
+  preReadBodyPromise?: Promise<{ data: unknown; rawChars: number }>,
 ): Promise<Response> {
   if (!auth.scopes.includes("decisions") && !auth.scopes.includes("chat")) {
     throw new GatewayError(
@@ -634,7 +635,9 @@ export async function handleDecisions(
     env.MAX_REQUEST_BYTES,
     DEFAULT_MAX_REQUEST_BYTES,
   );
-  const { data: rawBody } = await parseJsonBodyWithLength<unknown>(req, maxBytes);
+  const { data: rawBody } = preReadBodyPromise
+    ? await preReadBodyPromise
+    : await parseJsonBodyWithLength<unknown>(req, maxBytes);
   const validated = validateDecisionRequest(rawBody, env);
 
   const startMs = Date.now();

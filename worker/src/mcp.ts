@@ -13,7 +13,11 @@ import {
   truncateChars,
 } from "./llmops";
 import { listActivePrompts, loadPromptBySpec } from "./prompts";
-import { checkAndIncrementRateLimit, estimateInputTokens } from "./ratelimit";
+import {
+  checkAndIncrementRateLimit,
+  estimateInputTokens,
+  type RateLimitSnapshot,
+} from "./ratelimit";
 import { redactPiiText, redactSecrets } from "./redact";
 import { validateJsonAgainstSchema } from "./schema-check";
 import { writeTelemetryWaitUntil } from "./telemetry";
@@ -336,6 +340,7 @@ async function runChatTool(
   auth: AuthContext,
   requestId: string,
   onPromptResolved?: (prompt: ResolvedPrompt | null) => void,
+  prefetchedRateLimit?: RateLimitSnapshot,
 ): Promise<{
   text: string;
   provider: string;
@@ -345,6 +350,13 @@ async function runChatTool(
   promptVersion: string | null;
 }> {
   requireChatScope(auth);
+  const pipelineOpts =
+    onPromptResolved || prefetchedRateLimit
+      ? {
+          ...(onPromptResolved ? { onPromptResolved } : {}),
+          ...(prefetchedRateLimit ? { rateLimitSnapshot: prefetchedRateLimit } : {}),
+        }
+      : undefined;
   const res = await executeChatPipeline(
     syntheticReq,
     chatBody,
@@ -352,7 +364,7 @@ async function runChatTool(
     ctx,
     auth,
     requestId,
-    onPromptResolved ? { onPromptResolved } : undefined,
+    pipelineOpts,
   );
   const parsed = (await res.json()) as Record<string, unknown>;
 
@@ -374,6 +386,7 @@ async function handleToolComplete(
   ctx: ExecutionContext,
   auth: AuthContext,
   requestId: string,
+  prefetchedRateLimit?: RateLimitSnapshot,
 ): Promise<Response> {
   if (typeof args.prompt !== "string" || args.prompt.trim().length === 0) {
     return jsonRpcError(
@@ -445,6 +458,8 @@ async function handleToolComplete(
     ctx,
     auth,
     requestId,
+    undefined,
+    prefetchedRateLimit,
   );
   const payload = {
     text: out.text,
@@ -467,6 +482,7 @@ async function handleToolExtractJson(
   ctx: ExecutionContext,
   auth: AuthContext,
   requestId: string,
+  prefetchedRateLimit?: RateLimitSnapshot,
 ): Promise<Response> {
   if (typeof args.text !== "string" || args.text.trim().length === 0) {
     return jsonRpcError(
@@ -534,6 +550,8 @@ async function handleToolExtractJson(
     ctx,
     auth,
     requestId,
+    undefined,
+    prefetchedRateLimit,
   );
   const checked = validateJsonOutput(out.text, jsonSchemaObj);
   const payload = {
@@ -559,11 +577,18 @@ async function handleToolProviderStatus(
   ctx: ExecutionContext,
   auth: AuthContext,
   requestId: string,
+  prefetchedRateLimit?: RateLimitSnapshot,
 ): Promise<Response> {
   const startedMs = Date.now();
   const nowSec = Math.floor(startedMs / 1000);
   try {
-    await checkAndIncrementRateLimit(env.DB, auth, 0, nowSec);
+    await checkAndIncrementRateLimit(
+      env.DB,
+      auth,
+      0,
+      nowSec,
+      prefetchedRateLimit,
+    );
   } catch (err) {
     if (err instanceof GatewayError && err.status === 429) {
       const strict =
@@ -610,6 +635,7 @@ async function handleToolEvalPrompt(
   ctx: ExecutionContext,
   auth: AuthContext,
   requestId: string,
+  prefetchedRateLimit?: RateLimitSnapshot,
 ): Promise<Response> {
   if (
     typeof args.prompt_slug !== "string" ||
@@ -695,6 +721,7 @@ async function handleToolEvalPrompt(
     (prompt) => {
       promptHolder.resolved = prompt;
     },
+    prefetchedRateLimit,
   );
   const effectiveSchema =
     expectedSchema ??
@@ -728,6 +755,7 @@ async function handleToolDecide(
   ctx: ExecutionContext,
   auth: AuthContext,
   requestId: string,
+  prefetchedRateLimit?: RateLimitSnapshot,
 ): Promise<Response> {
   if (!auth.scopes.includes("decisions") && !auth.scopes.includes("chat")) {
     throw new GatewayError(
@@ -759,7 +787,13 @@ async function handleToolDecide(
   const estTokens = Math.max(16, estimateInputTokens(validated));
 
   try {
-    await checkAndIncrementRateLimit(env.DB, auth, estTokens, nowSec);
+    await checkAndIncrementRateLimit(
+      env.DB,
+      auth,
+      estTokens,
+      nowSec,
+      prefetchedRateLimit,
+    );
   } catch (err) {
     if (err instanceof GatewayError && err.status === 429) {
       emitRateLimit429TelemetryWaitUntil(ctx, env, auth, {
@@ -860,6 +894,7 @@ async function handleToolsCall(
   ctx: ExecutionContext,
   auth: AuthContext,
   requestId: string,
+  prefetchedRateLimit?: RateLimitSnapshot,
 ): Promise<Response> {
   if (!isPlainObject(params)) {
     return jsonRpcError(rpcId, -32602, "Invalid params: expected an object.");
@@ -893,6 +928,7 @@ async function handleToolsCall(
           ctx,
           auth,
           requestId,
+          prefetchedRateLimit,
         );
       case "gateway_extract_json":
         return await handleToolExtractJson(
@@ -903,9 +939,18 @@ async function handleToolsCall(
           ctx,
           auth,
           requestId,
+          prefetchedRateLimit,
         );
       case "gateway_provider_status":
-        return await handleToolProviderStatus(rpcId, req, env, ctx, auth, requestId);
+        return await handleToolProviderStatus(
+          rpcId,
+          req,
+          env,
+          ctx,
+          auth,
+          requestId,
+          prefetchedRateLimit,
+        );
       case "gateway_eval_prompt":
         return await handleToolEvalPrompt(
           rpcId,
@@ -915,6 +960,7 @@ async function handleToolsCall(
           ctx,
           auth,
           requestId,
+          prefetchedRateLimit,
         );
       case "gateway_decide":
         return await handleToolDecide(
@@ -925,6 +971,7 @@ async function handleToolsCall(
           ctx,
           auth,
           requestId,
+          prefetchedRateLimit,
         );
       default:
         return jsonRpcError(rpcId, -32602, `Unknown tool '${toolName}'.`);
@@ -1001,6 +1048,8 @@ export async function handleMcpRequest(
   ctx: ExecutionContext,
   auth: AuthContext,
   requestId: string,
+  prefetchedRateLimit?: RateLimitSnapshot,
+  preReadBodyPromise?: Promise<{ data: unknown; rawChars: number }>,
 ): Promise<Response> {
   if (!auth.scopes.includes("mcp")) {
     throw new GatewayError(
@@ -1017,7 +1066,9 @@ export async function handleMcpRequest(
 
   let rawBody: unknown;
   try {
-    rawBody = await parseJsonBody<unknown>(req, maxBytes);
+    rawBody = preReadBodyPromise
+      ? (await preReadBodyPromise).data
+      : await parseJsonBody<unknown>(req, maxBytes);
   } catch (err) {
     if (err instanceof GatewayError && err.code === "invalid_request") {
       return jsonRpcError(null, -32700, "Parse error");
@@ -1094,6 +1145,7 @@ export async function handleMcpRequest(
         ctx,
         auth,
         requestId,
+        prefetchedRateLimit,
       );
 
     default:

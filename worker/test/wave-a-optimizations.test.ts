@@ -4,7 +4,11 @@ import {
   waitOnExecutionContext,
 } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { verifyVirtualKeyWithRateLimit } from "../src/auth";
+import {
+  clearHmacDigestCacheForTest,
+  hmacKeyHash,
+  verifyVirtualKeyWithRateLimit,
+} from "../src/auth";
 import {
   buildRecordCacheHitStatement,
   clearL0CacheForDb,
@@ -107,6 +111,7 @@ describe("Wave A: Extreme Edge Worker Optimizations", () => {
     clearPromptCacheForTest();
     clearL0CacheForDb(env.DB);
     clearSemanticEmbeddingCacheForTest();
+    clearHmacDigestCacheForTest();
     await env.DB.batch([
       env.DB.prepare("DELETE FROM exact_cache"),
       env.DB.prepare("DELETE FROM provider_health"),
@@ -944,5 +949,54 @@ describe("Wave A: Extreme Edge Worker Optimizations", () => {
       ),
     ]);
     expect(failRes.every((r) => r.status === 502)).toBe(true);
+  });
+
+  it("7. Cycle 4: hmacKeyHash LRU caches digests, bounds size at 128, and keeps revocation live", async () => {
+    clearHmacDigestCacheForTest();
+    const signSpy = vi.spyOn(crypto.subtle, "sign");
+
+    const digest1 = await hmacKeyHash("pepper-a", "gw_live_test_1");
+    const digest2 = await hmacKeyHash("pepper-a", "gw_live_test_1");
+    const digestOtherPepper = await hmacKeyHash("pepper-b", "gw_live_test_1");
+
+    expect(digest1).toBe(digest2);
+    expect(digest1).not.toBe(digestOtherPepper);
+    expect(signSpy).toHaveBeenCalledTimes(2);
+
+    // Fill past 128 entries to verify bounded LRU eviction without unbounded growth
+    for (let i = 0; i < 130; i++) {
+      await hmacKeyHash("pepper-a", `gw_live_evict_${i}`);
+    }
+    const callsBeforeEvictedLookup = signSpy.mock.calls.length;
+    const recomputedOldest = await hmacKeyHash("pepper-a", "gw_live_test_1");
+    expect(recomputedOldest).toBe(digest1);
+    expect(signSpy.mock.calls.length).toBe(callsBeforeEvictedLookup + 1);
+    signSpy.mockRestore();
+
+    // Key revocation (DELETE /admin/keys/:id) must still take effect immediately -> 401
+    const created = await createVirtualKey({ rpmLimit: 50 });
+    const okRes = await callWorker(
+      new Request("http://gateway.local/v1/models", {
+        method: "GET",
+        headers: { Authorization: `Bearer ${created.rawKey}` },
+      }),
+    );
+    expect(okRes.status).toBe(200);
+
+    const revokeRes = await callWorker(
+      new Request(`http://gateway.local/admin/keys/${created.id}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${env.ADMIN_TOKEN}` },
+      }),
+    );
+    expect(revokeRes.status).toBe(200);
+
+    const revokedRes = await callWorker(
+      new Request("http://gateway.local/v1/models", {
+        method: "GET",
+        headers: { Authorization: `Bearer ${created.rawKey}` },
+      }),
+    );
+    expect(revokedRes.status).toBe(401);
   });
 });

@@ -216,9 +216,16 @@ export default {
           pathname === "/v1/decisions" ||
           pathname === "/v1/live/token" ||
           pathname === "/v1/embeddings" ||
-          pathname === "/v1/models";
+          pathname === "/v1/models" ||
+          pathname === "/mcp";
+        const isJsonPostPrefetchPath =
+          pathname === "/v1/chat/completions" ||
+          pathname === "/v1/decisions" ||
+          pathname === "/v1/live/token" ||
+          pathname === "/v1/embeddings" ||
+          pathname === "/mcp";
         const preReadBodyPromise =
-          pathname === "/v1/chat/completions" &&
+          isJsonPostPrefetchPath &&
           req.method === "POST" &&
           (req.headers.has("authorization") || req.headers.has("x-internal-token"))
             ? parseJsonBodyWithLength<unknown>(
@@ -267,6 +274,7 @@ export default {
             auth,
             requestId,
             rateLimitSnapshot,
+            preReadBodyPromise,
           );
           return withRequestId(res, requestId);
         }
@@ -286,6 +294,7 @@ export default {
             auth,
             requestId,
             rateLimitSnapshot,
+            preReadBodyPromise,
           );
           return withRequestId(res, requestId);
         }
@@ -305,6 +314,7 @@ export default {
             auth,
             requestId,
             rateLimitSnapshot,
+            preReadBodyPromise,
           );
           return withRequestId(res, requestId);
         }
@@ -336,7 +346,15 @@ export default {
               "Method not allowed; use POST /mcp for Stateless Streamable HTTP.",
             );
           }
-          const res = await handleMcpRequest(req, env, ctx, auth, requestId);
+          const res = await handleMcpRequest(
+            req,
+            env,
+            ctx,
+            auth,
+            requestId,
+            rateLimitSnapshot,
+            preReadBodyPromise,
+          );
           return withRequestId(res, requestId);
         }
 

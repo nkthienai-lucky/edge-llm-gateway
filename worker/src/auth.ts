@@ -12,7 +12,13 @@ export type PrefetchedRateLimitState = RateLimitSnapshot;
 
 const SECONDS_PER_MINUTE = 60;
 const SECONDS_PER_DAY = 86400;
+const HMAC_DIGEST_CACHE_MAX = 128;
 const hmacKeyCache = new Map<string, CryptoKey>();
+const hmacDigestCache = new Map<string, string>();
+
+export function clearHmacDigestCacheForTest(): void {
+  hmacDigestCache.clear();
+}
 
 interface ApiKeyAuthRow {
   api_key_id: string;
@@ -104,19 +110,31 @@ async function getHmacCryptoKey(pepper: string): Promise<CryptoKey> {
 }
 
 /**
- * Computes lowercase hex HMAC-SHA256(pepper, rawKey) for virtual key lookup.
+ * Computes lowercase hex HMAC-SHA256(pepper, rawKey) for virtual key lookup,
+ * using a bounded per-isolate LRU cache to avoid repeating WebCrypto work
+ * while keeping D1 key status (`is_active` / `expires_at`) 100% live.
  */
 export async function hmacKeyHash(
   pepper: string,
   rawKey: string,
 ): Promise<string> {
+  const cacheKey = `${pepper}\0${rawKey}`;
+  const cached = hmacDigestCache.get(cacheKey);
+  if (cached !== undefined) {
+    hmacDigestCache.delete(cacheKey);
+    hmacDigestCache.set(cacheKey, cached);
+    return cached;
+  }
+
   const key = await getHmacCryptoKey(pepper);
   const signature = await crypto.subtle.sign(
     "HMAC",
     key,
     TEXT_ENCODER.encode(rawKey),
   );
-  return bytesToHex(new Uint8Array(signature));
+  const digest = bytesToHex(new Uint8Array(signature));
+  setBoundedMapEntry(hmacDigestCache, cacheKey, digest, HMAC_DIGEST_CACHE_MAX);
+  return digest;
 }
 
 /**

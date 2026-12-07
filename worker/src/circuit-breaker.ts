@@ -301,7 +301,12 @@ export function buildProviderOutcomeFailureStatement(
     retryAfterSec !== null && Number.isFinite(retryAfterSec) && retryAfterSec > 0
       ? Math.floor(retryAfterSec)
       : 0;
-  const baseCooldown = Math.max(BASE_COOLDOWN_SEC, retryFloor);
+  const isPersistentBillingOrAuthError =
+    errorCode === "http_402" || errorCode === "http_401";
+  const baseCooldown = Math.max(
+    isPersistentBillingOrAuthError ? MAX_COOLDOWN_SEC : BASE_COOLDOWN_SEC,
+    retryFloor,
+  );
   const initialState: CircuitState = FAILURE_THRESHOLD <= 1 ? "OPEN" : "CLOSED";
   const initialCooldownUntil = FAILURE_THRESHOLD <= 1 ? ts + baseCooldown : 0;
 

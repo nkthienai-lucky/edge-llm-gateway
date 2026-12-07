@@ -958,7 +958,7 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
       expect(data.choices[0].message.content).toBe("Fallback worked");
     });
 
-    it("returns 502 all_providers_failed (max 3 attempts) and never leaks gsk_SECRET_LEAK in response or request_logs", async () => {
+    it("returns 502 all_providers_failed (max 4 attempts) and never leaks gsk_SECRET_LEAK in response or request_logs", async () => {
       const chatKey = await createTestVirtualKey();
       let calls = 0;
 
@@ -981,14 +981,14 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
             "Content-Type": "application/json",
           },
           body: JSON.stringify({
-            model: "auto:fastest",
+            model: "auto:smart",
             messages: [{ role: "user", content: "All fail" }],
           }),
         }),
       );
 
       expect(res.status).toBe(502);
-      expect(calls).toBe(3); // initial + max 2 failovers
+      expect(calls).toBe(4); // initial + max 3 failovers
       const rawText = await res.text();
       expect(rawText).not.toContain("gsk_SECRET_LEAK");
       const parsed = JSON.parse(rawText) as {
@@ -1265,6 +1265,105 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
         error: { code: string };
       };
       expect(timeoutBody.error.code).toBe("upstream_timeout");
+    });
+
+    it("applies 15s TTFT floor per attempt for proxyllm when ttftTimeoutMs >= 1000 without affecting fast unit-test budgets", async () => {
+      const delays: number[] = [];
+      const realSetTimeout = globalThis.setTimeout;
+      const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+        cb: (...args: unknown[]) => void,
+        delay?: number,
+        ...args: unknown[]
+      ) => {
+        if (typeof delay === "number") {
+          delays.push(delay);
+        }
+        return realSetTimeout(cb, delay, ...args);
+      }) as typeof setTimeout);
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes("api.groq.com")) {
+            return new Response("rate limited", { status: 429 });
+          }
+          return new Response(
+            JSON.stringify({
+              id: "chatcmpl-proxyllm-ok",
+              object: "chat.completion",
+              created: 1796300010,
+              model: "claude-sonnet-5-5",
+              choices: [
+                {
+                  index: 0,
+                  message: { role: "assistant", content: "proxyllm-ok" },
+                  finish_reason: "stop",
+                },
+              ],
+              usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }),
+      );
+
+      const testEnv: Env = {
+        ...env,
+        ...TEST_ENV_OVERRIDES,
+        PROXYLLM_BASE_URL: "https://api.proxyllm.eu/v1",
+        PROXYLLM_API_KEY: "pxy-test-secret",
+        PROXYLLM_MODEL: "claude-sonnet-5-5",
+      };
+      const candidates: ProviderCandidate[] = [
+        { provider: "groq", model: "openai/gpt-oss-20b", score: 0.2 },
+        { provider: "proxyllm", model: "claude-sonnet-5-5", score: 1.5 },
+      ];
+      const reqBody: ChatCompletionRequest = {
+        model: "auto:fastest",
+        messages: [{ role: "user", content: "proxyllm timeout floor check" }],
+        stream: false,
+      };
+
+      try {
+        const prodRes = await executeWithFailover(
+          candidates,
+          reqBody,
+          testEnv,
+          {
+            ttftTimeoutMs: 8000,
+            idleChunkTimeoutMs: 10000,
+            requestId: "req-proxy-floor-1",
+            routeMode: "auto:fastest",
+            cacheStatus: "MISS",
+            onComplete: () => {},
+          },
+        );
+        expect(prodRes.status).toBe(200);
+        expect(prodRes.headers.get("x-gw-provider")).toBe("proxyllm");
+        expect(delays).toContain(8000);
+        expect(delays).toContain(15000);
+
+        delays.length = 0;
+        const fastRes = await executeWithFailover(
+          [{ provider: "proxyllm", model: "claude-sonnet-5-5", score: 1.5 }],
+          reqBody,
+          testEnv,
+          {
+            ttftTimeoutMs: 500,
+            idleChunkTimeoutMs: 500,
+            requestId: "req-proxy-floor-2",
+            routeMode: "explicit",
+            cacheStatus: "BYPASS",
+            onComplete: () => {},
+          },
+        );
+        expect(fastRes.status).toBe(200);
+        expect(delays).toContain(500);
+        expect(delays).not.toContain(15000);
+      } finally {
+        setTimeoutSpy.mockRestore();
+      }
     });
 
     it("normalizes Workers AI streaming chunks into OpenAI chat.completion.chunk SSE", async () => {

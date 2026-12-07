@@ -29,7 +29,8 @@ import type {
   RouteMode,
 } from "./types";
 
-const MAX_ATTEMPTS = 3; // Initial attempt + up to 2 failovers
+const MAX_ATTEMPTS = 4; // Initial attempt + up to 3 failovers
+const SLOW_PROVIDER_MIN_TTFT_MS = 15_000;
 export const MAX_UPSTREAM_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB cap per upstream non-streaming payload
 export const MAX_SSE_BUFFER_BYTES = 1024 * 1024; // 1 MiB cap on unframed SSE buffer
 const MAX_RAW_SSE_CAPTURE_BYTES = 96 * 1024;
@@ -827,9 +828,15 @@ export async function executeWithFailover(
       }
     };
 
+    const attemptTtftTimeoutMs =
+      ttftTimeoutMs >= 1000 &&
+      (candidate.provider === "proxyllm" || candidate.provider === "modal-vllm")
+        ? Math.max(ttftTimeoutMs, SLOW_PROVIDER_MIN_TTFT_MS)
+        : ttftTimeoutMs;
+
     ttftTimer = setTimeout(() => {
       controller.abort(new Error("ttft_timeout"));
-    }, ttftTimeoutMs);
+    }, attemptTtftTimeoutMs);
 
     try {
       // Workers AI binding path

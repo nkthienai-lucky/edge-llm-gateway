@@ -58,7 +58,7 @@ Trong đó:
                                                               └──────────┘
 ```
 - **Ngưỡng mở mạch (`CLOSED -> OPEN`):** `3` lỗi liên tiếp (`401`, `402`, `403`, `408`, `429`, `>= 500`, hoặc TTFT timeout). Lỗi payload phía client (`400`/`422`) dừng ngay (`400 invalid_request`) và **không** phạt `provider_health`.
-- **Thời gian hạ nhiệt (`cooldown`):** `60 giây` cho lần mở đầu (`429` có `Retry-After` thì lấy `max(60s, Retry-After)`), nhân đôi tối đa `300 giây` nếu `HALF_OPEN` probe tiếp tục thất bại.
+- **Thời gian hạ nhiệt (`cooldown`):** `60 giây` mặc định cho lỗi tạm thời (`429` có `Retry-After` lấy `max(60s, Retry-After)`), nhưng các lỗi billing/auth bền vững (`http_402`, `http_401`) nhảy thẳng **`300 giây`** (`MAX_COOLDOWN_SEC`) ngay khi mở mạch để tránh re-probe liên tục mỗi phút; nhân đôi tối đa `300 giây` nếu `HALF_OPEN` probe tiếp tục thất bại.
 - **Tối ưu CPU trên Edge:** Isolate cache `provider_health` trong RAM tối đa `15 giây` để tránh đọc D1 lặp lại mỗi request; khi có lỗi chuyển mạch mới ghi thẳng D1.
 
 ---
@@ -67,9 +67,9 @@ Trong đó:
 
 Theo bài học thực tế về SSE (`knowledge-assistant/LESSONS.md`):
 
-1. **Shared First-Byte Timer (`TTFT_TIMEOUT_MS = 8,000 ms` cho Teacher; nâng lên tối thiểu `15,000 ms` khi `candidates[0].provider === "modal-vllm"`):**
+1. **Shared First-Byte Timer (`TTFT_TIMEOUT_MS = 8,000 ms` mặc định; tự nâng tối thiểu `15,000 ms` mỗi lượt cho `proxyllm` và `modal-vllm` khi `TTFT_TIMEOUT_MS >= 1,000 ms`):**
    - Dùng **1 `AbortController` chung** từ lúc bắt đầu `fetch()` cho đến khi đọc được **token/chunk đầu tiên** (không reset timer giữa bước nhận HTTP header và bước đọc byte đầu tiên, tránh nhân đôi thời gian chờ).
-   - Nếu vượt `TTFT_TIMEOUT_MS` hoặc upstream trả HTTP `401`/`402`/`403`/`408`/`429`/`>= 500` **trước khi gửi byte nào về client** → hủy request cũ và **failover ngay lập tức** sang candidate #2 trong cùng request (tối đa `2` lần thử chuyển mạch để bảo toàn trần subrequest).
+   - Nếu vượt `TTFT_TIMEOUT_MS` hoặc upstream trả HTTP `401`/`402`/`403`/`408`/`429`/`>= 500` **trước khi gửi byte nào về client** → hủy request cũ và **failover ngay lập tức** sang candidate tiếp theo trong cùng request (`MAX_ATTEMPTS = 4`, tức tối đa `3` lần chuyển mạch để đi qua trọn chuỗi Tier-0 tới Tier-1 `proxyllm` ngay cả khi cả `groq`, `gemini` và `custom-openai` cùng lỗi).
 2. **Per-Chunk Idle Read Timer (`IDLE_CHUNK_TIMEOUT_MS = 10,000 ms`):**
    - Sau khi đã bắt đầu stream token về client, **chỉ bọc timer quanh mỗi lần `reader.read()`** và dọn timer ngay khi đọc xong chunk để tránh abort nhầm stream khỏe khi client đọc chậm.
    - Nếu đứt gãy giữa chừng sau khi đã gửi SSE về client → gửi sự kiện lỗi chuẩn và kết thúc `[DONE]` sạch sẽ, không rò raw stack trace.

@@ -994,6 +994,51 @@ describe("Task 4: Smart Router, Precedence Matrix, Filters & Circuit Breaker", (
       );
     });
 
+    it("opens persistent billing/auth errors (http_402/http_401) directly to 300s cooldown while keeping transient 60s default", async () => {
+      const t0 = 1796400000;
+      for (let i = 0; i < 3; i++) {
+        await recordProviderOutcome(
+          env.DB,
+          "custom-openai",
+          false,
+          null,
+          "http_402",
+          null,
+          t0 + i,
+        );
+      }
+      for (let i = 0; i < 3; i++) {
+        await recordProviderOutcome(
+          env.DB,
+          "openrouter",
+          false,
+          null,
+          "http_401",
+          null,
+          t0 + i,
+        );
+      }
+      for (let i = 0; i < 3; i++) {
+        await recordProviderOutcome(
+          env.DB,
+          "groq",
+          false,
+          null,
+          "rate_limited",
+          null,
+          t0 + i,
+        );
+      }
+
+      const health = await loadProviderHealth(env.DB, t0 + 5);
+      expect(health.get("custom-openai")?.circuit_state).toBe("OPEN");
+      expect(health.get("custom-openai")?.cooldown_until).toBe(t0 + 2 + 300);
+      expect(health.get("openrouter")?.circuit_state).toBe("OPEN");
+      expect(health.get("openrouter")?.cooldown_until).toBe(t0 + 2 + 300);
+      expect(health.get("groq")?.circuit_state).toBe("OPEN");
+      expect(health.get("groq")?.cooldown_until).toBe(t0 + 2 + 60);
+    });
+
     it("atomically increments daily_requests + daily_tokens concurrently and prevents day1 stragglers from regressing day2", async () => {
       const day1Late = Math.floor(Date.parse("2026-12-03T23:59:59Z") / 1000);
       const day2Early = Math.floor(Date.parse("2026-12-04T00:00:02Z") / 1000);

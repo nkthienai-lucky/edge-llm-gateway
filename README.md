@@ -2,7 +2,7 @@
 
 > **Self-Improving Multi-LLM AI Gateway, Distillation Flywheel & LLMOps Platform** — tối ưu toàn diện độ trễ, thông lượng, chất lượng và phần cứng theo mặt bằng **cuối 2026 (12/2026)** ở mức chi phí **$0/tháng**.
 
-`edge-llm-gateway` là một cổng điều phối AI chuẩn OpenAI (`/v1/chat/completions`, `/v1/embeddings`, `/v1/models`) kèm **Stateless MCP** (`/mcp`) và vòng lặp **Data Flywheel → QLoRA/BF16-LoRA + DPO → Quantization (`NVFP4`/`GSQ-RCO`/`GGUF`/`AWQ`) → Serving (`BYO-LoRA`/`vLLM+XGrammar`) → LLMOps Gate**:
+`edge-llm-gateway` là một cổng điều phối AI đa giao thức chuẩn OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/models`), Anthropic (`/v1/messages`), Decisions/Live (`/v1/decisions`, `/v1/live/token`) kèm **Stateless MCP** (`/mcp`), **Deep Ops** (`/admin/health/deep`), và vòng lặp **Data Flywheel → QLoRA/BF16-LoRA + DPO → Quantization (`NVFP4`/`GSQ-RCO`/`GGUF`/`AWQ`) → Serving (`BYO-LoRA`/`vLLM+XGrammar`) → LLMOps Gate**:
 
 1. **Tận dụng tối đa nguồn LLM free & proxy khả dụng 12/2026** (`Groq qwen3.8-27b / openai/gpt-oss-20b`, `Google Gemini 3.5 Flash-Lite`, `Mistral AI`, `SambaNova`, `OpenRouter :free`, `Cloudflare Workers AI`, `Custom OpenAI`, `ProxyLLM (claude-sonnet-5-5)`, và tùy chọn `NVIDIA NIM` phi thương mại) qua Smart Router + Circuit Breaker + Failover tự động.
 2. **Tối ưu tốc độ & quota bằng Cache 2 tầng + Prompt Prefix Caching**: L1 Exact Cache (D1 / Upstash Redis) + L2 Semantic Cache (Vectorize + `@cf/qwen/qwen3-embedding-0.6b` `1024d`, ~`9.3M` token/ngày free).
@@ -47,9 +47,9 @@ flowchart LR
 
 ---
 
-## Cấu trúc Repository (M1–M10 Implemented)
+## Cấu trúc Repository (M1–M11 Implemented & Live)
 
-> **Trạng thái hiện tại:** Toàn bộ **M1–M10** đã hoàn thành và kiểm chứng live trên cả Cloudflare Staging & Production! Cụ thể: **M1–M5** CI/CD GitHub Actions push gate (`47669242616` PASS), `0` `exceededCpu`; **M6** chưng cất `372` SFT / `372` DPO `0` leak, Modal `L4` `Qwen/Qwen3.5-4B` BF16 LoRA SFT + DPO (`dpo_lr=2e-6`, `delta_F1=0.0114`), CF BYO-LoRA `6dbbf441-c2ac-476d-99e7-7ba0309bfaf7`, promote `mv-qwen35-4b-bf16-dpo-fp8-v1` lên **`active`** (`schema=95.5%`, `F1=0.863`, `p95_ttft_ms=2338.82`); **M7** vá routing/schema đạt **`64/64`** trên Staging kèm Langfuse v4 + Grafana Cloud; **M8–M9** tối ưu zero-copy (`6.0 ms` CPU), `86.1k RPS` Rust `gw-local`, `792.1 ms` Modal protected-GDN FP8; và **M10** ứng dụng sâu `gemini-decision-1`, `auto:decision`, Gemini Live/Translate ephemeral broker (`/v1/live/token`), `POST /admin/flywheel/auto-judge`, MCP `gateway_decide`, `gemini-4-hydrogen` + Tier-2 `paid-overflow`.
+> **Trạng thái hiện tại:** Toàn bộ **M1–M11** đã hoàn thành và kiểm chứng live trên cả Cloudflare Staging (`2184c8fc`) & Production (`3e86ca9d`)! Cụ thể: **M1–M5** CI/CD GitHub Actions push gate (`47669242616` PASS), `0` `exceededCpu`; **M6** chưng cất `372` SFT / `372` DPO `0` leak, Modal `L4` `Qwen/Qwen3.5-4B` BF16 LoRA SFT + DPO (`dpo_lr=2e-6`, `delta_F1=0.0114`), CF BYO-LoRA `6dbbf441-c2ac-476d-99e7-7ba0309bfaf7`, promote `mv-qwen35-4b-bf16-dpo-fp8-v1` lên **`active`**; **M7** Langfuse v4 + Grafana Cloud; **M8–M9** tối ưu zero-copy, `86.1k RPS` Rust `gw-local`, `792.1 ms` Modal protected-GDN FP8; **M10** `gemini-decision-1` + `auto:decision` + `/v1/live/token` + `auto-judge` + `paid-overflow`; và **M11** 1-RTT D1 Auth/RL batch (`269.39 RPS @ 200 VUs`), Hedged primary-pair racing (`HEDGE_DELAY_MS=2000`, loại trừ `modal-vllm`/`paid-overflow`), Adaptive Multi-Signal Router, Anthropic `/v1/messages` + OpenAI `/v1/responses`, `/admin/health/deep` + webhook cảnh báo, cùng **Grafana Cloud Mimir cumulative OTLP counters** ingest trực tiếp không cần Alloy (`gw_requests_total`, `gw_cache_hits_total`, `gw_hedged_wins_total`).
 
 ```text
 edge-llm-gateway/

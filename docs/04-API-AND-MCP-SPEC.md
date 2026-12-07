@@ -103,6 +103,15 @@ Tương thích OpenAI Chat Completions API (hỗ trợ `stream: true|false`, `re
 ### 2.5 `GET /v1/models`
 Trả danh sách cả **virtual route models** (`auto:fastest`, `auto:smart`, `auto:quota`, `auto:distilled`, `auto:decision`) lẫn các model upstream/student (bao gồm `gemini-decision-1` và 4 model Gemini Live khi `gemini` được cấu hình, không `OPEN`, và thỏa điều kiện privacy). `paid-overflow` chỉ hiển thị cho tenant `pro` hoặc `internal`.
 
+### 2.6 `POST /v1/messages` (Anthropic Messages API)
+Tương thích gốc Anthropic SDK (`claude-haiku-4-5`, `claude-sonnet-4-5`, ..., hỗ trợ cả `x-api-key` lẫn `Authorization: Bearer`) và tái sử dụng toàn bộ `executeChatPipeline` (L0/L1/L2 cache, `X-GW-Cache-Status`, failover/hedged racing, telemetry):
+- Chuyển đổi `system` (string/blocks), `messages`, `tools` & `tool_use` / `tool_result` sang chuẩn nội bộ và ánh xạ ngược `finish_reason` -> `stop_reason` (`end_turn`, `tool_use`, `max_tokens`).
+- Hỗ trợ `stream: true` chuẩn Anthropic SSE (`message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, `message_stop`) và `stream: false` JSON response.
+
+### 2.7 `POST /v1/responses` (OpenAI Responses API)
+Tương thích gốc OpenAI Responses SDK (`instructions`, `input` string hoặc items + `function_call_output`, `max_output_tokens`, `tools`, `text.format` hỗ trợ `json_object` và `json_schema`):
+- Hỗ trợ cả non-stream (`status: "completed"`, `output` message/function_call items, `output_text`) và `stream: true` (`response.created`, `response.output_item.added`, `response.output_text.delta`, `response.output_text.done`, `response.completed`).
+
 ---
 
 ## 3. Stateless MCP Endpoint (`POST /mcp`)
@@ -142,6 +151,7 @@ Tuân thủ đặc tả **MCP Streamable HTTP (stateless JSON-RPC 2.0)** — kh�
 | Method & Path | Mô tả |
 |---|---|
 | `GET /health` | Public liveness check: `{"status":"ok","region":"asia-southeast1"}` |
+| `GET /admin/health/deep` | Diagnostics vận hành sâu (Bearer Admin Token): đo `d1_ping_ms`, trạng thái bindings (`d1`/`ai`/`vectorize`), cấu hình (`hedge_delay_ms`, `cron_auto_judge`), L0 cache hits/misses/singleflight coalesced, `hedged_wins_total`, và EWMA/jitter/error EMA + % quota từng provider |
 | `GET /admin/overview` | Thống kê 24h: tổng request, cache hit rate L1/L2, p50/p95 TTFT, trạng thái circuit breaker từng provider |
 | `GET /admin/logs` | Truy vấn `request_logs` gần nhất theo bộ lọc (`tenant_id`, `provider`, `status_code`, `limit <= 100`) |
 | `POST /admin/keys` · `GET /admin/keys` · `DELETE /admin/keys/:id` | Tạo (trả raw key **đúng 1 lần duy nhất**), liệt kê theo prefix, thu hồi Virtual API Key |

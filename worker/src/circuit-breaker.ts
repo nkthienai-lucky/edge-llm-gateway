@@ -35,6 +35,81 @@ let healthLoadInFlightByDb = new WeakMap<
 >();
 let halfOpenProbeInFlightByDb = new WeakMap<D1Database, Map<ProviderId, number>>();
 
+export interface IsolateProviderSignal {
+  errorEma: number;
+  jitterEmaMs: number;
+  lastTtftMs: number | null;
+  updatedAtMs: number;
+}
+
+const SIGNAL_DECAY_HALF_LIFE_SEC = 60;
+let isolateSignalsByDb = new WeakMap<D1Database, Map<ProviderId, IsolateProviderSignal>>();
+
+export function recordIsolateProviderSignal(
+  db: D1Database | undefined,
+  provider: ProviderId,
+  opts: { ok: boolean; ttftMs?: number | null; nowMs?: number },
+): void {
+  if (!db) {
+    return;
+  }
+  const nowMs = opts.nowMs ?? Date.now();
+  let map = isolateSignalsByDb.get(db);
+  if (!map) {
+    map = new Map<ProviderId, IsolateProviderSignal>();
+    isolateSignalsByDb.set(db, map);
+  }
+  const prev = map.get(provider);
+  const ageSec = prev ? Math.max(0, (nowMs - prev.updatedAtMs) / 1000) : 0;
+  const decay = prev ? Math.pow(0.5, ageSec / SIGNAL_DECAY_HALF_LIFE_SEC) : 1;
+  const decayedErrorEma = prev ? prev.errorEma * decay : 0;
+  const errorEma = 0.3 * (opts.ok ? 0 : 1) + 0.7 * decayedErrorEma;
+
+  let jitterEmaMs = prev ? prev.jitterEmaMs * decay : 0;
+  let lastTtftMs = prev?.lastTtftMs ?? null;
+  if (
+    opts.ok &&
+    typeof opts.ttftMs === "number" &&
+    Number.isFinite(opts.ttftMs) &&
+    opts.ttftMs >= 0
+  ) {
+    if (lastTtftMs !== null) {
+      const diff = Math.abs(opts.ttftMs - lastTtftMs);
+      jitterEmaMs = 0.25 * diff + 0.75 * jitterEmaMs;
+    }
+    lastTtftMs = opts.ttftMs;
+  }
+
+  map.set(provider, {
+    errorEma,
+    jitterEmaMs,
+    lastTtftMs,
+    updatedAtMs: nowMs,
+  });
+}
+
+export function getIsolateProviderSignal(
+  db: D1Database | undefined,
+  provider: ProviderId,
+  nowMs = Date.now(),
+): IsolateProviderSignal | null {
+  if (!db) {
+    return null;
+  }
+  const entry = isolateSignalsByDb.get(db)?.get(provider);
+  if (!entry) {
+    return null;
+  }
+  const ageSec = Math.max(0, (nowMs - entry.updatedAtMs) / 1000);
+  const decay = Math.pow(0.5, ageSec / SIGNAL_DECAY_HALF_LIFE_SEC);
+  return {
+    errorEma: entry.errorEma * decay,
+    jitterEmaMs: entry.jitterEmaMs * decay,
+    lastTtftMs: entry.lastTtftMs,
+    updatedAtMs: entry.updatedAtMs,
+  };
+}
+
 export function clearHalfOpenProbesForTest(): void {
   halfOpenProbeInFlightByDb = new WeakMap();
 }
@@ -110,6 +185,7 @@ export function clearHealthCache(): void {
   healthCacheDb = null;
   healthLoadInFlightByDb = new WeakMap();
   halfOpenProbeInFlightByDb = new WeakMap();
+  isolateSignalsByDb = new WeakMap();
 }
 
 export function clearHealthCacheForTest(): void {

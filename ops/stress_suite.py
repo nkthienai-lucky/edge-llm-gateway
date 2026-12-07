@@ -24,7 +24,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 DEFAULT_STAGING_URL = "https://edge-llm-gateway-staging.khackho01125.workers.dev"
-ALL_SCENARIOS = ("S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9")
+ALL_SCENARIOS = ("S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9", "S10", "S11")
 USER_AGENT = "edge-llm-gateway-stress/1.0"
 
 SCENARIO_SPECS: dict[str, dict[str, Any]] = {
@@ -72,6 +72,16 @@ SCENARIO_SPECS: dict[str, dict[str, Any]] = {
         "name": "80-VU Multi-Endpoint Full-Stack Chaos (Chat/Decisions/Live/Embed/MCP)",
         "base_requests": 400,
         "vus": 80,
+    },
+    "S10": {
+        "name": "Universal Protocols (/v1/messages & /v1/responses) + Hedged Tail + Deep Health Soak",
+        "base_requests": 320,
+        "vus": 48,
+    },
+    "S11": {
+        "name": "200-VU Extreme Edge Concurrency & 1-RTT L0 Latency Proof",
+        "base_requests": 800,
+        "vus": 200,
     },
 }
 
@@ -150,6 +160,8 @@ class ReqMetric:
     sse_done: bool
     is_1102: bool
     coalesced: bool = False
+    hedged: bool = False
+    hedge_winner: str = ""
     token_len: int = 0
     plan_max_ttl: int = 0
     ttl_sec: int = 0
@@ -359,7 +371,7 @@ class StressHttpClient:
                         if len(buf) < 65536:
                             chunks.append(line)
                             buf += line
-                        if b"[DONE]" in line:
+                        if b"[DONE]" in line or b"event: message_stop" in line or b"event: response.completed" in line:
                             sse_done = True
                     raw_body = b"".join(chunks)
                 else:
@@ -434,6 +446,8 @@ class StressHttpClient:
                         sse_done=sse_done,
                         is_1102=is_1102,
                         coalesced=resp_hdrs.get("x-gw-coalesced", "").lower() == "true",
+                        hedged=resp_hdrs.get("x-gw-hedged", "").lower() == "true",
+                        hedge_winner=resp_hdrs.get("x-gw-hedge-winner", ""),
                         token_len=tok_len,
                         plan_max_ttl=plan_max_ttl,
                         ttl_sec=ttl_sec,
@@ -498,6 +512,8 @@ def summarize_metrics(metrics: list[ReqMetric], elapsed_sec: float) -> dict[str,
     error_samples: list[str] = []
     count_1102 = 0
     coalesced_hits = 0
+    hedged_count = 0
+    hedge_secondary_wins = 0
     transport_retries = 0
 
     for m in metrics:
@@ -515,6 +531,10 @@ def summarize_metrics(metrics: list[ReqMetric], elapsed_sec: float) -> dict[str,
             count_1102 += 1
         if m.coalesced:
             coalesced_hits += 1
+        if m.hedged:
+            hedged_count += 1
+            if m.hedge_winner == "secondary":
+                hedge_secondary_wins += 1
         transport_retries += m.transport_retries
         if 200 <= m.status < 300:
             ttfts_ok.append(m.ttft_ms)
@@ -539,6 +559,8 @@ def summarize_metrics(metrics: list[ReqMetric], elapsed_sec: float) -> dict[str,
         "transport_retries": transport_retries,
         "error_1102": count_1102,
         "coalesced_hits": coalesced_hits,
+        "hedged_count": hedged_count,
+        "hedge_secondary_wins": hedge_secondary_wins,
         "statuses": statuses,
         "providers": providers,
         "cache_statuses": cache_statuses,
@@ -1444,6 +1466,237 @@ def run_s9(
     return summarize_metrics(metrics, elapsed)
 
 
+def run_s10(
+    client: StressHttpClient,
+    admin_token: str,
+    main_key: str,
+    scale: float,
+    secrets: list[str],
+) -> dict[str, Any]:
+    nonce = int(time.time())
+    n = scaled_count(320, scale, 16)
+    schema_warmup_body = {
+        "model": "auto:fastest",
+        "instructions": "Return concise JSON matching the schema.",
+        "input": f"[S10R-{nonce}-2] Summarize gateway health as status ok.",
+        "text": {
+            "format": {
+                "type": "json_schema",
+                "name": "health_ack",
+                "schema": {
+                    "type": "object",
+                    "properties": {"status": {"type": "string"}},
+                    "required": ["status"],
+                    "additionalProperties": False,
+                },
+                "strict": False,
+            }
+        },
+    }
+    cold_metric, _ = client.request(
+        "POST",
+        "/v1/responses",
+        body_bytes=json.dumps(schema_warmup_body).encode("utf-8"),
+        headers={"Authorization": f"Bearer {main_key}"},
+        tag="s10_responses_schema_cold",
+        secrets=secrets,
+    )
+    cold_st = cold_metric.status
+
+    def exec_s10(idx: int, _: int) -> ReqMetric:
+        slot = idx % 8
+        if slot == 0:  # Anthropic /v1/messages JSON (x-api-key)
+            return client.request(
+                "POST",
+                "/v1/messages",
+                body_bytes=json.dumps({
+                    "model": "claude-3-5-haiku-latest",
+                    "max_tokens": 128,
+                    "messages": [{"role": "user", "content": f"[S10M-{nonce}-{idx % 12}] Reply with short ACK ok."}],
+                }).encode("utf-8"),
+                headers={"x-api-key": main_key},
+                tag="s10_anthropic_json",
+                secrets=secrets,
+            )[0]
+        if slot == 1:  # Anthropic /v1/messages SSE stream
+            return client.request(
+                "POST",
+                "/v1/messages",
+                body_bytes=json.dumps({
+                    "model": "claude-haiku-4-5",
+                    "max_tokens": 96,
+                    "stream": True,
+                    "messages": [{"role": "user", "content": f"[S10MS-{nonce}-{idx % 8}] Say hi concisely."}],
+                }).encode("utf-8"),
+                headers={"x-api-key": main_key},
+                stream_sse=True,
+                tag="s10_anthropic_sse",
+                secrets=secrets,
+            )[0]
+        if slot == 2:  # OpenAI /v1/responses JSON (alternates json_schema & standard instructions JSON)
+            use_schema = ((idx // 8) % 2) == 0
+            resp_body: dict[str, Any] = {
+                "model": "auto:fastest",
+                "instructions": "Return concise JSON matching the schema." if use_schema else "Answer concisely in 1 short sentence.",
+                "input": f"[S10R-{nonce}-{idx % 4}] Summarize gateway health as status ok." if use_schema else f"[S10RJ-{nonce}-{idx % 6}] Confirm gateway responses protocol ok.",
+            }
+            if use_schema:
+                resp_body["text"] = {
+                    "format": {
+                        "type": "json_schema",
+                        "name": "health_ack",
+                        "schema": {
+                            "type": "object",
+                            "properties": {"status": {"type": "string"}},
+                            "required": ["status"],
+                            "additionalProperties": False,
+                        },
+                        "strict": False,
+                    }
+                }
+            return client.request(
+                "POST",
+                "/v1/responses",
+                body_bytes=json.dumps(resp_body).encode("utf-8"),
+                headers={"Authorization": f"Bearer {main_key}"},
+                tag="s10_responses_json",
+                secrets=secrets,
+            )[0]
+        if slot == 3:  # OpenAI /v1/responses SSE stream
+            return client.request(
+                "POST",
+                "/v1/responses",
+                body_bytes=json.dumps({
+                    "model": "auto:fastest",
+                    "input": f"[S10RS-{nonce}-{idx % 8}] Brief ack ok.",
+                    "stream": True,
+                }).encode("utf-8"),
+                headers={"Authorization": f"Bearer {main_key}"},
+                stream_sse=True,
+                tag="s10_responses_sse",
+                secrets=secrets,
+            )[0]
+        if slot == 4:  # Chat completions (cache MISS/L0 under hedge-enabled env)
+            return client.request(
+                "POST",
+                "/v1/chat/completions",
+                body_bytes=json.dumps({
+                    "model": "auto:fastest",
+                    "stream": False,
+                    "messages": [{"role": "user", "content": f"[S10C-{nonce}-{idx % 16}] Respond ok concisely."}],
+                }).encode("utf-8"),
+                headers={"Authorization": f"Bearer {main_key}"},
+                tag="s10_chat",
+                secrets=secrets,
+            )[0]
+        if slot == 5:  # /v1/decisions
+            return client.request(
+                "POST",
+                "/v1/decisions",
+                body_bytes=json.dumps({
+                    "input": f"[S10D-{nonce}-{idx % 10}] He thong gap su co ket noi Mimir",
+                    "questions": {
+                        "urgent": {"type": "noul", "instructions": "Is this an operational incident?"},
+                    },
+                }).encode("utf-8"),
+                headers={"Authorization": f"Bearer {main_key}"},
+                tag="s10_decisions",
+                secrets=secrets,
+            )[0]
+        if slot == 6:  # /v1/embeddings
+            return client.request(
+                "POST",
+                "/v1/embeddings",
+                body_bytes=json.dumps({
+                    "model": "@cf/qwen/qwen3-embedding-0.6b",
+                    "input": f"[S10E-{nonce}-{idx % 12}] Adaptive router signal health probe",
+                }).encode("utf-8"),
+                headers={"Authorization": f"Bearer {main_key}"},
+                tag="s10_embeddings",
+                secrets=secrets,
+            )[0]
+        return client.request(
+            "POST",
+            "/mcp",
+            body_bytes=json.dumps({
+                "jsonrpc": "2.0",
+                "id": idx + 1,
+                "method": "tools/call",
+                "params": {"name": "gateway_provider_status", "arguments": {}},
+            }).encode("utf-8"),
+            headers={"Authorization": f"Bearer {main_key}"},
+            tag="s10_mcp",
+            secrets=secrets,
+        )[0]
+
+    metrics, elapsed = run_parallel(min(32, n), list(range(n)), exec_s10)
+    summary = summarize_metrics(metrics, elapsed)
+    summary["responses_schema_cold_status"] = cold_st
+    summary["anthropic_ok"] = sum(
+        1 for m in metrics if m.tag.startswith("s10_anthropic") and 200 <= m.status < 300
+    )
+    summary["responses_ok"] = sum(
+        1 for m in metrics if m.tag.startswith("s10_responses") and 200 <= m.status < 300
+    )
+    deep_st, deep_data = admin_json(client, admin_token, "GET", "/admin/health/deep")
+    summary["deep_health_status"] = deep_st
+    if deep_st == 200:
+        summary["deep_health_d1_ping_ms"] = deep_data.get("d1_ping_ms")
+        summary["deep_health_hedged_wins_total"] = deep_data.get("hedged_wins_total")
+        l0_info = deep_data.get("l0_cache")
+        if isinstance(l0_info, dict):
+            summary["deep_health_l0_hits"] = l0_info.get("hits")
+    return summary
+
+
+def run_s11(
+    client: StressHttpClient,
+    main_key: str,
+    scale: float,
+    secrets: list[str],
+) -> dict[str, Any]:
+    nonce = int(time.time())
+    n_hot = scaled_count(800, scale, 40)
+    hot_prompts = [
+        f"[S11-HOT-{nonce}-{k}] Edge 1-RTT L0 benchmark ack ok."
+        for k in range(4)
+    ]
+
+    for hp in hot_prompts:
+        client.request(
+            "POST",
+            "/v1/chat/completions",
+            body_bytes=json.dumps({
+                "model": "auto:fastest",
+                "stream": False,
+                "messages": [{"role": "user", "content": hp}],
+            }).encode("utf-8"),
+            headers={"Authorization": f"Bearer {main_key}"},
+            tag="s11_warmup",
+            secrets=secrets,
+        )
+
+    def exec_s11(idx: int, _: int) -> ReqMetric:
+        hp = hot_prompts[idx % len(hot_prompts)]
+        return client.request(
+            "POST",
+            "/v1/chat/completions",
+            body_bytes=json.dumps({
+                "model": "auto:fastest",
+                "stream": False,
+                "messages": [{"role": "user", "content": hp}],
+            }).encode("utf-8"),
+            headers={"Authorization": f"Bearer {main_key}"},
+            tag="s11_hot_200vu",
+            secrets=secrets,
+        )[0]
+
+    metrics, elapsed = run_parallel(min(200, n_hot), list(range(n_hot)), exec_s11)
+    summary = summarize_metrics(metrics, elapsed)
+    summary["vus_used"] = min(200, n_hot)
+    return summary
+
+
 def evaluate_strict(
     report: dict[str, Any],
     *,
@@ -1512,14 +1765,23 @@ def evaluate_strict(
             if b402 == 0:
                 failures.append("S5: budget_402_count == 0 when --budget-tenant-id was requested")
 
+    s10 = scenarios.get("S10")
+    if isinstance(s10, dict):
+        if "deep_health_status" in s10 and int(s10.get("deep_health_status") or 0) != 200:
+            failures.append(f"S10: deep_health_status={s10.get('deep_health_status')} != 200")
+        if int(s10.get("anthropic_ok", 0) or 0) == 0:
+            failures.append("S10: anthropic_ok == 0")
+        if int(s10.get("responses_ok", 0) or 0) == 0:
+            failures.append("S10: responses_ok == 0")
+
     return failures
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Edge LLM Gateway M10 Stress Suite (S1-S9)")
+    parser = argparse.ArgumentParser(description="Edge LLM Gateway Stress Suite (S1-S11)")
     parser.add_argument("--url", default=DEFAULT_STAGING_URL, help="Target gateway base URL")
     parser.add_argument("--env-file", default=".env.staging", help="Env file with admin token")
-    parser.add_argument("--scenarios", default=",".join(ALL_SCENARIOS), help="Comma-separated list from S1..S9")
+    parser.add_argument("--scenarios", default=",".join(ALL_SCENARIOS), help="Comma-separated list from S1..S11")
     parser.add_argument("--scale", type=float, default=1.0, help="Request volume multiplier (default 1.0)")
     parser.add_argument("--pro-tenant-id", default="", help="Optional existing Pro tenant ID")
     parser.add_argument("--budget-tenant-id", default="", help="Optional existing low-budget tenant ID")
@@ -1655,6 +1917,8 @@ def main(argv: list[str] | None = None) -> int:
             "S7": lambda: run_s7(client, main_key, pro_key, args.scale, secrets, args.include_modal),
             "S8": lambda: run_s8(client, main_key, args.scale, secrets),
             "S9": lambda: run_s9(client, main_key, pro_key, args.scale, secrets),
+            "S10": lambda: run_s10(client, admin_token, main_key, args.scale, secrets),
+            "S11": lambda: run_s11(client, main_key, args.scale, secrets),
         }
 
         for sc in selected:

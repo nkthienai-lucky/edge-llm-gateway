@@ -24,9 +24,33 @@ const DEFAULT_EMBEDDING_TIMEOUT_MS = 8000;
 const ALLOWED_EMBEDDING_MODEL_RE =
   /^@cf\/(?:qwen\/qwen3-embedding-[a-z0-9._-]+|baai\/bge-[a-z0-9._-]+)$/i;
 
-interface ParsedEmbeddingsRequest {
+export interface ParsedEmbeddingsRequest {
   texts: string[];
   requestedModel: string | null;
+}
+
+export function assertSupportedEmbeddingModel(
+  requestedModel: string | null,
+  env: Env,
+): { isExplicitModel: boolean; defaultModel: string } {
+  const defaultModel =
+    env.CF_EMBEDDING_MODEL?.trim() || DEFAULT_EMBEDDING_MODEL;
+  const isExplicitModel =
+    requestedModel !== null && !requestedModel.startsWith("auto:");
+  if (
+    isExplicitModel &&
+    requestedModel !== defaultModel &&
+    requestedModel !== DEFAULT_EMBEDDING_MODEL &&
+    requestedModel !== FALLBACK_EMBEDDING_MODEL &&
+    !ALLOWED_EMBEDDING_MODEL_RE.test(requestedModel)
+  ) {
+    throw new GatewayError(
+      400,
+      "invalid_request",
+      `Unsupported embedding model '${requestedModel}'.`,
+    );
+  }
+  return { isExplicitModel, defaultModel };
 }
 
 function parsePositiveIntEnv(
@@ -42,7 +66,7 @@ function parsePositiveIntEnv(
     : fallback;
 }
 
-function validateEmbeddingsBody(body: unknown): ParsedEmbeddingsRequest {
+export function validateEmbeddingsBody(body: unknown): ParsedEmbeddingsRequest {
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
     throw new GatewayError(
       400,
@@ -198,6 +222,7 @@ export async function handleEmbeddings(
   requestId: string,
   rateLimitSnapshot?: RateLimitSnapshot,
   preReadBodyPromise?: Promise<{ data: unknown; rawChars: number }>,
+  rateLimitAlreadyConsumed = false,
 ): Promise<Response> {
   if (!auth.scopes.includes("embed")) {
     throw new GatewayError(
@@ -246,30 +271,32 @@ export async function handleEmbeddings(
   const privacyStrict =
     req.headers.get("x-data-privacy")?.trim().toLowerCase() === "strict" ||
     auth.privacyMode === "strict";
-  try {
-    await checkAndIncrementRateLimit(
-      env.DB,
-      auth,
-      estTokens,
-      nowSec,
-      rateLimitSnapshot,
-    );
-  } catch (err) {
-    if (err instanceof GatewayError && err.status === 429) {
-      emitRateLimit429TelemetryWaitUntil(ctx, env, auth, {
-        requestId,
-        routeMode: "explicit",
-        errorCode: err.code,
-        totalMs: Date.now() - startMs,
-        createdAtSec: nowSec,
-        sessionId,
-        privacyStrict,
-        inputPreview: privacyStrict
-          ? STRICT_PRIVACY_PLACEHOLDER
-          : truncateChars(texts.join("\n"), MAX_PREVIEW_CHARS),
-      });
+  if (!rateLimitAlreadyConsumed) {
+    try {
+      await checkAndIncrementRateLimit(
+        env.DB,
+        auth,
+        estTokens,
+        nowSec,
+        rateLimitSnapshot,
+      );
+    } catch (err) {
+      if (err instanceof GatewayError && err.status === 429) {
+        emitRateLimit429TelemetryWaitUntil(ctx, env, auth, {
+          requestId,
+          routeMode: "explicit",
+          errorCode: err.code,
+          totalMs: Date.now() - startMs,
+          createdAtSec: nowSec,
+          sessionId,
+          privacyStrict,
+          inputPreview: privacyStrict
+            ? STRICT_PRIVACY_PLACEHOLDER
+            : truncateChars(texts.join("\n"), MAX_PREVIEW_CHARS),
+        });
+      }
+      throw err;
     }
-    throw err;
   }
 
   if (!env.AI) {

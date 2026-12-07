@@ -524,7 +524,7 @@ class TestStressSuite(unittest.TestCase):
         plan = json.loads(proc.stdout)
         self.assertTrue(plan["dry_run"])
         self.assertIs(plan["include_modal"], False)
-        self.assertEqual([s["id"] for s in plan["scenarios"]], ["S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9"])
+        self.assertEqual([s["id"] for s in plan["scenarios"]], ["S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9", "S10", "S11"])
         self.assertGreaterEqual(plan["total_planned_requests"], 3000)
 
         proc_modal = subprocess.run(
@@ -840,6 +840,31 @@ class TestStressSuite(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+    def test_m11_stress_scenarios_s10_s11_and_cumulative_alerts(self) -> None:
+        stress = self._import_stress_suite()
+        self.assertIn("S10", stress.SCENARIO_SPECS)
+        self.assertIn("S11", stress.SCENARIO_SPECS)
+        self.assertEqual(stress.SCENARIO_SPECS["S11"]["vus"], 200)
+
+        alerts_text = (REPO_ROOT / "ops" / "grafana-alerts.yaml").read_text(encoding="utf-8")
+        self.assertIn("aggregationTemporality: 2", alerts_text)
+
+        bad_s10 = {
+            "modal_requests_total": 0,
+            "scenarios": {
+                "S10": {
+                    "error_1102": 0,
+                    "statuses": {"200": 8},
+                    "deep_health_status": 500,
+                    "anthropic_ok": 0,
+                    "responses_ok": 1,
+                }
+            },
+        }
+        errs = stress.evaluate_strict(bad_s10, include_modal=False, budget_requested=False)
+        self.assertTrue(any("deep_health_status" in e for e in errs))
+        self.assertTrue(any("anthropic_ok" in e for e in errs))
 
 
 if __name__ == "__main__":

@@ -72,6 +72,37 @@ interface L0CacheStore {
 }
 
 const l0CacheByDb = new WeakMap<D1Database, L0CacheStore>();
+let l0HitsCount = 0;
+let l0MissesCount = 0;
+let singleflightCoalescedCount = 0;
+
+export interface L0CacheStats {
+  entries: number;
+  totalBytes: number;
+  maxEntries: number;
+  maxBytes: number;
+  ttlMs: number;
+  hits: number;
+  misses: number;
+  singleflightActive: number;
+  singleflightCoalesced: number;
+}
+
+export function getL0CacheStats(db: D1Database | undefined): L0CacheStats {
+  const store = db ? l0CacheByDb.get(db) : undefined;
+  const sf = db ? singleflightByDb.get(db) : undefined;
+  return {
+    entries: store?.entries.size ?? 0,
+    totalBytes: store?.totalBytes ?? 0,
+    maxEntries: L0_MAX_ENTRIES,
+    maxBytes: L0_MAX_BYTES,
+    ttlMs: L0_TTL_MS,
+    hits: l0HitsCount,
+    misses: l0MissesCount,
+    singleflightActive: sf?.size ?? 0,
+    singleflightCoalesced: singleflightCoalescedCount,
+  };
+}
 
 function l0EntryKey(tenantId: string, cacheKey: string): string {
   return `${tenantId}\0${cacheKey}`;
@@ -195,25 +226,30 @@ export function lookupL0Cache(
   nowMs = Date.now(),
 ): L0CacheEntry | null {
   if (!db) {
+    l0MissesCount += 1;
     return null;
   }
   const store = l0CacheByDb.get(db);
   if (!store) {
+    l0MissesCount += 1;
     return null;
   }
   const key = l0EntryKey(tenantId, cacheKey);
   const entry = store.entries.get(key);
   if (!entry) {
+    l0MissesCount += 1;
     return null;
   }
   if (nowMs - entry.cachedAtMs >= L0_TTL_MS || entry.payload.expiresAt <= nowSec) {
     store.entries.delete(key);
     store.totalBytes = Math.max(0, store.totalBytes - l0EntryWeight(entry));
+    l0MissesCount += 1;
     return null;
   }
   // Refresh LRU recency
   store.entries.delete(key);
   store.entries.set(key, entry);
+  l0HitsCount += 1;
   return entry;
 }
 
@@ -283,6 +319,7 @@ export function acquireSingleflightSlot(
     ? SINGLEFLIGHT_WAIT_TIMEOUT_MS - (nowMs - existing.startedAtMs)
     : 0;
   if (existing && remainingWaitMs > 0) {
+    singleflightCoalescedCount += 1;
     let waitTimer: ReturnType<typeof setTimeout> | undefined;
     const boundedPromise = Promise.race<CachedCompletionPayload | null>([
       existing.promise,

@@ -62,6 +62,7 @@ export interface CacheableCompletionInfo {
 export interface FailoverOptions {
   ttftTimeoutMs: number;
   idleChunkTimeoutMs: number;
+  hedgeDelayMs?: number;
   onComplete: (meta: TelemetryRecord) => void;
   onCacheableCompletion?: (info: CacheableCompletionInfo) => void;
   validateResponse?: (
@@ -764,10 +765,750 @@ function classifyFailureError(
   return { errorCode: "network_error", isTimeout: false };
 }
 
+const NO_HEDGE_PROVIDERS: ReadonlySet<ProviderId> = new Set<ProviderId>([
+  "modal-vllm",
+  "paid-overflow",
+]);
+
+let hedgedWinsTotal = 0;
+
+export function getHedgedWinsTotal(): number {
+  return hedgedWinsTotal;
+}
+
+export function resetHedgedWinsForTest(): void {
+  hedgedWinsTotal = 0;
+}
+
+type AttemptOutcome =
+  | { kind: "response"; response: Response }
+  | { kind: "retryable_failure"; failure: FailedAttempt; isTimeout: boolean }
+  | { kind: "hedge_cancelled" };
+
+function canHedgePrimaryPair(
+  candidates: ProviderCandidate[],
+  opts: FailoverOptions,
+  ttftTimeoutMs: number,
+  createdAtSec: number,
+): boolean {
+  const hedgeDelayMs = opts.hedgeDelayMs;
+  if (
+    typeof hedgeDelayMs !== "number" ||
+    !Number.isFinite(hedgeDelayMs) ||
+    hedgeDelayMs < 100 ||
+    hedgeDelayMs >= ttftTimeoutMs - 150
+  ) {
+    return false;
+  }
+  if (candidates.length < 2 || opts.validateResponse) {
+    return false;
+  }
+  const c0 = candidates[0];
+  const c1 = candidates[1];
+  if (NO_HEDGE_PROVIDERS.has(c0.provider) || NO_HEDGE_PROVIDERS.has(c1.provider)) {
+    return false;
+  }
+  if (opts.healthMap) {
+    for (const c of [c0, c1]) {
+      const h = opts.healthMap.get(c.provider);
+      if (
+        h &&
+        (h.circuit_state === "HALF_OPEN" ||
+          (h.circuit_state === "OPEN" && createdAtSec >= h.cooldown_until))
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+async function executeSingleAttempt(params: {
+  candidate: ProviderCandidate;
+  candidateIndex: number;
+  body: ChatCompletionRequest;
+  env: Env;
+  opts: FailoverOptions;
+  requestId: string;
+  routeMode: RouteMode | string;
+  cacheStatus: CacheStatus;
+  promptRef: string | null;
+  experimentRef: string | null;
+  sessionId: string | null;
+  privacyStrict: boolean;
+  collectPreviews: boolean;
+  inputPreview: string | null | undefined;
+  ttftTimeoutMs: number;
+  idleChunkTimeoutMs: number;
+  isStream: boolean;
+  estPromptTokens: number;
+  requestStartMs: number;
+  createdAtSec: number;
+  failedAttempts: FailedAttempt[];
+  isHedgeCancelled?: () => boolean;
+  externalController?: AbortController;
+}): Promise<AttemptOutcome> {
+  const {
+    candidate,
+    candidateIndex,
+    body,
+    env,
+    opts,
+    requestId,
+    routeMode,
+    cacheStatus,
+    promptRef,
+    experimentRef,
+    sessionId,
+    privacyStrict,
+    collectPreviews,
+    inputPreview,
+    ttftTimeoutMs,
+    idleChunkTimeoutMs,
+    isStream,
+    estPromptTokens,
+    requestStartMs,
+    createdAtSec,
+    failedAttempts,
+    isHedgeCancelled,
+  } = params;
+
+  const attemptStartMs = Date.now();
+  const controller = params.externalController ?? new AbortController();
+  let ttftTimer: ReturnType<typeof setTimeout> | undefined;
+  let ttftTimerCleared = false;
+
+  const clearTtftTimer = () => {
+    if (!ttftTimerCleared) {
+      ttftTimerCleared = true;
+      if (ttftTimer !== undefined) {
+        clearTimeout(ttftTimer);
+        ttftTimer = undefined;
+      }
+    }
+  };
+
+  const attemptTtftTimeoutMs =
+    ttftTimeoutMs >= 1000 &&
+    (candidate.provider === "proxyllm" || candidate.provider === "modal-vllm")
+      ? Math.max(ttftTimeoutMs, SLOW_PROVIDER_MIN_TTFT_MS)
+      : ttftTimeoutMs;
+
+  const candidateHealth = opts.healthMap?.get(candidate.provider);
+  const isHalfOpenCandidate =
+    opts.db !== undefined &&
+    candidateHealth !== undefined &&
+    (candidateHealth.circuit_state === "HALF_OPEN" ||
+      (candidateHealth.circuit_state === "OPEN" &&
+        createdAtSec >= candidateHealth.cooldown_until));
+  const heldHalfOpenProbe = isHalfOpenCandidate
+    ? tryAcquireHalfOpenProbe(
+        opts.db,
+        candidate.provider,
+        attemptTtftTimeoutMs + 1000,
+        attemptStartMs,
+      )
+    : false;
+  let handedOffHalfOpenToStream = false;
+
+  ttftTimer = setTimeout(() => {
+    controller.abort(new Error("ttft_timeout"));
+  }, attemptTtftTimeoutMs);
+
+  const checkCancelled = () => Boolean(isHedgeCancelled?.());
+
+  try {
+    // Workers AI binding path
+    if (isWorkersAiProvider(candidate.provider)) {
+      const abortPromise = new Promise<never>((_, reject) => {
+        if (controller.signal.aborted) {
+          reject(new Error("ttft_timeout"));
+          return;
+        }
+        controller.signal.addEventListener(
+          "abort",
+          () => reject(new Error("ttft_timeout")),
+          { once: true },
+        );
+      });
+      const aiResult = await Promise.race([
+        invokeWorkersAi(candidate, body, env),
+        abortPromise,
+      ]);
+
+      if (checkCancelled()) {
+        clearTtftTimer();
+        if (aiResult instanceof ReadableStream) {
+          await (aiResult as ReadableStream<Uint8Array>).cancel().catch(() => {});
+        }
+        return { kind: "hedge_cancelled" };
+      }
+
+      if (!isStream && !(aiResult instanceof ReadableStream)) {
+        clearTtftTimer();
+        if (
+          !isPlainObject(aiResult) ||
+          aiResult.error !== undefined ||
+          (!Array.isArray(aiResult.choices) &&
+            typeof aiResult.response !== "string")
+        ) {
+          return {
+            kind: "retryable_failure",
+            failure: {
+              provider: candidate.provider,
+              errorCode:
+                isPlainObject(aiResult) && aiResult.error !== undefined
+                  ? "upstream_error"
+                  : "invalid_upstream_response",
+              retryAfterSec: null,
+            },
+            isTimeout: false,
+          };
+        }
+        const ttftMs = Date.now() - attemptStartMs;
+        const totalMs = Date.now() - requestStartMs;
+        const normalized = normalizeWorkersAiJson(
+          aiResult,
+          candidate.model,
+          createdAtSec,
+          requestId,
+        );
+        if (opts.validateResponse && !opts.validateResponse(normalized, candidateIndex)) {
+          return {
+            kind: "retryable_failure",
+            failure: {
+              provider: candidate.provider,
+              errorCode: "canary_schema_invalid",
+              retryAfterSec: null,
+            },
+            isTimeout: false,
+          };
+        }
+        const usage = extractUsage(normalized) ?? {
+          promptTokens: 0,
+          completionTokens: 0,
+        };
+        const responseJson = JSON.stringify(normalized);
+        const diagnosticHeaders = buildDiagnosticHeaders(
+          requestId,
+          candidate,
+          cacheStatus,
+          ttftMs,
+          "application/json; charset=utf-8",
+          promptRef,
+          experimentRef,
+        );
+
+        opts.onComplete({
+          requestId,
+          routeMode,
+          provider: candidate.provider,
+          modelUsed: candidate.model,
+          promptRef,
+          experimentRef,
+          sessionId,
+          cacheStatus,
+          statusCode: 200,
+          errorCode: null,
+          ttftMs,
+          totalMs,
+          promptTokens: usage.promptTokens,
+          completionTokens: usage.completionTokens,
+          estimatedCostUsd: estimateRequestCostUsd(
+            candidate.provider,
+            candidate.model,
+            usage.promptTokens,
+            usage.completionTokens,
+          ),
+          ok: true,
+          createdAtSec,
+          failedAttempts: [...failedAttempts],
+          privacyStrict,
+          inputPreview,
+          buildInputPreview: opts.buildInputPreview,
+          semanticTopScore: opts.semanticTopScore ?? null,
+          outputPreview: privacyStrict
+            ? STRICT_PRIVACY_PLACEHOLDER
+            : collectPreviews
+              ? extractResponsePreview(normalized)
+              : null,
+        });
+        notifyCacheableCompletion(
+          opts.onCacheableCompletion,
+          normalized,
+          responseJson,
+          usage,
+          candidate,
+          utf8ByteLength(responseJson),
+        );
+
+        return {
+          kind: "response",
+          response: new Response(responseJson, {
+            status: 200,
+            headers: diagnosticHeaders,
+          }),
+        };
+      }
+
+      if (aiResult instanceof ReadableStream) {
+        const reader = (
+          aiResult as ReadableStream<Uint8Array>
+        ).getReader();
+        let firstChunk: Uint8Array | null;
+        try {
+          firstChunk = await readFirstNonEmptyWithSignal(
+            reader,
+            controller.signal,
+          );
+        } catch (err) {
+          await reader.cancel().catch(() => {});
+          try {
+            reader.releaseLock();
+          } catch {
+            // ignore if already released
+          }
+          throw err;
+        } finally {
+          clearTtftTimer();
+        }
+
+        if (checkCancelled()) {
+          await reader.cancel().catch(() => {});
+          try {
+            reader.releaseLock();
+          } catch {
+            // ignore
+          }
+          return { kind: "hedge_cancelled" };
+        }
+
+        if (!firstChunk) {
+          reader.releaseLock();
+          return {
+            kind: "retryable_failure",
+            failure: {
+              provider: candidate.provider,
+              errorCode: "empty_stream",
+              retryAfterSec: null,
+            },
+            isTimeout: false,
+          };
+        }
+
+        const ttftMs = Date.now() - attemptStartMs;
+        let diagnosticHeaders: Headers;
+        try {
+          diagnosticHeaders = buildDiagnosticHeaders(
+            requestId,
+            candidate,
+            cacheStatus,
+            ttftMs,
+            "text/event-stream; charset=utf-8",
+            promptRef,
+            experimentRef,
+          );
+        } catch (err) {
+          await reader.cancel().catch(() => {});
+          try {
+            reader.releaseLock();
+          } catch {
+            // ignore if already released
+          }
+          throw err;
+        }
+
+        const responseStream = createSseResponseStream({
+          reader,
+          firstChunk,
+          candidate,
+          idleChunkTimeoutMs,
+          estPromptTokens,
+          requestId,
+          routeMode,
+          cacheStatus,
+          promptRef,
+          experimentRef,
+          sessionId,
+          privacyStrict,
+          collectPreviews,
+          inputPreview,
+          buildInputPreview: opts.buildInputPreview,
+          semanticTopScore: opts.semanticTopScore ?? null,
+          ttftMs,
+          requestStartMs,
+          createdAtSec,
+          failedAttempts: [...failedAttempts],
+          onComplete: opts.onComplete,
+          onCacheableCompletion: opts.onCacheableCompletion,
+        });
+
+        return {
+          kind: "response",
+          response: new Response(responseStream, {
+            status: 200,
+            headers: diagnosticHeaders,
+          }),
+        };
+      }
+
+      clearTtftTimer();
+      return {
+        kind: "retryable_failure",
+        failure: {
+          provider: candidate.provider,
+          errorCode: "invalid_upstream_response",
+          retryAfterSec: null,
+        },
+        isTimeout: false,
+      };
+    }
+
+    // HTTP OpenAI-compatible provider path
+    const { url, init } = buildUpstreamRequest(candidate, body, env);
+    const upstreamRes = await performFetch(url, init, controller.signal);
+
+    if (checkCancelled()) {
+      clearTtftTimer();
+      await upstreamRes.body?.cancel().catch(() => {});
+      return { kind: "hedge_cancelled" };
+    }
+
+    if (!upstreamRes.ok) {
+      clearTtftTimer();
+      const retryAfterSec = parseRetryAfterHeader(
+        upstreamRes.headers.get("retry-after"),
+      );
+      await upstreamRes.body?.cancel().catch(() => {});
+
+      if (!isRetryableUpstreamStatus(upstreamRes.status)) {
+        const isClientPayloadError =
+          upstreamRes.status === 400 || upstreamRes.status === 422;
+        const clientStatus = isClientPayloadError ? 400 : 502;
+        const clientCode =
+          clientStatus === 400 ? "invalid_request" : "upstream_error";
+        const recordedFailures = [...failedAttempts];
+        if (!isClientPayloadError) {
+          recordedFailures.push({
+            provider: candidate.provider,
+            errorCode: `http_${upstreamRes.status}`,
+            retryAfterSec,
+          });
+        }
+        throw new GatewayFailoverError(
+          clientStatus,
+          clientCode,
+          `Upstream provider rejected request with status ${upstreamRes.status}.`,
+          recordedFailures,
+          candidate.provider,
+          candidate.model,
+        );
+      }
+
+      return {
+        kind: "retryable_failure",
+        failure: {
+          provider: candidate.provider,
+          errorCode:
+            upstreamRes.status === 429
+              ? "rate_limited"
+              : `http_${upstreamRes.status}`,
+          retryAfterSec,
+        },
+        isTimeout: upstreamRes.status === 408,
+      };
+    }
+
+    if (!upstreamRes.body) {
+      clearTtftTimer();
+      return {
+        kind: "retryable_failure",
+        failure: {
+          provider: candidate.provider,
+          errorCode: "empty_body",
+          retryAfterSec: null,
+        },
+        isTimeout: false,
+      };
+    }
+
+    const reader = upstreamRes.body.getReader();
+    let firstChunk: Uint8Array | null;
+    try {
+      firstChunk = await readFirstNonEmptyWithSignal(reader, controller.signal);
+    } catch (err) {
+      await reader.cancel().catch(() => {});
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore if already released
+      }
+      throw err;
+    } finally {
+      clearTtftTimer();
+    }
+
+    if (checkCancelled()) {
+      await reader.cancel().catch(() => {});
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
+      return { kind: "hedge_cancelled" };
+    }
+
+    if (!firstChunk) {
+      reader.releaseLock();
+      return {
+        kind: "retryable_failure",
+        failure: {
+          provider: candidate.provider,
+          errorCode: "empty_body",
+          retryAfterSec: null,
+        },
+        isTimeout: false,
+      };
+    }
+
+    const ttftMs = Date.now() - attemptStartMs;
+
+    if (!isStream) {
+      let fullBytes: Uint8Array;
+      try {
+        fullBytes = await readAllRestWithIdleTimeout(
+          reader,
+          firstChunk,
+          idleChunkTimeoutMs,
+        );
+      } finally {
+        reader.releaseLock();
+      }
+
+      if (checkCancelled()) {
+        return { kind: "hedge_cancelled" };
+      }
+
+      let parsed: Record<string, unknown>;
+      let text: string;
+      try {
+        text = UTF8_DECODER_FATAL.decode(fullBytes);
+        const rawParsed = JSON.parse(text) as unknown;
+        if (
+          !isPlainObject(rawParsed) ||
+          rawParsed.error !== undefined ||
+          !Array.isArray(rawParsed.choices)
+        ) {
+          return {
+            kind: "retryable_failure",
+            failure: {
+              provider: candidate.provider,
+              errorCode:
+                isPlainObject(rawParsed) && rawParsed.error !== undefined
+                  ? "upstream_error"
+                  : "invalid_upstream_json",
+              retryAfterSec: null,
+            },
+            isTimeout: false,
+          };
+        }
+        parsed = rawParsed;
+      } catch {
+        return {
+          kind: "retryable_failure",
+          failure: {
+            provider: candidate.provider,
+            errorCode: "invalid_upstream_json",
+            retryAfterSec: null,
+          },
+          isTimeout: false,
+        };
+      }
+
+      if (opts.validateResponse && !opts.validateResponse(parsed, candidateIndex)) {
+        return {
+          kind: "retryable_failure",
+          failure: {
+            provider: candidate.provider,
+            errorCode: "canary_schema_invalid",
+            retryAfterSec: null,
+          },
+          isTimeout: false,
+        };
+      }
+
+      const totalMs = Date.now() - requestStartMs;
+      const usage = extractUsage(parsed) ?? {
+        promptTokens: 0,
+        completionTokens: 0,
+      };
+      const diagnosticHeaders = buildDiagnosticHeaders(
+        requestId,
+        candidate,
+        cacheStatus,
+        ttftMs,
+        "application/json; charset=utf-8",
+        promptRef,
+        experimentRef,
+      );
+
+      opts.onComplete({
+        requestId,
+        routeMode,
+        provider: candidate.provider,
+        modelUsed: candidate.model,
+        promptRef,
+        experimentRef,
+        sessionId,
+        cacheStatus,
+        statusCode: 200,
+        errorCode: null,
+        ttftMs,
+        totalMs,
+        promptTokens: usage.promptTokens,
+        completionTokens: usage.completionTokens,
+        estimatedCostUsd: estimateRequestCostUsd(
+          candidate.provider,
+          candidate.model,
+          usage.promptTokens,
+          usage.completionTokens,
+        ),
+        ok: true,
+        createdAtSec,
+        failedAttempts: [...failedAttempts],
+        privacyStrict,
+        inputPreview,
+        buildInputPreview: opts.buildInputPreview,
+        semanticTopScore: opts.semanticTopScore ?? null,
+        outputPreview: privacyStrict
+          ? STRICT_PRIVACY_PLACEHOLDER
+          : collectPreviews
+            ? extractResponsePreview(parsed)
+            : null,
+      });
+      notifyCacheableCompletion(
+        opts.onCacheableCompletion,
+        parsed,
+        text,
+        usage,
+        candidate,
+        fullBytes.byteLength,
+        fullBytes,
+      );
+
+      return {
+        kind: "response",
+        response: new Response(fullBytes, {
+          status: 200,
+          headers: diagnosticHeaders,
+        }),
+      };
+    }
+
+    // Streaming SSE pass-through after first byte arrived
+    let diagnosticHeaders: Headers;
+    try {
+      diagnosticHeaders = buildDiagnosticHeaders(
+        requestId,
+        candidate,
+        cacheStatus,
+        ttftMs,
+        "text/event-stream; charset=utf-8",
+        promptRef,
+        experimentRef,
+      );
+    } catch (err) {
+      await reader.cancel().catch(() => {});
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore if already released
+      }
+      throw err;
+    }
+
+    const responseStream = createSseResponseStream({
+      reader,
+      firstChunk,
+      candidate,
+      idleChunkTimeoutMs,
+      estPromptTokens,
+      requestId,
+      routeMode,
+      cacheStatus,
+      promptRef,
+      experimentRef,
+      sessionId,
+      privacyStrict,
+      collectPreviews,
+      inputPreview,
+      buildInputPreview: opts.buildInputPreview,
+      semanticTopScore: opts.semanticTopScore ?? null,
+      ttftMs,
+      requestStartMs,
+      createdAtSec,
+      failedAttempts: [...failedAttempts],
+      onComplete: opts.onComplete,
+      onCacheableCompletion: opts.onCacheableCompletion,
+      onFinalize: heldHalfOpenProbe
+        ? () => releaseHalfOpenProbe(opts.db, candidate.provider)
+        : undefined,
+    });
+    if (heldHalfOpenProbe) {
+      handedOffHalfOpenToStream = true;
+    }
+
+    return {
+      kind: "response",
+      response: new Response(responseStream, {
+        status: 200,
+        headers: diagnosticHeaders,
+      }),
+    };
+  } catch (err) {
+    clearTtftTimer();
+    if (checkCancelled()) {
+      return { kind: "hedge_cancelled" };
+    }
+    if (err instanceof GatewayFailoverError) {
+      throw err;
+    }
+    if (err instanceof GatewayError) {
+      return {
+        kind: "retryable_failure",
+        failure: {
+          provider: candidate.provider,
+          errorCode: err.code,
+          retryAfterSec: err.retryAfterSec ?? null,
+        },
+        isTimeout: false,
+      };
+    }
+    const { errorCode, isTimeout } = classifyFailureError(
+      err,
+      controller.signal.aborted,
+    );
+    return {
+      kind: "retryable_failure",
+      failure: {
+        provider: candidate.provider,
+        errorCode,
+        retryAfterSec: null,
+      },
+      isTimeout,
+    };
+  } finally {
+    clearTtftTimer();
+    if (heldHalfOpenProbe && !handedOffHalfOpenToStream) {
+      releaseHalfOpenProbe(opts.db, candidate.provider);
+    }
+  }
+}
+
 /**
- * Executes upstream chat completion across up to 3 ordered candidates (initial
- * + up to 2 failovers) using one shared first-byte AbortController timer and
- * per-chunk idle timers for SSE streaming.
+ * Executes upstream chat completion across up to 4 ordered candidates (with
+ * optional speculative hedged dual-dispatch after `hedgeDelayMs`) using shared
+ * first-byte AbortController timers and per-chunk idle timers for SSE streaming.
  */
 export async function executeWithFailover(
   candidates: ProviderCandidate[],
@@ -814,566 +1555,252 @@ export async function executeWithFailover(
   let lastTimedOut = false;
   let lastProvider: ProviderId = candidates[0].provider;
   let lastModel: string = candidates[0].model;
+  let startIndex = 0;
 
-  for (let i = 0; i < attemptsLimit; i++) {
+  if (canHedgePrimaryPair(candidates, opts, ttftTimeoutMs, createdAtSec)) {
+    const c0 = candidates[0];
+    const c1 = candidates[1];
+    const hedgeDelayMs = opts.hedgeDelayMs!;
+    const ctrl0 = new AbortController();
+    const ctrl1 = new AbortController();
+    let cancel0 = false;
+    let cancel1 = false;
+    let secondaryLaunched = false;
+    let launchedByHedgeTimer = false;
+    let settledWinner = false;
+    let hedgeTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const clearHedgeTimer = () => {
+      if (hedgeTimer !== undefined) {
+        clearTimeout(hedgeTimer);
+        hedgeTimer = undefined;
+      }
+    };
+
+    const sharedParams = {
+      body,
+      env,
+      requestId,
+      routeMode,
+      cacheStatus,
+      promptRef,
+      experimentRef,
+      sessionId,
+      privacyStrict,
+      collectPreviews,
+      inputPreview,
+      ttftTimeoutMs,
+      idleChunkTimeoutMs,
+      isStream,
+      estPromptTokens,
+      requestStartMs,
+      createdAtSec,
+      failedAttempts,
+    };
+
+    const p0 = executeSingleAttempt({
+      ...sharedParams,
+      candidate: c0,
+      candidateIndex: 0,
+      opts,
+      externalController: ctrl0,
+      isHedgeCancelled: () => cancel0,
+    });
+
+    const secondaryOpts: FailoverOptions = {
+      ...opts,
+      onComplete: (meta) => {
+        opts.onComplete(
+          launchedByHedgeTimer ? { ...meta, hedgedWinner: "secondary" } : meta,
+        );
+      },
+    };
+
+    let launchSecondary!: (fromTimer: boolean) => void;
+    const p1Promise = new Promise<AttemptOutcome | null>((resolve, reject) => {
+      launchSecondary = (fromTimer: boolean) => {
+        if (settledWinner || secondaryLaunched) {
+          resolve(null);
+          return;
+        }
+        secondaryLaunched = true;
+        if (fromTimer) {
+          launchedByHedgeTimer = true;
+        }
+        executeSingleAttempt({
+          ...sharedParams,
+          candidate: c1,
+          candidateIndex: 1,
+          opts: secondaryOpts,
+          externalController: ctrl1,
+          isHedgeCancelled: () => cancel1,
+        }).then(resolve, reject);
+      };
+
+      hedgeTimer = setTimeout(() => {
+        launchSecondary(true);
+      }, hedgeDelayMs);
+    });
+
+    const raceOutcome = await new Promise<
+      | { kind: "win"; role: "primary" | "secondary"; response: Response }
+      | { kind: "both_failed" }
+      | { kind: "fatal"; error: unknown }
+    >((resolve) => {
+      let c0Finished = false;
+      let c1Finished = false;
+
+      const maybeDone = () => {
+        if (settledWinner) {
+          return;
+        }
+        if (c0Finished && (!secondaryLaunched || c1Finished)) {
+          settledWinner = true;
+          clearHedgeTimer();
+          resolve({ kind: "both_failed" });
+        }
+      };
+
+      p0.then(
+        (res0) => {
+          c0Finished = true;
+          if (settledWinner) {
+            if (res0.kind === "response") {
+              void res0.response.body?.cancel().catch(() => {});
+            }
+            return;
+          }
+          if (res0.kind === "response") {
+            settledWinner = true;
+            clearHedgeTimer();
+            cancel1 = true;
+            ctrl1.abort();
+            if (!secondaryLaunched) {
+              p1Promise.catch(() => {});
+              launchSecondary(false);
+            }
+            resolve({ kind: "win", role: "primary", response: res0.response });
+            return;
+          }
+          if (res0.kind === "retryable_failure") {
+            failedAttempts.push(res0.failure);
+            lastProvider = c0.provider;
+            lastModel = c0.model;
+            lastTimedOut = res0.isTimeout;
+            if (!secondaryLaunched) {
+              clearHedgeTimer();
+              launchSecondary(false);
+            }
+          }
+          maybeDone();
+        },
+        (err) => {
+          c0Finished = true;
+          if (settledWinner) {
+            return;
+          }
+          settledWinner = true;
+          clearHedgeTimer();
+          cancel1 = true;
+          ctrl1.abort();
+          if (!secondaryLaunched) {
+            launchSecondary(false);
+          }
+          resolve({ kind: "fatal", error: err });
+        },
+      );
+
+      p1Promise.then(
+        (res1) => {
+          c1Finished = true;
+          if (settledWinner || !res1) {
+            if (res1 && res1.kind === "response") {
+              void res1.response.body?.cancel().catch(() => {});
+            }
+            return;
+          }
+          if (res1.kind === "response") {
+            settledWinner = true;
+            clearHedgeTimer();
+            cancel0 = true;
+            ctrl0.abort();
+            resolve({ kind: "win", role: "secondary", response: res1.response });
+            return;
+          }
+          if (res1.kind === "retryable_failure") {
+            failedAttempts.push(res1.failure);
+            lastProvider = c1.provider;
+            lastModel = c1.model;
+            lastTimedOut = res1.isTimeout;
+          }
+          maybeDone();
+        },
+        (err) => {
+          c1Finished = true;
+          if (settledWinner) {
+            return;
+          }
+          settledWinner = true;
+          clearHedgeTimer();
+          cancel0 = true;
+          ctrl0.abort();
+          resolve({ kind: "fatal", error: err });
+        },
+      );
+    });
+
+    if (raceOutcome.kind === "fatal") {
+      throw raceOutcome.error;
+    }
+    if (raceOutcome.kind === "win") {
+      if (launchedByHedgeTimer) {
+        raceOutcome.response.headers.set("X-GW-Hedged", "true");
+        raceOutcome.response.headers.set("X-GW-Hedge-Winner", raceOutcome.role);
+        if (raceOutcome.role === "secondary") {
+          hedgedWinsTotal += 1;
+        }
+      }
+      return raceOutcome.response;
+    }
+    // Both c0 and c1 failed retryably; continue sequential failover from index 2.
+    startIndex = 2;
+  }
+
+  for (let i = startIndex; i < attemptsLimit; i++) {
     const candidate = candidates[i];
     lastProvider = candidate.provider;
     lastModel = candidate.model;
 
-    const attemptStartMs = Date.now();
-    const controller = new AbortController();
-    let ttftTimer: ReturnType<typeof setTimeout> | undefined;
-    let ttftTimerCleared = false;
+    const outcome = await executeSingleAttempt({
+      candidate,
+      candidateIndex: i,
+      body,
+      env,
+      opts,
+      requestId,
+      routeMode,
+      cacheStatus,
+      promptRef,
+      experimentRef,
+      sessionId,
+      privacyStrict,
+      collectPreviews,
+      inputPreview,
+      ttftTimeoutMs,
+      idleChunkTimeoutMs,
+      isStream,
+      estPromptTokens,
+      requestStartMs,
+      createdAtSec,
+      failedAttempts,
+    });
 
-    const clearTtftTimer = () => {
-      if (!ttftTimerCleared) {
-        ttftTimerCleared = true;
-        if (ttftTimer !== undefined) {
-          clearTimeout(ttftTimer);
-          ttftTimer = undefined;
-        }
-      }
-    };
-
-    const attemptTtftTimeoutMs =
-      ttftTimeoutMs >= 1000 &&
-      (candidate.provider === "proxyllm" || candidate.provider === "modal-vllm")
-        ? Math.max(ttftTimeoutMs, SLOW_PROVIDER_MIN_TTFT_MS)
-        : ttftTimeoutMs;
-
-    const candidateHealth = opts.healthMap?.get(candidate.provider);
-    const isHalfOpenCandidate =
-      opts.db !== undefined &&
-      candidateHealth !== undefined &&
-      (candidateHealth.circuit_state === "HALF_OPEN" ||
-        (candidateHealth.circuit_state === "OPEN" &&
-          createdAtSec >= candidateHealth.cooldown_until));
-    const heldHalfOpenProbe = isHalfOpenCandidate
-      ? tryAcquireHalfOpenProbe(
-          opts.db,
-          candidate.provider,
-          attemptTtftTimeoutMs + 1000,
-          attemptStartMs,
-        )
-      : false;
-    let handedOffHalfOpenToStream = false;
-
-    ttftTimer = setTimeout(() => {
-      controller.abort(new Error("ttft_timeout"));
-    }, attemptTtftTimeoutMs);
-
-    try {
-      // Workers AI binding path
-      if (isWorkersAiProvider(candidate.provider)) {
-        const abortPromise = new Promise<never>((_, reject) => {
-          controller.signal.addEventListener(
-            "abort",
-            () => reject(new Error("ttft_timeout")),
-            { once: true },
-          );
-        });
-        const aiResult = await Promise.race([
-          invokeWorkersAi(candidate, body, env),
-          abortPromise,
-        ]);
-
-        if (!isStream && !(aiResult instanceof ReadableStream)) {
-          clearTtftTimer();
-          if (
-            !isPlainObject(aiResult) ||
-            aiResult.error !== undefined ||
-            (!Array.isArray(aiResult.choices) &&
-              typeof aiResult.response !== "string")
-          ) {
-            failedAttempts.push({
-              provider: candidate.provider,
-              errorCode:
-                isPlainObject(aiResult) && aiResult.error !== undefined
-                  ? "upstream_error"
-                  : "invalid_upstream_response",
-              retryAfterSec: null,
-            });
-            lastTimedOut = false;
-            continue;
-          }
-          const ttftMs = Date.now() - attemptStartMs;
-          const totalMs = Date.now() - requestStartMs;
-          const normalized = normalizeWorkersAiJson(
-            aiResult,
-            candidate.model,
-            createdAtSec,
-            requestId,
-          );
-          if (opts.validateResponse && !opts.validateResponse(normalized, i)) {
-            failedAttempts.push({
-              provider: candidate.provider,
-              errorCode: "canary_schema_invalid",
-              retryAfterSec: null,
-            });
-            lastTimedOut = false;
-            continue;
-          }
-          const usage = extractUsage(normalized) ?? {
-            promptTokens: 0,
-            completionTokens: 0,
-          };
-          const responseJson = JSON.stringify(normalized);
-          const diagnosticHeaders = buildDiagnosticHeaders(
-            requestId,
-            candidate,
-            cacheStatus,
-            ttftMs,
-            "application/json; charset=utf-8",
-            promptRef,
-            experimentRef,
-          );
-
-          opts.onComplete({
-            requestId,
-            routeMode,
-            provider: candidate.provider,
-            modelUsed: candidate.model,
-            promptRef,
-            experimentRef,
-            sessionId,
-            cacheStatus,
-            statusCode: 200,
-            errorCode: null,
-            ttftMs,
-            totalMs,
-            promptTokens: usage.promptTokens,
-            completionTokens: usage.completionTokens,
-            estimatedCostUsd: estimateRequestCostUsd(
-              candidate.provider,
-              candidate.model,
-              usage.promptTokens,
-              usage.completionTokens,
-            ),
-            ok: true,
-            createdAtSec,
-            failedAttempts,
-            privacyStrict,
-            inputPreview,
-            buildInputPreview: opts.buildInputPreview,
-            semanticTopScore: opts.semanticTopScore ?? null,
-            outputPreview: privacyStrict
-              ? STRICT_PRIVACY_PLACEHOLDER
-              : collectPreviews
-                ? extractResponsePreview(normalized)
-                : null,
-          });
-          notifyCacheableCompletion(
-            opts.onCacheableCompletion,
-            normalized,
-            responseJson,
-            usage,
-            candidate,
-            utf8ByteLength(responseJson),
-          );
-
-          return new Response(responseJson, {
-            status: 200,
-            headers: diagnosticHeaders,
-          });
-        }
-
-        if (aiResult instanceof ReadableStream) {
-          const reader = (
-            aiResult as ReadableStream<Uint8Array>
-          ).getReader();
-          let firstChunk: Uint8Array | null;
-          try {
-            firstChunk = await readFirstNonEmptyWithSignal(
-              reader,
-              controller.signal,
-            );
-          } catch (err) {
-            await reader.cancel().catch(() => {});
-            try {
-              reader.releaseLock();
-            } catch {
-              // ignore if already released
-            }
-            throw err;
-          } finally {
-            clearTtftTimer();
-          }
-
-          if (!firstChunk) {
-            reader.releaseLock();
-            failedAttempts.push({
-              provider: candidate.provider,
-              errorCode: "empty_stream",
-              retryAfterSec: null,
-            });
-            lastTimedOut = false;
-            continue;
-          }
-
-          const ttftMs = Date.now() - attemptStartMs;
-          let diagnosticHeaders: Headers;
-          try {
-            diagnosticHeaders = buildDiagnosticHeaders(
-              requestId,
-              candidate,
-              cacheStatus,
-              ttftMs,
-              "text/event-stream; charset=utf-8",
-              promptRef,
-              experimentRef,
-            );
-          } catch (err) {
-            await reader.cancel().catch(() => {});
-            try {
-              reader.releaseLock();
-            } catch {
-              // ignore if already released
-            }
-            throw err;
-          }
-
-          const responseStream = createSseResponseStream({
-            reader,
-            firstChunk,
-            candidate,
-            idleChunkTimeoutMs,
-            estPromptTokens,
-            requestId,
-            routeMode,
-            cacheStatus,
-            promptRef,
-            experimentRef,
-            sessionId,
-            privacyStrict,
-            collectPreviews,
-            inputPreview,
-            buildInputPreview: opts.buildInputPreview,
-            semanticTopScore: opts.semanticTopScore ?? null,
-            ttftMs,
-            requestStartMs,
-            createdAtSec,
-            failedAttempts,
-            onComplete: opts.onComplete,
-            onCacheableCompletion: opts.onCacheableCompletion,
-          });
-
-          return new Response(responseStream, {
-            status: 200,
-            headers: diagnosticHeaders,
-          });
-        }
-
-        clearTtftTimer();
-        failedAttempts.push({
-          provider: candidate.provider,
-          errorCode: "invalid_upstream_response",
-          retryAfterSec: null,
-        });
-        lastTimedOut = false;
-        continue;
-      }
-
-      // HTTP OpenAI-compatible provider path
-      const { url, init } = buildUpstreamRequest(candidate, body, env);
-      const upstreamRes = await performFetch(url, init, controller.signal);
-
-      if (!upstreamRes.ok) {
-        clearTtftTimer();
-        const retryAfterSec = parseRetryAfterHeader(
-          upstreamRes.headers.get("retry-after"),
-        );
-        await upstreamRes.body?.cancel().catch(() => {});
-
-        // Failover on 5xx or upstream-side 4xx (401/402/403/408/429); other 4xx stop immediately without leaking raw upstream body.
-        if (!isRetryableUpstreamStatus(upstreamRes.status)) {
-          const isClientPayloadError =
-            upstreamRes.status === 400 || upstreamRes.status === 422;
-          const clientStatus = isClientPayloadError ? 400 : 502;
-          const clientCode =
-            clientStatus === 400 ? "invalid_request" : "upstream_error";
-          // Client payload rejections (400/422) must not trip the global provider circuit breaker.
-          if (!isClientPayloadError) {
-            failedAttempts.push({
-              provider: candidate.provider,
-              errorCode: `http_${upstreamRes.status}`,
-              retryAfterSec,
-            });
-          }
-          throw new GatewayFailoverError(
-            clientStatus,
-            clientCode,
-            `Upstream provider rejected request with status ${upstreamRes.status}.`,
-            failedAttempts,
-            candidate.provider,
-            candidate.model,
-          );
-        }
-
-        failedAttempts.push({
-          provider: candidate.provider,
-          errorCode:
-            upstreamRes.status === 429
-              ? "rate_limited"
-              : `http_${upstreamRes.status}`,
-          retryAfterSec,
-        });
-        lastTimedOut = upstreamRes.status === 408;
-        continue;
-      }
-
-      if (!upstreamRes.body) {
-        clearTtftTimer();
-        failedAttempts.push({
-          provider: candidate.provider,
-          errorCode: "empty_body",
-          retryAfterSec: null,
-        });
-        lastTimedOut = false;
-        continue;
-      }
-
-      const reader = upstreamRes.body.getReader();
-      let firstChunk: Uint8Array | null;
-      try {
-        // Still covered by the EXACT SAME shared ttftTimer armed before fetch().
-        firstChunk = await readFirstNonEmptyWithSignal(
-          reader,
-          controller.signal,
-        );
-      } catch (err) {
-        await reader.cancel().catch(() => {});
-        try {
-          reader.releaseLock();
-        } catch {
-          // ignore if already released
-        }
-        throw err;
-      } finally {
-        clearTtftTimer();
-      }
-
-      if (!firstChunk) {
-        reader.releaseLock();
-        failedAttempts.push({
-          provider: candidate.provider,
-          errorCode: "empty_body",
-          retryAfterSec: null,
-        });
-        lastTimedOut = false;
-        continue;
-      }
-
-      const ttftMs = Date.now() - attemptStartMs;
-
-      if (!isStream) {
-        let fullBytes: Uint8Array;
-        try {
-          fullBytes = await readAllRestWithIdleTimeout(
-            reader,
-            firstChunk,
-            idleChunkTimeoutMs,
-          );
-        } finally {
-          reader.releaseLock();
-        }
-
-        let parsed: Record<string, unknown>;
-        let text: string;
-        try {
-          text = UTF8_DECODER_FATAL.decode(fullBytes);
-          const rawParsed = JSON.parse(text) as unknown;
-          if (!isPlainObject(rawParsed)) {
-            failedAttempts.push({
-              provider: candidate.provider,
-              errorCode: "invalid_upstream_json",
-              retryAfterSec: null,
-            });
-            lastTimedOut = false;
-            continue;
-          }
-          if (rawParsed.error !== undefined || !Array.isArray(rawParsed.choices)) {
-            failedAttempts.push({
-              provider: candidate.provider,
-              errorCode:
-                rawParsed.error !== undefined
-                  ? "upstream_error"
-                  : "invalid_upstream_json",
-              retryAfterSec: null,
-            });
-            lastTimedOut = false;
-            continue;
-          }
-          parsed = rawParsed;
-        } catch {
-          failedAttempts.push({
-            provider: candidate.provider,
-            errorCode: "invalid_upstream_json",
-            retryAfterSec: null,
-          });
-          lastTimedOut = false;
-          continue;
-        }
-
-        if (opts.validateResponse && !opts.validateResponse(parsed, i)) {
-          failedAttempts.push({
-            provider: candidate.provider,
-            errorCode: "canary_schema_invalid",
-            retryAfterSec: null,
-          });
-          lastTimedOut = false;
-          continue;
-        }
-
-        const totalMs = Date.now() - requestStartMs;
-        const usage = extractUsage(parsed) ?? {
-          promptTokens: 0,
-          completionTokens: 0,
-        };
-        const diagnosticHeaders = buildDiagnosticHeaders(
-          requestId,
-          candidate,
-          cacheStatus,
-          ttftMs,
-          "application/json; charset=utf-8",
-          promptRef,
-          experimentRef,
-        );
-
-        opts.onComplete({
-          requestId,
-          routeMode,
-          provider: candidate.provider,
-          modelUsed: candidate.model,
-          promptRef,
-          experimentRef,
-          sessionId,
-          cacheStatus,
-          statusCode: 200,
-          errorCode: null,
-          ttftMs,
-          totalMs,
-          promptTokens: usage.promptTokens,
-          completionTokens: usage.completionTokens,
-          estimatedCostUsd: estimateRequestCostUsd(
-            candidate.provider,
-            candidate.model,
-            usage.promptTokens,
-            usage.completionTokens,
-          ),
-          ok: true,
-          createdAtSec,
-          failedAttempts,
-          privacyStrict,
-          inputPreview,
-          buildInputPreview: opts.buildInputPreview,
-          semanticTopScore: opts.semanticTopScore ?? null,
-          outputPreview: privacyStrict
-            ? STRICT_PRIVACY_PLACEHOLDER
-            : collectPreviews
-              ? extractResponsePreview(parsed)
-              : null,
-        });
-        notifyCacheableCompletion(
-          opts.onCacheableCompletion,
-          parsed,
-          text,
-          usage,
-          candidate,
-          fullBytes.byteLength,
-          fullBytes,
-        );
-
-        return new Response(fullBytes, {
-          status: 200,
-          headers: diagnosticHeaders,
-        });
-      }
-
-      // Streaming SSE pass-through after first byte arrived
-      let diagnosticHeaders: Headers;
-      try {
-        diagnosticHeaders = buildDiagnosticHeaders(
-          requestId,
-          candidate,
-          cacheStatus,
-          ttftMs,
-          "text/event-stream; charset=utf-8",
-          promptRef,
-          experimentRef,
-        );
-      } catch (err) {
-        await reader.cancel().catch(() => {});
-        try {
-          reader.releaseLock();
-        } catch {
-          // ignore if already released
-        }
-        throw err;
-      }
-
-      const responseStream = createSseResponseStream({
-        reader,
-        firstChunk,
-        candidate,
-        idleChunkTimeoutMs,
-        estPromptTokens,
-        requestId,
-        routeMode,
-        cacheStatus,
-        promptRef,
-        experimentRef,
-        sessionId,
-        privacyStrict,
-        collectPreviews,
-        inputPreview,
-        buildInputPreview: opts.buildInputPreview,
-        semanticTopScore: opts.semanticTopScore ?? null,
-        ttftMs,
-        requestStartMs,
-        createdAtSec,
-        failedAttempts,
-        onComplete: opts.onComplete,
-        onCacheableCompletion: opts.onCacheableCompletion,
-        onFinalize: heldHalfOpenProbe
-          ? () => releaseHalfOpenProbe(opts.db, candidate.provider)
-          : undefined,
-      });
-      if (heldHalfOpenProbe) {
-        handedOffHalfOpenToStream = true;
-      }
-
-      return new Response(responseStream, {
-        status: 200,
-        headers: diagnosticHeaders,
-      });
-    } catch (err) {
-      clearTtftTimer();
-      if (err instanceof GatewayFailoverError) {
-        throw err;
-      }
-      if (err instanceof GatewayError) {
-        failedAttempts.push({
-          provider: candidate.provider,
-          errorCode: err.code,
-          retryAfterSec: err.retryAfterSec ?? null,
-        });
-        lastTimedOut = false;
-        continue;
-      }
-      const { errorCode, isTimeout } = classifyFailureError(
-        err,
-        controller.signal.aborted,
-      );
-      failedAttempts.push({
-        provider: candidate.provider,
-        errorCode,
-        retryAfterSec: null,
-      });
-      lastTimedOut = isTimeout;
-    } finally {
-      if (heldHalfOpenProbe && !handedOffHalfOpenToStream) {
-        releaseHalfOpenProbe(opts.db, candidate.provider);
-      }
+    if (outcome.kind === "response") {
+      return outcome.response;
+    }
+    if (outcome.kind === "retryable_failure") {
+      failedAttempts.push(outcome.failure);
+      lastTimedOut = outcome.isTimeout;
     }
   }
 

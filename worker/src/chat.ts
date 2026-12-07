@@ -148,7 +148,7 @@ function jsonResponse(payload: unknown, status = 200): Response {
   });
 }
 
-function validateChatBody(body: unknown): ChatCompletionRequest {
+export function validateChatBody(body: unknown): ChatCompletionRequest {
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
     throw new GatewayError(
       400,
@@ -241,6 +241,7 @@ export interface ChatPipelineOptions {
   onPromptResolved?: (prompt: ResolvedPrompt | null) => void;
   estTokens?: number;
   rateLimitSnapshot?: RateLimitSnapshot;
+  rateLimitAlreadyConsumed?: boolean;
 }
 
 function attachExperimentAndPromptHeaders(
@@ -326,6 +327,9 @@ export async function executeChatPipeline(
     auth.privacyMode === "strict";
 
   const runRateLimitCheck = async (tokensForCheck: number): Promise<void> => {
+    if (pipelineOpts?.rateLimitAlreadyConsumed) {
+      return;
+    }
     try {
       await checkAndIncrementRateLimit(
         env.DB,
@@ -1259,9 +1263,22 @@ export async function executeChatPipeline(
       });
     }
 
+    const configuredHedgeDelay = parsePositiveIntEnv(env.HEDGE_DELAY_MS, 0);
+    const hedgeHeaderDisabled =
+      req.headers.get("x-gw-no-hedge")?.trim().toLowerCase() === "true";
+    const hedgeDelayMs =
+      configuredHedgeDelay >= 100 &&
+      !hedgeHeaderDisabled &&
+      !routingCtx.noFallback &&
+      effectiveRoutingCtx.routeMode !== "explicit" &&
+      !hasCanaryCandidate
+        ? configuredHedgeDelay
+        : undefined;
+
     const res = await executeWithFailover(candidates, effectiveBody, env, {
       ttftTimeoutMs,
       idleChunkTimeoutMs,
+      hedgeDelayMs,
       db: env.DB,
       healthMap: effectiveHealthMap,
       requestId,
@@ -1368,6 +1385,7 @@ export async function handleChatCompletions(
   requestId: string,
   rateLimitSnapshot?: RateLimitSnapshot,
   preReadBodyPromise?: Promise<{ data: unknown; rawChars: number }>,
+  rateLimitAlreadyConsumed = false,
 ): Promise<Response> {
   if (!auth.scopes.includes("chat")) {
     throw new GatewayError(
@@ -1396,7 +1414,7 @@ export async function handleChatCompletions(
     ctx,
     auth,
     requestId,
-    { estTokens, rateLimitSnapshot },
+    { estTokens, rateLimitSnapshot, rateLimitAlreadyConsumed },
   );
 }
 
@@ -1412,40 +1430,43 @@ export async function handleListModels(
   ctx?: ExecutionContext,
   requestId = crypto.randomUUID(),
   rateLimitSnapshot?: RateLimitSnapshot,
+  rateLimitAlreadyConsumed = false,
 ): Promise<Response> {
   const requestStartMs = Date.now();
   const nowSec = Math.floor(requestStartMs / 1000);
   const requestPrivacyStrict =
     req.headers.get("x-data-privacy")?.trim().toLowerCase() === "strict" ||
     auth.privacyMode === "strict";
-  try {
-    await checkAndIncrementRateLimit(
-      env.DB,
-      auth,
-      0,
-      nowSec,
-      rateLimitSnapshot,
-    );
-  } catch (err) {
-    if (err instanceof GatewayError && err.status === 429) {
-      let sessionId: string | null = null;
-      try {
-        sessionId = parseSessionHeader(req);
-      } catch {
-        sessionId = null;
+  if (!rateLimitAlreadyConsumed) {
+    try {
+      await checkAndIncrementRateLimit(
+        env.DB,
+        auth,
+        0,
+        nowSec,
+        rateLimitSnapshot,
+      );
+    } catch (err) {
+      if (err instanceof GatewayError && err.status === 429) {
+        let sessionId: string | null = null;
+        try {
+          sessionId = parseSessionHeader(req);
+        } catch {
+          sessionId = null;
+        }
+        emitRateLimit429TelemetryWaitUntil(ctx, env, auth, {
+          requestId,
+          routeMode: "explicit",
+          errorCode: err.code,
+          totalMs: Date.now() - requestStartMs,
+          createdAtSec: nowSec,
+          sessionId,
+          privacyStrict: requestPrivacyStrict,
+          inputPreview: requestPrivacyStrict ? STRICT_PRIVACY_PLACEHOLDER : null,
+        });
       }
-      emitRateLimit429TelemetryWaitUntil(ctx, env, auth, {
-        requestId,
-        routeMode: "explicit",
-        errorCode: err.code,
-        totalMs: Date.now() - requestStartMs,
-        createdAtSec: nowSec,
-        sessionId,
-        privacyStrict: requestPrivacyStrict,
-        inputPreview: requestPrivacyStrict ? STRICT_PRIVACY_PLACEHOLDER : null,
-      });
+      throw err;
     }
-    throw err;
   }
   const healthMap = await loadProviderHealth(env.DB, nowSec);
 

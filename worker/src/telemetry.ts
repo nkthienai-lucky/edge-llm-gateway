@@ -1,6 +1,8 @@
+import { emitIncidentWebhook } from "./admin-ops";
 import {
   buildProviderOutcomeFailureStatement,
   buildProviderOutcomeSuccessStatement,
+  recordIsolateProviderSignal,
   updateHealthCacheFromRow,
 } from "./circuit-breaker";
 import {
@@ -57,6 +59,7 @@ export interface TelemetryRecord {
   inputPreviewPreScrubbed?: boolean;
   outputPreviewPreScrubbed?: boolean;
   semanticTopScore?: number | null;
+  hedgedWinner?: "primary" | "secondary" | null;
   chargeTokensAndCost?: boolean;
   extraDbStatements?: D1PreparedStatement[];
 }
@@ -182,6 +185,7 @@ export async function writeTelemetryNow(
     if (failed.errorCode === "http_400" || failed.errorCode === "http_422") {
       continue;
     }
+    recordIsolateProviderSignal(env.DB, failed.provider, { ok: false });
     failureOutcomeStatements.push({
       idx: dbStatements.length,
       provider: failed.provider,
@@ -201,6 +205,10 @@ export async function writeTelemetryNow(
   let successProvider: ProviderId | null = null;
 
   if (record.ok && record.provider !== "none" && record.provider !== "cache") {
+    recordIsolateProviderSignal(env.DB, record.provider, {
+      ok: true,
+      ttftMs: record.ttftMs,
+    });
     const refreshModalWarm =
       record.routeMode === "auto:distilled" || record.routeMode === "explicit";
     successOutcomeStmtIdx = dbStatements.length;
@@ -265,11 +273,22 @@ export async function writeTelemetryNow(
   if (dbStatements.length > 0) {
     tasks.push(
       env.DB.batch(dbStatements).then((results) => {
+        const webhookPromises: Promise<boolean>[] = [];
         for (const item of failureOutcomeStatements) {
           const row = results[item.idx]?.results?.[0] as
             | ProviderHealthRow
             | undefined;
           updateHealthCacheFromRow(env.DB, item.provider, row);
+          if (row && row.circuit_state === "OPEN") {
+            webhookPromises.push(
+              emitIncidentWebhook(env, {
+                severity: "warning",
+                eventType: "circuit_open",
+                provider: item.provider,
+                message: `Circuit breaker opened for ${item.provider} (${row.last_error_code ?? "failure"}, failures=${row.consecutive_failures})`,
+              }),
+            );
+          }
         }
         if (successOutcomeStmtIdx !== -1 && successProvider !== null) {
           const row = results[successOutcomeStmtIdx]?.results?.[0] as
@@ -277,6 +296,10 @@ export async function writeTelemetryNow(
             | undefined;
           updateHealthCacheFromRow(env.DB, successProvider, row);
         }
+        if (webhookPromises.length > 0) {
+          return Promise.allSettled(webhookPromises);
+        }
+        return undefined;
       }),
     );
   }

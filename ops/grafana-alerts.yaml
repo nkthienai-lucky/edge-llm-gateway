@@ -7,8 +7,8 @@
 #
 # Provisioning & OTLP temporality notes:
 #   - Set GRAFANA_PROMETHEUS_UID in Grafana's environment when provisioning ($__env{GRAFANA_PROMETHEUS_UID}).
-#   - Stateless Workers emit OTLP DELTA monotonic sums (aggregationTemporality: 1); route OTLP
-#     through Grafana Alloy / OTel Collector (`deltatocumulative` processor) before Grafana Cloud Mimir.
+#   - Stateless Workers emit per-isolate OTLP CUMULATIVE monotonic sums (aggregationTemporality: 2)
+#     with `service.instance.id` so Grafana Cloud Mimir ingests counters directly without Alloy.
 #
 # Edge Worker CPU Time Alert (docs/07 §1 & §2.2):
 #   Configured directly in Cloudflare Workers Observability (not emitted by worker/src/llmops.ts):

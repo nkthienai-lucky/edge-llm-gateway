@@ -46,6 +46,9 @@ export interface Env {
   MAX_REQUEST_BYTES?: string;
   TTFT_TIMEOUT_MS?: string;
   IDLE_CHUNK_TIMEOUT_MS?: string;
+  HEDGE_DELAY_MS?: string;
+  ENABLE_CRON_AUTO_JUDGE?: string;
+  ALERT_WEBHOOK_URL?: string;
   TELEMETRY_SAMPLE_RATE?: string;
   DETAIL_LOG_SAMPLE_RATE?: string;
   CF_EMBEDDING_MODEL?: string;

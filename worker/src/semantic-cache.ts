@@ -77,7 +77,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function extractMessageText(content: unknown): string | null {
   if (typeof content === "string") {
-    return maybeNormalizeNfc(content).trim();
+    return maybeNormalizeNfc(content).replace(/\s+/g, " ").trim();
   }
   if (Array.isArray(content)) {
     const parts: string[] = [];
@@ -91,7 +91,7 @@ function extractMessageText(content: unknown): string | null {
       }
       parts.push(part.text);
     }
-    return maybeNormalizeNfc(parts.join("\n")).trim();
+    return maybeNormalizeNfc(parts.join("\n")).replace(/\s+/g, " ").trim();
   }
   return null;
 }

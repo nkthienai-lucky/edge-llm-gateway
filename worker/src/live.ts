@@ -343,6 +343,7 @@ export async function handleLiveToken(
   requestId: string,
   prefetchedRateLimit?: RateLimitSnapshot,
   preReadBodyPromise?: Promise<{ data: unknown; rawChars: number }>,
+  rateLimitAlreadyConsumed = false,
 ): Promise<Response> {
   if (!auth.scopes.includes("live") && !auth.scopes.includes("chat")) {
     throw new GatewayError(
@@ -394,6 +395,9 @@ export async function handleLiveToken(
   const promptSpec = req.headers.get("x-gw-prompt")?.trim();
 
   const runRateLimit = async () => {
+    if (rateLimitAlreadyConsumed) {
+      return;
+    }
     try {
       await checkAndIncrementRateLimit(
         env.DB,

@@ -632,6 +632,7 @@ export async function handleDecisions(
   requestId: string,
   prefetchedRateLimit?: RateLimitSnapshot,
   preReadBodyPromise?: Promise<{ data: unknown; rawChars: number }>,
+  rateLimitAlreadyConsumed = false,
 ): Promise<Response> {
   if (!auth.scopes.includes("decisions") && !auth.scopes.includes("chat")) {
     throw new GatewayError(
@@ -667,6 +668,9 @@ export async function handleDecisions(
     req.headers.get("x-data-privacy")?.trim().toLowerCase() === "strict";
 
   const runRateLimit = async () => {
+    if (rateLimitAlreadyConsumed) {
+      return;
+    }
     try {
       await checkAndIncrementRateLimit(
         env.DB,

@@ -4,15 +4,22 @@ import {
 } from "./admin-cache";
 import { handleAdminFlywheel } from "./admin-flywheel";
 import { handleAdminKeys } from "./admin-keys";
+import { handleAdminDeepHealth } from "./admin-ops";
 import {
   handleAdminExperiments,
   handleAdminPrompts,
   handlePatchAdminPrompt,
 } from "./admin-prompts";
 import {
+  handleAnthropicMessages,
+  translateAnthropicRequestToChat,
+} from "./anthropic";
+import {
   verifyAdminAuth,
   verifyVirtualKey,
+  verifyVirtualKeyAndConsumeRateLimit,
   verifyVirtualKeyWithRateLimit,
+  type OneRttAuthRateLimitOptions,
 } from "./auth";
 import { invalidateL0Cache } from "./cache";
 import {
@@ -20,14 +27,35 @@ import {
   handleAdminLogs,
   handleAdminOverview,
   handleListModels,
+  parseSessionHeader,
+  validateChatBody,
 } from "./chat";
-import { handleDecisions } from "./decisions";
-import { handleEmbeddings } from "./embeddings";
+import {
+  handleDecisions,
+  judgeFlywheelSampleWithDecision,
+  validateDecisionRequest,
+} from "./decisions";
+import {
+  assertSupportedEmbeddingModel,
+  handleEmbeddings,
+  validateEmbeddingsBody,
+} from "./embeddings";
 import { GatewayError, errorResponse, parseJsonBodyWithLength } from "./errors";
-import { handleLiveToken } from "./live";
+import { handleLiveToken, validateLiveTokenRequest } from "./live";
+import {
+  STRICT_PRIVACY_PLACEHOLDER,
+  emitRateLimit429TelemetryWaitUntil,
+  isLlmopsConfigured,
+} from "./llmops";
 import { handleMcpRequest } from "./mcp";
+import { estimateInputTokens, type RateLimitSnapshot } from "./ratelimit";
+import {
+  handleOpenAiResponses,
+  translateResponsesRequestToChat,
+} from "./responses";
+import { tryPreResolveRouteMode } from "./router";
 import { getUtcDayIso } from "./utils";
-import type { Env } from "./types";
+import type { AuthContext, Env } from "./types";
 
 const DEFAULT_MAX_REQUEST_BYTES = 65536;
 
@@ -64,20 +92,221 @@ function isDataOrMcpPath(pathname: string): boolean {
   );
 }
 
-function hasPlausibleAuthHeader(req: Request): boolean {
+function hasPlausibleAuthHeader(req: Request, allowApiKeyHeader = false): boolean {
   if (req.headers.has("x-internal-token")) {
     return (req.headers.get("x-internal-token")?.trim().length ?? 0) > 0;
   }
   const authHeader = req.headers.get("authorization");
-  if (!authHeader) {
-    return false;
+  if (authHeader) {
+    const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+    if (!match) {
+      return false;
+    }
+    const token = match[1].trim();
+    return token.length > 0 && token.length <= 256;
   }
-  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
-  if (!match) {
-    return false;
+  if (allowApiKeyHeader) {
+    const apiKey = req.headers.get("x-api-key")?.trim() ?? "";
+    return apiKey.length > 0 && apiKey.length <= 256;
   }
-  const token = match[1].trim();
-  return token.length > 0 && token.length <= 256;
+  return false;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const VALIDATION_DUMMY_AUTH: AuthContext = {
+  tenantId: "",
+  tenantPlan: "free",
+  privacyMode: "standard",
+  dailyBudgetUsd: 0,
+  apiKeyId: "",
+  scopes: [],
+  allowedRoutes: [],
+  rpmLimit: 0,
+  rpdLimit: 0,
+  tpmLimit: 0,
+  isInternal: false,
+};
+
+function buildOneRttPrecheck(
+  req: Request,
+  pathname: string,
+  parsed: { data: unknown; rawChars: number },
+  env: Env,
+  ctx: ExecutionContext,
+  requestId: string,
+): OneRttAuthRateLimitOptions | null {
+  if (req.headers.has("x-gw-prompt")) {
+    return null;
+  }
+  let sessionId: string | null = null;
+  try {
+    sessionId = parseSessionHeader(req);
+  } catch {
+    return null;
+  }
+  const d = parsed.data;
+  if (!isPlainRecord(d)) {
+    return null;
+  }
+  let estFromTree: number;
+  try {
+    estFromTree = estimateInputTokens(d);
+  } catch {
+    return null;
+  }
+
+  const nowMs = Date.now();
+  const nowSec = Math.floor(nowMs / 1000);
+  const requestStrictHeader =
+    req.headers.get("x-data-privacy")?.trim().toLowerCase() === "strict";
+  const geminiCommercialSafe =
+    env.GEMINI_DECISION_COMMERCIAL_SAFE?.trim().toLowerCase() === "true";
+
+  const makeOnRateLimited =
+    (routeLabel: string) => (auth: AuthContext, err: GatewayError) => {
+      const privacyStrict = requestStrictHeader || auth.privacyMode === "strict";
+      emitRateLimit429TelemetryWaitUntil(ctx, env, auth, {
+        requestId,
+        routeMode: routeLabel,
+        errorCode: err.code,
+        totalMs: Date.now() - nowMs,
+        createdAtSec: nowSec,
+        sessionId,
+        privacyStrict,
+        inputPreview: privacyStrict
+          ? STRICT_PRIVACY_PLACEHOLDER
+          : isLlmopsConfigured(env)
+            ? "[rate_limited]"
+            : null,
+        inputPreviewPreScrubbed: true,
+      });
+    };
+
+  if (pathname === "/v1/chat/completions") {
+    try {
+      const chatBody = validateChatBody(d);
+      const routeModeForGuard = tryPreResolveRouteMode(req, chatBody.model, env);
+      if (!routeModeForGuard) {
+        return null;
+      }
+      return {
+        requiredScopes: ["chat"],
+        routeModeForGuard,
+        estTokens:
+          parsed.rawChars > 0
+            ? Math.max(1, Math.ceil(parsed.rawChars / 3.2))
+            : estFromTree,
+        nowSec,
+        onRateLimited: makeOnRateLimited(routeModeForGuard),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  if (pathname === "/v1/messages") {
+    try {
+      const chatReq = translateAnthropicRequestToChat(d);
+      const routeModeForGuard = tryPreResolveRouteMode(req, chatReq.model, env);
+      if (!routeModeForGuard) {
+        return null;
+      }
+      return {
+        requiredScopes: ["chat"],
+        routeModeForGuard,
+        allowApiKeyHeader: true,
+        estTokens:
+          parsed.rawChars > 0
+            ? Math.max(1, Math.ceil(parsed.rawChars / 3.2))
+            : estFromTree,
+        nowSec,
+        onRateLimited: makeOnRateLimited(routeModeForGuard),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  if (pathname === "/v1/responses") {
+    try {
+      const chatReq = translateResponsesRequestToChat(d);
+      const routeModeForGuard = tryPreResolveRouteMode(req, chatReq.model, env);
+      if (!routeModeForGuard) {
+        return null;
+      }
+      return {
+        requiredScopes: ["chat"],
+        routeModeForGuard,
+        estTokens:
+          parsed.rawChars > 0
+            ? Math.max(1, Math.ceil(parsed.rawChars / 3.2))
+            : estFromTree,
+        nowSec,
+        onRateLimited: makeOnRateLimited(routeModeForGuard),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  if (pathname === "/v1/decisions") {
+    if (!env.GEMINI_API_KEY?.trim() || (requestStrictHeader && !geminiCommercialSafe)) {
+      return null;
+    }
+    try {
+      validateDecisionRequest(d, env);
+      return {
+        requiredScopes: ["decisions", "chat"],
+        estTokens: Math.max(16, estFromTree),
+        nowSec,
+        blockStrictPrivacyTenant: !geminiCommercialSafe,
+        onRateLimited: makeOnRateLimited("decisions"),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  if (pathname === "/v1/live/token") {
+    if (!env.GEMINI_API_KEY?.trim() || (requestStrictHeader && !geminiCommercialSafe)) {
+      return null;
+    }
+    try {
+      validateLiveTokenRequest(d, VALIDATION_DUMMY_AUTH, env);
+      return {
+        requiredScopes: ["live", "chat"],
+        estTokens: 1,
+        nowSec,
+        blockStrictPrivacyTenant: !geminiCommercialSafe,
+        onRateLimited: makeOnRateLimited("live_token"),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  if (pathname === "/v1/embeddings") {
+    try {
+      const emb = validateEmbeddingsBody(d);
+      assertSupportedEmbeddingModel(emb.requestedModel, env);
+      return {
+        requiredScopes: ["embed"],
+        estTokens:
+          parsed.rawChars > 0
+            ? Math.max(1, Math.ceil(parsed.rawChars / 3.2))
+            : estFromTree,
+        nowSec,
+        onRateLimited: makeOnRateLimited("explicit"),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
 }
 
 function withRequestId(res: Response, requestId: string): Response {
@@ -164,6 +393,18 @@ export default {
           return withRequestId(res, requestId);
         }
 
+        if (pathname === "/admin/health/deep") {
+          if (req.method !== "GET") {
+            throw new GatewayError(
+              405,
+              "method_not_allowed",
+              `Method ${req.method} is not allowed on /admin/health/deep.`,
+            );
+          }
+          const res = await handleAdminDeepHealth(req, env);
+          return withRequestId(res, requestId);
+        }
+
         if (pathname === "/admin/logs") {
           if (req.method !== "GET") {
             throw new GatewayError(
@@ -243,8 +484,11 @@ export default {
         }
 
         // Enforce 401 before 404/400/413 on all /v1/* and /mcp routes.
+        const allowApiKeyHeader = pathname === "/v1/messages";
         const isPrefetchRoute =
           pathname === "/v1/chat/completions" ||
+          pathname === "/v1/messages" ||
+          pathname === "/v1/responses" ||
           pathname === "/v1/decisions" ||
           pathname === "/v1/live/token" ||
           pathname === "/v1/embeddings" ||
@@ -252,6 +496,8 @@ export default {
           pathname === "/mcp";
         const isJsonPostPrefetchPath =
           pathname === "/v1/chat/completions" ||
+          pathname === "/v1/messages" ||
+          pathname === "/v1/responses" ||
           pathname === "/v1/decisions" ||
           pathname === "/v1/live/token" ||
           pathname === "/v1/embeddings" ||
@@ -259,7 +505,7 @@ export default {
         const preReadBodyPromise =
           isJsonPostPrefetchPath &&
           req.method === "POST" &&
-          hasPlausibleAuthHeader(req)
+          hasPlausibleAuthHeader(req, allowApiKeyHeader)
             ? parseJsonBodyWithLength<unknown>(
                 req,
                 parseMaxRequestBytes(env.MAX_REQUEST_BYTES),
@@ -267,9 +513,78 @@ export default {
             : undefined;
         preReadBodyPromise?.catch(() => {});
 
-        const { auth, rateLimitSnapshot } = isPrefetchRoute
-          ? await verifyVirtualKeyWithRateLimit(req, env)
-          : { auth: await verifyVirtualKey(req, env), rateLimitSnapshot: undefined };
+        let auth!: AuthContext;
+        let rateLimitSnapshot: RateLimitSnapshot | undefined;
+        let rateLimitConsumed = false;
+
+        if (pathname === "/v1/models" && req.method === "GET") {
+          const modelsRl = await verifyVirtualKeyAndConsumeRateLimit(req, env, {
+            requiredScopes: [],
+            estTokens: 0,
+            onRateLimited: (limitedAuth, err) => {
+              const strict =
+                req.headers.get("x-data-privacy")?.trim().toLowerCase() === "strict" ||
+                limitedAuth.privacyMode === "strict";
+              emitRateLimit429TelemetryWaitUntil(ctx, env, limitedAuth, {
+                requestId,
+                routeMode: "explicit",
+                errorCode: err.code,
+                totalMs: 0,
+                createdAtSec: Math.floor(Date.now() / 1000),
+                privacyStrict: strict,
+                inputPreview: strict ? STRICT_PRIVACY_PLACEHOLDER : null,
+              });
+            },
+          });
+          auth = modelsRl.auth;
+          rateLimitSnapshot = modelsRl.rateLimitSnapshot;
+          rateLimitConsumed = modelsRl.rateLimitConsumed;
+        } else if (preReadBodyPromise && pathname !== "/mcp") {
+          const settled = await preReadBodyPromise.then(
+            (value) => ({ ok: true as const, value }),
+            () => ({ ok: false as const }),
+          );
+          const oneRttOpts = settled.ok
+            ? buildOneRttPrecheck(
+                req,
+                pathname,
+                settled.value,
+                env,
+                ctx,
+                requestId,
+              )
+            : null;
+          if (oneRttOpts) {
+            const resOne = await verifyVirtualKeyAndConsumeRateLimit(
+              req,
+              env,
+              oneRttOpts,
+            );
+            auth = resOne.auth;
+            rateLimitSnapshot = resOne.rateLimitSnapshot;
+            rateLimitConsumed = resOne.rateLimitConsumed;
+          } else {
+            const resStd = await verifyVirtualKeyWithRateLimit(
+              req,
+              env,
+              undefined,
+              allowApiKeyHeader,
+            );
+            auth = resStd.auth;
+            rateLimitSnapshot = resStd.rateLimitSnapshot;
+          }
+        } else if (isPrefetchRoute) {
+          const resStd = await verifyVirtualKeyWithRateLimit(
+            req,
+            env,
+            undefined,
+            allowApiKeyHeader,
+          );
+          auth = resStd.auth;
+          rateLimitSnapshot = resStd.rateLimitSnapshot;
+        } else {
+          auth = await verifyVirtualKey(req, env);
+        }
 
         if (pathname === "/v1/chat/completions") {
           if (req.method !== "POST") {
@@ -287,6 +602,49 @@ export default {
             requestId,
             rateLimitSnapshot,
             preReadBodyPromise,
+            rateLimitConsumed,
+          );
+          return withRequestId(res, requestId);
+        }
+
+        if (pathname === "/v1/messages") {
+          if (req.method !== "POST") {
+            throw new GatewayError(
+              405,
+              "method_not_allowed",
+              `Method ${req.method} is not allowed on /v1/messages.`,
+            );
+          }
+          const res = await handleAnthropicMessages(
+            req,
+            env,
+            ctx,
+            auth,
+            requestId,
+            rateLimitSnapshot,
+            preReadBodyPromise,
+            rateLimitConsumed,
+          );
+          return withRequestId(res, requestId);
+        }
+
+        if (pathname === "/v1/responses") {
+          if (req.method !== "POST") {
+            throw new GatewayError(
+              405,
+              "method_not_allowed",
+              `Method ${req.method} is not allowed on /v1/responses.`,
+            );
+          }
+          const res = await handleOpenAiResponses(
+            req,
+            env,
+            ctx,
+            auth,
+            requestId,
+            rateLimitSnapshot,
+            preReadBodyPromise,
+            rateLimitConsumed,
           );
           return withRequestId(res, requestId);
         }
@@ -307,6 +665,7 @@ export default {
             requestId,
             rateLimitSnapshot,
             preReadBodyPromise,
+            rateLimitConsumed,
           );
           return withRequestId(res, requestId);
         }
@@ -327,6 +686,7 @@ export default {
             requestId,
             rateLimitSnapshot,
             preReadBodyPromise,
+            rateLimitConsumed,
           );
           return withRequestId(res, requestId);
         }
@@ -347,6 +707,7 @@ export default {
             requestId,
             rateLimitSnapshot,
             preReadBodyPromise,
+            rateLimitConsumed,
           );
           return withRequestId(res, requestId);
         }
@@ -366,6 +727,7 @@ export default {
             ctx,
             requestId,
             rateLimitSnapshot,
+            rateLimitConsumed,
           );
           return withRequestId(res, requestId);
         }
@@ -508,5 +870,42 @@ export default {
       invalidateL0Cache(env.DB, { cacheKeys: cacheKeysToDelete });
     }
     await env.DB.batch(batchStatements);
+
+    if (
+      env.ENABLE_CRON_AUTO_JUDGE?.trim().toLowerCase() === "true" &&
+      Boolean(env.GEMINI_API_KEY?.trim())
+    ) {
+      try {
+        const unjudged = await env.DB.prepare(
+          `SELECT id, task_type, input_redacted_json, output_json, schema_valid
+           FROM flywheel_samples
+           WHERE judge_score IS NULL AND split = 'unassigned'
+           ORDER BY created_at DESC
+           LIMIT 5`,
+        ).all<{
+          id: string;
+          task_type: string;
+          input_redacted_json: string;
+          output_json: string;
+          schema_valid: number | null;
+        }>();
+        for (const sample of unjudged.results ?? []) {
+          try {
+            const evaluated = await judgeFlywheelSampleWithDecision(sample, env);
+            await env.DB.prepare(
+              `UPDATE flywheel_samples
+               SET judge_score = ?1, split = ?2
+               WHERE id = ?3 AND judge_score IS NULL`,
+            )
+              .bind(evaluated.judgeScore, evaluated.split, sample.id)
+              .run();
+          } catch {
+            // Best-effort per-sample scoring; never fail scheduled cleanup.
+          }
+        }
+      } catch {
+        // Best-effort bounded cron auto-judge.
+      }
+    }
   },
 };

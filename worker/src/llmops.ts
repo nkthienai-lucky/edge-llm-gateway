@@ -753,6 +753,66 @@ function getGrafanaConfig(env: Env): GrafanaConfig | null {
 }
 
 const CANARY_PROVIDERS = new Set(["cf-byo-lora", "modal-vllm"]);
+const MAX_CUMULATIVE_SERIES = 512;
+
+let isolateInstanceId: string | null = null;
+let isolateStartMs: number | null = null;
+let isolateStartNano: string | null = null;
+const isolateCumulativeCounters = new Map<string, number>();
+
+export function clearCumulativeCountersForTest(): void {
+  isolateCumulativeCounters.clear();
+  isolateStartMs = null;
+  isolateStartNano = null;
+}
+
+function getIsolateInstanceId(): string {
+  if (!isolateInstanceId) {
+    isolateInstanceId = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+  }
+  return isolateInstanceId;
+}
+
+function ensureIsolateStartNano(fallbackNano: string): string {
+  if (!isolateStartNano) {
+    const raw = BigInt(fallbackNano);
+    isolateStartNano = String(raw > 1n ? raw - 1n : 1n);
+  }
+  if (isolateStartMs === null) {
+    isolateStartMs = Date.now();
+  }
+  return isolateStartNano;
+}
+
+export function getIsolateTelemetryDiagnostics(nowMs = Date.now()): {
+  isolateId: string;
+  uptimeSec: number;
+} {
+  if (isolateStartMs === null) {
+    isolateStartMs = nowMs;
+  }
+  return {
+    isolateId: getIsolateInstanceId(),
+    uptimeSec: Math.max(0, Math.floor((nowMs - isolateStartMs) / 1000)),
+  };
+}
+
+function bumpCumulativeCounter(
+  metricName: string,
+  attrsKey: string,
+  delta = 1,
+): number {
+  const safeDelta = Number.isFinite(delta) && delta > 0 ? Math.floor(delta) : 1;
+  const key = `${metricName}\0${attrsKey}`;
+  const next = (isolateCumulativeCounters.get(key) ?? 0) + safeDelta;
+  setBoundedMapEntry(
+    isolateCumulativeCounters,
+    key,
+    next,
+    MAX_CUMULATIVE_SERIES,
+  );
+  return next;
+}
 
 function otlpResource(): Record<string, unknown> {
   return {
@@ -760,6 +820,10 @@ function otlpResource(): Record<string, unknown> {
       {
         key: "service.name",
         value: { stringValue: "edge-llm-gateway" },
+      },
+      {
+        key: "service.instance.id",
+        value: { stringValue: getIsolateInstanceId() },
       },
     ],
   };
@@ -840,22 +904,25 @@ async function exportGrafanaOtlpTelemetry(
     ],
   });
 
-  // Stateless Workers cannot hold cumulative counter state across invocations, so they emit
-  // OTLP DELTA (aggregationTemporality: 1) monotonic sums. Route OTLP through Grafana Alloy
-  // / OTel Collector with the `deltatocumulative` processor in front of Grafana Cloud Mimir.
+  const cumulativeStartNano = ensureIsolateStartNano(startNano);
+  const commonAttrsKey = `${safeRoute}\0${record.provider}\0${record.cacheStatus}\0${safeStatusCode}`;
+
+  // Emit per-isolate CUMULATIVE monotonic sums (`aggregationTemporality: 2` +
+  // `service.instance.id`) so Grafana Cloud Mimir ingests counters directly
+  // without requiring an intermediate Alloy `deltatocumulative` pipeline.
   const metrics: Array<Record<string, unknown>> = [
     {
       name: "gw_requests_total",
       unit: "1",
       sum: {
-        aggregationTemporality: 1,
+        aggregationTemporality: 2,
         isMonotonic: true,
         dataPoints: [
           {
             attributes: commonAttributes,
-            startTimeUnixNano: startNano,
+            startTimeUnixNano: cumulativeStartNano,
             timeUnixNano: endNano,
-            asInt: "1",
+            asInt: String(bumpCumulativeCounter("gw_requests_total", commonAttrsKey, 1)),
           },
         ],
       },
@@ -883,14 +950,16 @@ async function exportGrafanaOtlpTelemetry(
       name: "gw_cache_hits_total",
       unit: "1",
       sum: {
-        aggregationTemporality: 1,
+        aggregationTemporality: 2,
         isMonotonic: true,
         dataPoints: [
           {
             attributes: commonAttributes,
-            startTimeUnixNano: startNano,
+            startTimeUnixNano: cumulativeStartNano,
             timeUnixNano: endNano,
-            asInt: "1",
+            asInt: String(
+              bumpCumulativeCounter("gw_cache_hits_total", commonAttrsKey, 1),
+            ),
           },
         ],
       },
@@ -906,26 +975,35 @@ async function exportGrafanaOtlpTelemetry(
       );
     }
     const dataPoints = Array.from(failoverCountsByProvider.entries()).map(
-      ([failedProvider, count]) => ({
-        attributes: [
-          { key: "gw.route", value: { stringValue: safeRoute } },
-          { key: "gw.provider", value: { stringValue: failedProvider } },
-          { key: "gw.cache_status", value: { stringValue: record.cacheStatus } },
-          {
-            key: "http.status_code",
-            value: { intValue: safeStatusCode },
-          },
-        ],
-        startTimeUnixNano: startNano,
-        timeUnixNano: endNano,
-        asInt: String(count),
-      }),
+      ([failedProvider, count]) => {
+        const failAttrsKey = `${safeRoute}\0${failedProvider}\0${record.cacheStatus}\0${safeStatusCode}`;
+        return {
+          attributes: [
+            { key: "gw.route", value: { stringValue: safeRoute } },
+            { key: "gw.provider", value: { stringValue: failedProvider } },
+            { key: "gw.cache_status", value: { stringValue: record.cacheStatus } },
+            {
+              key: "http.status_code",
+              value: { intValue: safeStatusCode },
+            },
+          ],
+          startTimeUnixNano: cumulativeStartNano,
+          timeUnixNano: endNano,
+          asInt: String(
+            bumpCumulativeCounter(
+              "gw_provider_failovers_total",
+              failAttrsKey,
+              count,
+            ),
+          ),
+        };
+      },
     );
     metrics.push({
       name: "gw_provider_failovers_total",
       unit: "1",
       sum: {
-        aggregationTemporality: 1,
+        aggregationTemporality: 2,
         isMonotonic: true,
         dataPoints,
       },
@@ -937,14 +1015,37 @@ async function exportGrafanaOtlpTelemetry(
       name: "gw_rate_limit_429_total",
       unit: "1",
       sum: {
-        aggregationTemporality: 1,
+        aggregationTemporality: 2,
         isMonotonic: true,
         dataPoints: [
           {
             attributes: commonAttributes,
-            startTimeUnixNano: startNano,
+            startTimeUnixNano: cumulativeStartNano,
             timeUnixNano: endNano,
-            asInt: "1",
+            asInt: String(
+              bumpCumulativeCounter("gw_rate_limit_429_total", commonAttrsKey, 1),
+            ),
+          },
+        ],
+      },
+    });
+  }
+
+  if (record.hedgedWinner === "secondary") {
+    metrics.push({
+      name: "gw_hedged_wins_total",
+      unit: "1",
+      sum: {
+        aggregationTemporality: 2,
+        isMonotonic: true,
+        dataPoints: [
+          {
+            attributes: commonAttributes,
+            startTimeUnixNano: cumulativeStartNano,
+            timeUnixNano: endNano,
+            asInt: String(
+              bumpCumulativeCounter("gw_hedged_wins_total", commonAttrsKey, 1),
+            ),
           },
         ],
       },
@@ -964,15 +1065,18 @@ async function exportGrafanaOtlpTelemetry(
     ) {
       const outcome =
         attempt.errorCode === "canary_schema_invalid" ? "schema_invalid" : "error";
+      const canaryAttrsKey = `${safeRoute}\0${attempt.provider}\0${outcome}`;
       canaryDataPoints.push({
         attributes: [
           { key: "gw.route", value: { stringValue: safeRoute } },
           { key: "gw.provider", value: { stringValue: attempt.provider } },
           { key: "gw.outcome", value: { stringValue: outcome } },
         ],
-        startTimeUnixNano: startNano,
+        startTimeUnixNano: cumulativeStartNano,
         timeUnixNano: endNano,
-        asInt: "1",
+        asInt: String(
+          bumpCumulativeCounter("gw_canary_attempts_total", canaryAttrsKey, 1),
+        ),
       });
     }
   }
@@ -983,15 +1087,18 @@ async function exportGrafanaOtlpTelemetry(
     (CANARY_PROVIDERS.has(record.provider) || safeRoute === "auto:distilled")
   ) {
     const finalOutcome = record.ok && record.statusCode === 200 ? "ok" : "error";
+    const canaryAttrsKey = `${safeRoute}\0${record.provider}\0${finalOutcome}`;
     canaryDataPoints.push({
       attributes: [
         { key: "gw.route", value: { stringValue: safeRoute } },
         { key: "gw.provider", value: { stringValue: record.provider } },
         { key: "gw.outcome", value: { stringValue: finalOutcome } },
       ],
-      startTimeUnixNano: startNano,
+      startTimeUnixNano: cumulativeStartNano,
       timeUnixNano: endNano,
-      asInt: "1",
+      asInt: String(
+        bumpCumulativeCounter("gw_canary_attempts_total", canaryAttrsKey, 1),
+      ),
     });
   }
 
@@ -1000,7 +1107,7 @@ async function exportGrafanaOtlpTelemetry(
       name: "gw_canary_attempts_total",
       unit: "1",
       sum: {
-        aggregationTemporality: 1,
+        aggregationTemporality: 2,
         isMonotonic: true,
         dataPoints: canaryDataPoints,
       },

@@ -50,16 +50,28 @@ function unauthorizedError(): GatewayError {
   );
 }
 
-function extractBearerToken(req: Request): string | null {
-  const header = req.headers.get("authorization");
-  if (!header) {
+function extractBearerToken(
+  req: Request,
+  allowApiKeyHeader = false,
+): string | null {
+  const authHeader = req.headers.get("authorization");
+  let token: string | null = null;
+  if (authHeader) {
+    const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+    if (!match) {
+      return null;
+    }
+    token = match[1].trim();
+  } else if (allowApiKeyHeader) {
+    const apiKeyHeader = req.headers.get("x-api-key");
+    if (!apiKeyHeader) {
+      return null;
+    }
+    token = apiKeyHeader.trim();
+  } else {
     return null;
   }
-  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
-  if (!match) {
-    return null;
-  }
-  const token = match[1].trim();
+
   if (
     token.length === 0 ||
     token.length > MAX_BEARER_TOKEN_LEN ||
@@ -310,6 +322,7 @@ export async function verifyVirtualKeyWithRateLimit(
   req: Request,
   env: Env,
   nowSec = Math.floor(Date.now() / 1000),
+  allowApiKeyHeader = false,
 ): Promise<{ auth: AuthContext; rateLimitSnapshot?: RateLimitSnapshot }> {
   if (typeof env.KEY_PEPPER !== "string" || env.KEY_PEPPER.trim().length === 0) {
     throw new GatewayError(
@@ -324,7 +337,7 @@ export async function verifyVirtualKeyWithRateLimit(
     return { auth: internalAuth };
   }
 
-  const rawKey = extractBearerToken(req);
+  const rawKey = extractBearerToken(req, allowApiKeyHeader);
   if (!rawKey) {
     throw unauthorizedError();
   }
@@ -407,4 +420,305 @@ export async function verifyVirtualKeyWithRateLimit(
       windowMicroUsd: Number(row.window_micro_usd ?? 0),
     },
   };
+}
+
+export interface OneRttAuthRateLimitOptions {
+  requiredScopes: readonly string[];
+  routeModeForGuard?: string | null;
+  estTokens: number;
+  nowSec?: number;
+  allowApiKeyHeader?: boolean;
+  blockStrictPrivacyTenant?: boolean;
+  onRateLimited?: (auth: AuthContext, err: GatewayError) => void;
+}
+
+/**
+ * Collapses virtual-key authentication, scope/route checks, TPM/budget guards,
+ * and atomic conditional RPM+RPD increments into a SINGLE D1 batch round-trip.
+ * Rejected requests (`401`, `403`, `402`, `429` RPM, `429` RPD) never consume
+ * unrelated quota counters.
+ */
+export async function verifyVirtualKeyAndConsumeRateLimit(
+  req: Request,
+  env: Env,
+  opts: OneRttAuthRateLimitOptions,
+): Promise<{
+  auth: AuthContext;
+  rateLimitSnapshot?: RateLimitSnapshot;
+  rateLimitConsumed: boolean;
+}> {
+  if (typeof env.KEY_PEPPER !== "string" || env.KEY_PEPPER.trim().length === 0) {
+    throw new GatewayError(
+      503,
+      "service_misconfigured",
+      "Gateway is missing required security configuration.",
+    );
+  }
+
+  const internalAuth = await tryVerifyInternalToken(req, env);
+  if (internalAuth) {
+    return { auth: internalAuth, rateLimitConsumed: false };
+  }
+
+  const rawKey = extractBearerToken(req, Boolean(opts.allowApiKeyHeader));
+  if (!rawKey) {
+    throw unauthorizedError();
+  }
+
+  const keyHash = await hmacKeyHash(env.KEY_PEPPER, rawKey);
+  const rawNow = opts.nowSec ?? Math.floor(Date.now() / 1000);
+  const ts = Number.isFinite(rawNow) ? Math.floor(rawNow) : Math.floor(Date.now() / 1000);
+  const minuteBucket = Math.floor(ts / SECONDS_PER_MINUTE);
+  const minuteOffset =
+    ((ts % SECONDS_PER_MINUTE) + SECONDS_PER_MINUTE) % SECONDS_PER_MINUTE;
+  const minuteRetryAfterSec = SECONDS_PER_MINUTE - minuteOffset;
+  const dayBucket = Math.floor(ts / SECONDS_PER_DAY);
+  const nextUtcMidnight = (dayBucket + 1) * SECONDS_PER_DAY;
+  const dayRetryAfterSec = nextUtcMidnight - ts;
+  const utcDay = getUtcDayCompact(dayBucket * SECONDS_PER_DAY);
+  const minuteExpiresAt = (minuteBucket + 2) * SECONDS_PER_MINUTE;
+  const rpdExpiresAt = nextUtcMidnight + 3600;
+  const safeEstTokens =
+    Number.isFinite(opts.estTokens) && opts.estTokens > 0
+      ? Math.ceil(opts.estTokens)
+      : 0;
+  const reqScope1 = opts.requiredScopes[0] ?? "";
+  const reqScope2 = opts.requiredScopes[1] ?? "";
+  const routeGuard = opts.routeModeForGuard ?? "";
+  const blockStrictTenant = opts.blockStrictPrivacyTenant ? 1 : 0;
+  const minuteBucketStr = String(minuteBucket);
+
+  const [authRes, rpmBatchRes, rpdBatchRes, rpdReadRes] = await env.DB.batch([
+    env.DB.prepare(
+      `SELECT
+         k.id AS api_key_id,
+         k.tenant_id,
+         k.scopes,
+         k.allowed_routes,
+         k.rpm_limit,
+         k.rpd_limit,
+         k.tpm_limit,
+         k.is_active AS key_active,
+         k.expires_at,
+         t.plan AS tenant_plan,
+         t.privacy_mode,
+         t.daily_budget_usd,
+         t.is_active AS tenant_active,
+         COALESCE(
+           (SELECT w.count
+            FROM rate_limit_windows w
+            WHERE w.scope_key = ('rpm:' || k.id || ':' || ?3) AND w.window_type = 'rpm'
+            LIMIT 1),
+           0
+         ) AS current_rpm,
+         COALESCE(
+           (SELECT w.count
+            FROM rate_limit_windows w
+            WHERE w.scope_key = ('rpd:' || k.id || ':' || ?2) AND w.window_type = 'rpd'
+            LIMIT 1),
+           0
+         ) AS current_rpd,
+         CASE WHEN k.tpm_limit > 0 THEN COALESCE(
+           (SELECT w.count
+            FROM rate_limit_windows w
+            WHERE w.scope_key = ('tpm:' || k.id || ':' || ?3) AND w.window_type = 'tpm'
+            LIMIT 1),
+           0
+         ) ELSE 0 END AS current_tpm,
+         CASE WHEN t.daily_budget_usd > 0 THEN COALESCE(
+           (SELECT w.count
+            FROM rate_limit_windows w
+            WHERE w.scope_key = ('cost:' || k.tenant_id || ':' || ?2) AND w.window_type = 'cost'
+            LIMIT 1),
+           0
+         ) ELSE 0 END AS window_micro_usd
+       FROM api_keys k
+       JOIN tenants t ON t.id = k.tenant_id
+       WHERE k.key_hash = ?1
+       LIMIT 1`,
+    ).bind(keyHash, utcDay, minuteBucketStr),
+
+    env.DB.prepare(
+      `INSERT INTO rate_limit_windows (scope_key, window_type, count, expires_at)
+       SELECT ('rpm:' || k.id || ':' || ?2), 'rpm', 1, ?3
+       FROM api_keys k
+       JOIN tenants t ON t.id = k.tenant_id
+       WHERE k.key_hash = ?1
+         AND k.is_active = 1
+         AND t.is_active = 1
+         AND (?10 = 0 OR t.privacy_mode != 'strict')
+         AND (k.expires_at IS NULL OR k.expires_at > ?4)
+         AND k.rpm_limit > 0
+         AND k.rpd_limit > 0
+         AND (?5 = ''
+           OR instr(',' || replace(k.scopes, ' ', '') || ',', ',' || ?5 || ',') > 0
+           OR (?6 != '' AND instr(',' || replace(k.scopes, ' ', '') || ',', ',' || ?6 || ',') > 0))
+         AND (?7 = ''
+           OR trim(k.allowed_routes) = ''
+           OR instr(',' || replace(k.allowed_routes, ' ', '') || ',', ',' || ?7 || ',') > 0)
+         AND (k.tpm_limit <= 0 OR COALESCE(
+           (SELECT w.count FROM rate_limit_windows w WHERE w.scope_key = ('tpm:' || k.id || ':' || ?2) AND w.window_type = 'tpm' LIMIT 1),
+           0
+         ) + ?8 <= k.tpm_limit)
+         AND (t.daily_budget_usd <= 0 OR (COALESCE(
+           (SELECT w.count FROM rate_limit_windows w WHERE w.scope_key = ('cost:' || k.tenant_id || ':' || ?9) AND w.window_type = 'cost' LIMIT 1),
+           0
+         ) / 1000000.0) < t.daily_budget_usd)
+         AND COALESCE(
+           (SELECT w.count FROM rate_limit_windows w WHERE w.scope_key = ('rpd:' || k.id || ':' || ?9) AND w.window_type = 'rpd' LIMIT 1),
+           0
+         ) < k.rpd_limit
+       ON CONFLICT(scope_key, window_type) DO UPDATE SET
+         count = rate_limit_windows.count + 1
+       WHERE rate_limit_windows.count < (
+         SELECT k2.rpm_limit FROM api_keys k2 WHERE k2.key_hash = ?1 AND k2.is_active = 1 LIMIT 1
+       )
+       RETURNING count`,
+    ).bind(
+      keyHash,
+      minuteBucketStr,
+      minuteExpiresAt,
+      ts,
+      reqScope1,
+      reqScope2,
+      routeGuard,
+      safeEstTokens,
+      utcDay,
+      blockStrictTenant,
+    ),
+
+    env.DB.prepare(
+      `INSERT INTO rate_limit_windows (scope_key, window_type, count, expires_at)
+       SELECT ('rpd:' || k.id || ':' || ?2), 'rpd', 1, ?3
+       FROM api_keys k
+       WHERE k.key_hash = ?1 AND changes() > 0
+       ON CONFLICT(scope_key, window_type) DO UPDATE SET
+         count = rate_limit_windows.count + 1
+       WHERE rate_limit_windows.count < (
+         SELECT k2.rpd_limit FROM api_keys k2 WHERE k2.key_hash = ?1 AND k2.is_active = 1 LIMIT 1
+       )
+       RETURNING count`,
+    ).bind(keyHash, utcDay, rpdExpiresAt),
+
+    env.DB.prepare(
+      `SELECT w.count
+       FROM api_keys k
+       JOIN rate_limit_windows w
+         ON w.scope_key = ('rpd:' || k.id || ':' || ?2) AND w.window_type = 'rpd'
+       WHERE k.key_hash = ?1
+       LIMIT 1`,
+    ).bind(keyHash, utcDay),
+  ]);
+
+  const row = (authRes?.results?.[0] as ApiKeyAuthWithRateLimitRow | undefined) ?? null;
+  if (!row || row.key_active !== 1 || row.tenant_active !== 1 || (row.expires_at !== null && row.expires_at <= ts)) {
+    if (!row) {
+      evictInvalidHmacDigest(env.KEY_PEPPER, rawKey);
+    }
+    throw unauthorizedError();
+  }
+
+  const auth = mapApiKeyRowToAuthContext(row);
+
+  if (
+    opts.requiredScopes.length > 0 &&
+    !opts.requiredScopes.some((scope) => auth.scopes.includes(scope))
+  ) {
+    const scopeCode =
+      opts.requiredScopes[0] === "decisions" || opts.requiredScopes[0] === "live"
+        ? "scope_forbidden"
+        : "route_forbidden";
+    throw new GatewayError(
+      403,
+      scopeCode,
+      `API key does not have required '${opts.requiredScopes.join("' or '")}' scope.`,
+    );
+  }
+
+  if (
+    opts.blockStrictPrivacyTenant &&
+    auth.privacyMode === "strict"
+  ) {
+    throw new GatewayError(
+      403,
+      "privacy_blocked",
+      "Endpoint is blocked under strict data privacy unless GEMINI_DECISION_COMMERCIAL_SAFE is enabled.",
+    );
+  }
+
+  if (
+    routeGuard.length > 0 &&
+    auth.allowedRoutes.length > 0 &&
+    !auth.allowedRoutes.includes(routeGuard)
+  ) {
+    throw new GatewayError(
+      403,
+      "route_forbidden",
+      `Route mode '${routeGuard}' is not allowed for this API key.`,
+    );
+  }
+
+  const rpmRow = rpmBatchRes?.results?.[0] as { count?: number } | undefined;
+  const rpdRow = rpdBatchRes?.results?.[0] as { count?: number } | undefined;
+
+  if (typeof rpmRow?.count === "number" && typeof rpdRow?.count === "number") {
+    return { auth, rateLimitConsumed: true };
+  }
+
+  const currentRpd = Number(row.current_rpd ?? 0);
+  const currentTpm = Number(row.current_tpm ?? 0);
+  const windowMicroUsd = Number(row.window_micro_usd ?? 0);
+  const postRpd = Number((rpdReadRes?.results?.[0] as { count?: number } | undefined)?.count ?? currentRpd);
+
+  const throwRateLimit = (err: GatewayError): never => {
+    opts.onRateLimited?.(auth, err);
+    throw err;
+  };
+
+  if (auth.rpmLimit <= 0) {
+    return throwRateLimit(
+      new GatewayError(
+        429,
+        "rate_limit_exceeded",
+        `Virtual key RPM limit exceeded. Retry after ${minuteRetryAfterSec}s.`,
+        minuteRetryAfterSec,
+      ),
+    );
+  }
+  if (auth.rpdLimit <= 0 || currentRpd >= auth.rpdLimit || postRpd >= auth.rpdLimit) {
+    return throwRateLimit(
+      new GatewayError(
+        429,
+        "rate_limit_exceeded",
+        `Virtual key RPD limit exceeded. Retry after ${dayRetryAfterSec}s.`,
+        dayRetryAfterSec,
+      ),
+    );
+  }
+  if (auth.tpmLimit > 0 && currentTpm + safeEstTokens > auth.tpmLimit) {
+    return throwRateLimit(
+      new GatewayError(
+        429,
+        "rate_limit_exceeded",
+        `Virtual key TPM limit exceeded. Retry after ${minuteRetryAfterSec}s.`,
+        minuteRetryAfterSec,
+      ),
+    );
+  }
+  if (auth.dailyBudgetUsd > 0 && windowMicroUsd / 1_000_000 >= auth.dailyBudgetUsd) {
+    throw new GatewayError(
+      402,
+      "budget_exceeded",
+      "Tenant daily shadow budget exceeded.",
+    );
+  }
+
+  return throwRateLimit(
+    new GatewayError(
+      429,
+      "rate_limit_exceeded",
+      `Virtual key RPM limit exceeded. Retry after ${minuteRetryAfterSec}s.`,
+      minuteRetryAfterSec,
+    ),
+  );
 }

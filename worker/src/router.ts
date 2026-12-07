@@ -2,6 +2,7 @@ import {
   ALL_PROVIDER_IDS,
   DEFAULT_EWMA_TTFT_MS,
   MODAL_WARM_TTL_SEC,
+  getIsolateProviderSignal,
   isHalfOpenProbeActive,
   normalizeNowSec,
   updateHealthCacheFromRow,
@@ -95,11 +96,11 @@ const FASTEST_CHAIN: readonly ProviderId[] = [
   "cf-byo-lora",
   "mistral",
   "gemini",
-  "custom-openai",
   "proxyllm",
   "nvidia-nim",
   "workers-ai",
   "openrouter",
+  "custom-openai",
   "paid-overflow",
 ];
 
@@ -107,12 +108,12 @@ const SMART_SHORT_CHAIN: readonly ProviderId[] = [
   "groq",
   "gemini",
   "mistral",
-  "custom-openai",
   "proxyllm",
   "openrouter",
   "sambanova",
   "nvidia-nim",
   "workers-ai",
+  "custom-openai",
   "paid-overflow",
 ];
 
@@ -120,12 +121,12 @@ const SMART_LONG_CHAIN: readonly ProviderId[] = [
   "gemini",
   "mistral",
   "sambanova",
-  "custom-openai",
   "proxyllm",
   "nvidia-nim",
   "groq",
   "openrouter",
   "workers-ai",
+  "custom-openai",
   "paid-overflow",
 ];
 
@@ -152,10 +153,10 @@ const DISTILLED_FALLBACK_CHAIN: readonly ProviderId[] = [
   "groq",
   "gemini",
   "mistral",
-  "custom-openai",
   "proxyllm",
   "workers-ai",
   "openrouter",
+  "custom-openai",
   "paid-overflow",
 ];
 
@@ -423,6 +424,61 @@ function resolveDefaultRouteMode(rawDefault: string | undefined): RouteMode {
     return candidate as RouteMode;
   }
   return "auto:fastest";
+}
+
+/**
+ * Lightweight side-effect-free route-mode pre-resolver used by the 1-RTT D1
+ * auth+rate-limit fast path. Returns `null` on invalid route syntax so standard
+ * post-auth 400 validation handles malformed inputs cleanly without burning quota.
+ */
+export function tryPreResolveRouteMode(
+  req: Request,
+  rawBodyModel: unknown,
+  env: Env,
+): RouteMode | null {
+  if (rawBodyModel !== undefined && typeof rawBodyModel !== "string") {
+    return null;
+  }
+  const headerRoute = nonEmpty(req.headers.get("x-gw-route"));
+  const bodyModel = nonEmpty(rawBodyModel as string | undefined);
+
+  if (headerRoute !== null) {
+    if (!isRouteMode(headerRoute)) {
+      return null;
+    }
+    if (headerRoute === "explicit") {
+      try {
+        const parsed = parseExplicitModel(bodyModel ?? undefined);
+        if (!isPinnedProviderModelAllowed(parsed.provider, parsed.model, env)) {
+          return null;
+        }
+      } catch {
+        return null;
+      }
+    }
+    return headerRoute;
+  }
+  if (bodyModel !== null && bodyModel.startsWith("auto:")) {
+    if (!isRouteMode(bodyModel) || bodyModel === "explicit") {
+      return null;
+    }
+    return bodyModel;
+  }
+  if (bodyModel !== null && Object.hasOwn(OPENAI_ROUTE_ALIASES, bodyModel)) {
+    return OPENAI_ROUTE_ALIASES[bodyModel];
+  }
+  if (bodyModel !== null && bodyModel.includes(":")) {
+    try {
+      const parsed = parseExplicitModel(bodyModel);
+      if (!isPinnedProviderModelAllowed(parsed.provider, parsed.model, env)) {
+        return null;
+      }
+      return "explicit";
+    } catch {
+      return null;
+    }
+  }
+  return resolveDefaultRouteMode(env.DEFAULT_ROUTE_MODE);
 }
 
 /**
@@ -729,6 +785,7 @@ function scoreProvider(
   today: string,
   ctx?: RoutingContext,
   env?: Env,
+  db?: D1Database,
 ): ScoredCandidate {
   const row = healthMap.get(provider);
   const ewma = row?.ewma_ttft_ms ?? DEFAULT_EWMA_TTFT_MS;
@@ -743,7 +800,22 @@ function scoreProvider(
     }
   }
   const quotaRatio = dailyRequests / dailyCap;
-  const score = 0.65 * (ewma / 1000) + 0.35 * quotaRatio;
+  const isolateSig = getIsolateProviderSignal(db, provider);
+  const jitterTerm = isolateSig ? 0.15 * (isolateSig.jitterEmaMs / 1000) : 0;
+  const quotaCliffPenalty =
+    quotaRatio > 0.75 ? 3.0 * (quotaRatio - 0.75) * (quotaRatio - 0.75) : 0;
+  const consecutiveFailures = Math.min(
+    5,
+    Math.max(0, row?.consecutive_failures ?? 0),
+  );
+  const failurePenalty =
+    0.75 * consecutiveFailures + 2.0 * (isolateSig?.errorEma ?? 0);
+  const score =
+    0.65 * (ewma / 1000) +
+    0.35 * quotaRatio +
+    jitterTerm +
+    quotaCliffPenalty +
+    failurePenalty;
   const isLongSmartSamba =
     provider === "sambanova" &&
     ctx?.routeMode === "auto:smart" &&
@@ -782,7 +854,7 @@ function rankChainByScore(
       continue;
     }
     const model = defaultModelForProvider(provider, ctx.routeMode, env);
-    scored.push(scoreProvider(provider, model, i, healthMap, today, ctx, env));
+    scored.push(scoreProvider(provider, model, i, healthMap, today, ctx, env, db));
   }
 
   scored.sort(
@@ -823,6 +895,9 @@ export function selectCandidates(
             0,
             healthMap,
             today,
+            ctx,
+            env,
+            db,
           ).candidate,
         );
       }
@@ -862,7 +937,7 @@ export function selectCandidates(
           continue;
         }
         const model = defaultModelForProvider(provider, ctx.routeMode, env);
-        scored.push(scoreProvider(provider, model, i, healthMap, today, ctx, env));
+        scored.push(scoreProvider(provider, model, i, healthMap, today, ctx, env, db));
       }
       scored.sort(
         (a, b) =>

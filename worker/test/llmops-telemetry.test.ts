@@ -8,6 +8,7 @@ import { clearHealthCacheForTest } from "../src/circuit-breaker";
 import worker from "../src/index";
 import {
   buildMessagesPreview,
+  clearCumulativeCountersForTest,
   exportLangfuseScoreWaitUntil,
   exportLlmopsTelemetryWaitUntil,
   extractResponsePreview,
@@ -143,6 +144,7 @@ function makeChatResponse(content: string, promptTokens = 12, completionTokens =
 describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)", () => {
   beforeEach(async () => {
     clearHealthCacheForTest();
+    clearCumulativeCountersForTest();
     await env.DB.batch([
       env.DB.prepare("DELETE FROM flywheel_samples"),
       env.DB.prepare("DELETE FROM request_logs"),
@@ -1404,7 +1406,7 @@ describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)
       (m) => m.name === "gw_canary_attempts_total",
     );
     expect(fallbackCanary).toBeDefined();
-    expect(fallbackCanary!.sum!.aggregationTemporality).toBe(1);
+    expect(fallbackCanary!.sum!.aggregationTemporality).toBe(2);
     expect(fallbackCanary!.sum!.isMonotonic).toBe(true);
     expect(fallbackCanary!.sum!.dataPoints).toHaveLength(1);
     expect(getAttr(fallbackCanary!.sum!.dataPoints[0].attributes, "gw.provider")).toBe("cf-byo-lora");

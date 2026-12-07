@@ -27,6 +27,29 @@ const REQUIRED_MCP_TOOLS: &[&str] = &[
     "gateway_eval_prompt",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LiveModeArg {
+    #[value(name = "live")]
+    Live,
+    #[value(name = "live_thinking", alias = "live-thinking")]
+    LiveThinking,
+    #[value(name = "live_translate", alias = "live-translate")]
+    LiveTranslate,
+    #[value(name = "live_transcribe", alias = "live-transcribe")]
+    LiveTranscribe,
+}
+
+impl LiveModeArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::LiveThinking => "live_thinking",
+            Self::LiveTranslate => "live_translate",
+            Self::LiveTranscribe => "live_transcribe",
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "gw-cli",
@@ -66,6 +89,8 @@ pub enum Commands {
         url: String,
         #[arg(long, env = "GATEWAY_API_KEY")]
         api_key: String,
+        #[arg(long, default_value_t = false)]
+        require_decide: bool,
     },
     /// Fire concurrent requests to verify rate-limiting enforcement
     BurstTest {
@@ -184,8 +209,8 @@ pub enum Commands {
         url: String,
         #[arg(long, env = "GATEWAY_API_KEY")]
         api_key: String,
-        #[arg(long, default_value = "live")]
-        mode: String,
+        #[arg(long, value_enum, ignore_case = true, default_value_t = LiveModeArg::Live)]
+        mode: LiveModeArg,
         #[arg(long)]
         model: Option<String>,
         #[arg(long)]
@@ -626,7 +651,7 @@ pub(crate) fn scrub_json_strings_with_secrets(val: &mut Value, secrets: &[&str])
 pub(crate) fn scrub_error_text_cow<'a>(body: &'a str, secrets: &[&str]) -> Cow<'a, str> {
     let mut current: Cow<'a, str> = Cow::Borrowed(body);
     for secret in secrets {
-        if !secret.is_empty() && current.contains(secret) {
+        if !secret.trim().is_empty() && current.contains(secret) {
             current = Cow::Owned(current.replace(secret, "[REDACTED]"));
         }
     }
@@ -1414,6 +1439,15 @@ fn parse_mcp_rpc_result(
 
 /// Executes the 4-step Stateless MCP Streamable HTTP smoke check against `POST /mcp`.
 pub async fn run_mcp_smoke(url: &str, api_key: &str) -> Result<CommandOutcome> {
+    run_mcp_smoke_with_options(url, api_key, false).await
+}
+
+/// Executes the 4-step Stateless MCP smoke check, optionally enforcing `gateway_decide`.
+pub async fn run_mcp_smoke_with_options(
+    url: &str,
+    api_key: &str,
+    require_decide: bool,
+) -> Result<CommandOutcome> {
     let client = build_http_client()?;
     let target = join_url(url, "/mcp");
     let redacted_key = redact_secret(api_key);
@@ -1553,6 +1587,14 @@ pub async fn run_mcp_smoke(url: &str, api_key: &str) -> Result<CommandOutcome> {
             ));
         }
     }
+    if require_decide && !tool_names.contains(&"gateway_decide") {
+        return Ok(mcp_fail(
+            &target,
+            &redacted_key,
+            "tools/list",
+            "missing required tool 'gateway_decide'",
+        ));
+    }
 
     // 4. tools/call on gateway_provider_status
     let call_req = json!({
@@ -1628,11 +1670,46 @@ pub async fn run_mcp_smoke(url: &str, api_key: &str) -> Result<CommandOutcome> {
 
 /// Evaluates calibrated questions via `POST /v1/decisions`.
 pub async fn run_decide(cfg: &DecideConfig) -> Result<CommandOutcome> {
+    if cfg.url.trim().is_empty() {
+        bail!("--url / GATEWAY_URL must not be empty");
+    }
+    if cfg.api_key.trim().is_empty() {
+        bail!("--api-key / GATEWAY_API_KEY must not be empty");
+    }
+    if cfg.input.trim().is_empty() {
+        bail!("--input must not be empty");
+    }
     let questions: Value = serde_json::from_str(&cfg.questions_json)
         .context("failed to parse --questions-json as JSON object")?;
-    if !questions.is_object() {
+    let Some(q_map) = questions.as_object() else {
         bail!("--questions-json must decode to a JSON object");
+    };
+    if q_map.is_empty() || q_map.len() > 1000 {
+        bail!("--questions-json must contain between 1 and 1000 question objects");
     }
+    for (q_id, spec) in q_map {
+        let Some(spec_obj) = spec.as_object() else {
+            bail!("question '{q_id}' must be a JSON object");
+        };
+        let has_type = spec_obj
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_instructions = spec_obj
+            .get("instructions")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_type || !has_instructions {
+            bail!("question '{q_id}' must define non-empty string 'type' and 'instructions'");
+        }
+    }
+    if let Some(m) = &cfg.model {
+        let trimmed_model = m.trim();
+        if trimmed_model.is_empty() || !trimmed_model.starts_with("gemini-decision-") {
+            bail!("--model on decide must start with 'gemini-decision-'");
+        }
+    }
+
     let client = build_http_client()?;
     let target = join_url(&cfg.url, "/v1/decisions");
     let safe_target = sanitize_url_for_error(&target);
@@ -1642,7 +1719,7 @@ pub async fn run_decide(cfg: &DecideConfig) -> Result<CommandOutcome> {
         "questions": questions,
     });
     if let Some(m) = &cfg.model {
-        payload["model"] = json!(m);
+        payload["model"] = json!(m.trim());
     }
 
     let resp = client
@@ -1667,28 +1744,74 @@ pub async fn run_decide(cfg: &DecideConfig) -> Result<CommandOutcome> {
         .map_err(reqwest::Error::without_url)
         .with_context(|| format!("failed to read POST {safe_target} response body"))?;
 
-    let mut outcome =
-        format_response_outcome_with_secrets("decide", status, &body, true, &[&cfg.api_key]);
-    if outcome.success {
-        outcome.stdout = format!("cache_status={cache_hdr}\n{}", outcome.stdout);
+    if !status.is_success() {
+        return Ok(format_response_outcome_with_secrets(
+            "decide",
+            status,
+            &body,
+            true,
+            &[&cfg.api_key],
+        ));
     }
-    Ok(outcome)
+
+    let mut val: Value =
+        serde_json::from_str(&body).context("POST /v1/decisions response was not valid JSON")?;
+    scrub_json_strings_with_secrets(&mut val, &[&cfg.api_key]);
+
+    Ok(CommandOutcome {
+        success: true,
+        stdout: serde_json::to_string_pretty(&val)?,
+        stderr: format!("cache_status={cache_hdr}"),
+    })
 }
 
 /// Mints a short-lived ephemeral Gemini Live / Live Translate token via `POST /v1/live/token`.
 pub async fn run_live_token(cfg: &LiveTokenConfig) -> Result<CommandOutcome> {
+    if cfg.url.trim().is_empty() {
+        bail!("--url / GATEWAY_URL must not be empty");
+    }
+    if cfg.api_key.trim().is_empty() {
+        bail!("--api-key / GATEWAY_API_KEY must not be empty");
+    }
+    let normalized_mode = cfg.mode.trim().to_ascii_lowercase().replace('-', "_");
+    if !matches!(
+        normalized_mode.as_str(),
+        "live" | "live_thinking" | "live_translate" | "live_transcribe"
+    ) {
+        bail!("--mode must be one of live, live_thinking, live_translate, live_transcribe");
+    }
+    if let Some(m) = &cfg.model
+        && m.trim().is_empty()
+    {
+        bail!("--model must not be blank when provided");
+    }
+    if cfg.ttl_sec == Some(0) {
+        bail!("--ttl-sec must be greater than 0");
+    }
+    if normalized_mode == "live_translate"
+        && cfg
+            .target_lang
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        bail!("--target-lang is required when --mode is live_translate");
+    }
+
     let client = build_http_client()?;
     let target = join_url(&cfg.url, "/v1/live/token");
     let safe_target = sanitize_url_for_error(&target);
 
     let mut payload = json!({
-        "mode": cfg.mode,
+        "mode": normalized_mode,
     });
     if let Some(m) = &cfg.model {
-        payload["model"] = json!(m);
+        payload["model"] = json!(m.trim());
     }
     if let Some(lang) = &cfg.target_lang {
-        payload["target_language_code"] = json!(lang);
+        let trimmed = lang.trim();
+        if !trimmed.is_empty() {
+            payload["target_language_code"] = json!(trimmed);
+        }
     }
     if let Some(ttl) = cfg.ttl_sec {
         payload["ttl_sec"] = json!(ttl);
@@ -1722,13 +1845,32 @@ pub async fn run_live_token(cfg: &LiveTokenConfig) -> Result<CommandOutcome> {
 
     let mut val: Value =
         serde_json::from_str(&body).context("POST /v1/live/token response was not valid JSON")?;
-    if !cfg.show_token
-        && let Some(raw_tok) = val.get("token").and_then(Value::as_str).map(str::to_string)
-    {
-        let prefix: String = raw_tok.chars().take(12).collect();
-        val["token"] = json!(format!("{prefix}...[REDACTED len={}]", raw_tok.len()));
+    let raw_tok = val.get("token").and_then(Value::as_str).map(str::to_string);
+    if let Some(tok) = raw_tok {
+        if !cfg.show_token {
+            val["token"] = if tok.chars().count() <= 16 {
+                json!("[REDACTED]")
+            } else {
+                let prefix: String = tok.chars().take(12).collect();
+                json!(format!("{prefix}...[REDACTED len={}]", tok.len()))
+            };
+            scrub_json_strings_with_secrets(&mut val, &[&cfg.api_key, tok.as_str()]);
+        } else {
+            let preserved = val.as_object_mut().and_then(|obj| obj.remove("token"));
+            scrub_json_strings_with_secrets(&mut val, &[&cfg.api_key]);
+            if let (Some(obj), Some(mut tok_val)) = (val.as_object_mut(), preserved) {
+                if let Some(s) = tok_val.as_str()
+                    && !cfg.api_key.trim().is_empty()
+                    && s.contains(&cfg.api_key)
+                {
+                    tok_val = json!(s.replace(&cfg.api_key, "[REDACTED]"));
+                }
+                obj.insert("token".to_string(), tok_val);
+            }
+        }
+    } else {
+        scrub_json_strings_with_secrets(&mut val, &[&cfg.api_key]);
     }
-    scrub_json_strings_with_secrets(&mut val, &[&cfg.api_key]);
 
     Ok(CommandOutcome {
         success: true,
@@ -1739,6 +1881,21 @@ pub async fn run_live_token(cfg: &LiveTokenConfig) -> Result<CommandOutcome> {
 
 /// Triggers Decision-1 flywheel rubric auto-judging via `POST /admin/flywheel/auto-judge`.
 pub async fn run_flywheel_auto_judge(cfg: &FlywheelAutoJudgeConfig) -> Result<CommandOutcome> {
+    if cfg.url.trim().is_empty() {
+        bail!("--url / GATEWAY_URL must not be empty");
+    }
+    if cfg.admin_token.trim().is_empty() {
+        bail!("--admin-token / GATEWAY_ADMIN_TOKEN must not be empty");
+    }
+    if !(1..=50).contains(&cfg.limit) {
+        bail!("--limit must be between 1 and 50");
+    }
+    if let Some(t) = &cfg.task_type
+        && t.trim().is_empty()
+    {
+        bail!("--task-type must not be blank when provided");
+    }
+
     let client = build_http_client()?;
     let target = join_url(&cfg.url, "/admin/flywheel/auto-judge");
     let safe_target = sanitize_url_for_error(&target);
@@ -1749,7 +1906,7 @@ pub async fn run_flywheel_auto_judge(cfg: &FlywheelAutoJudgeConfig) -> Result<Co
         "only_unscored": cfg.only_unscored,
     });
     if let Some(t) = &cfg.task_type {
-        payload["task_type"] = json!(t);
+        payload["task_type"] = json!(t.trim());
     }
 
     let resp = client
@@ -1768,13 +1925,25 @@ pub async fn run_flywheel_auto_judge(cfg: &FlywheelAutoJudgeConfig) -> Result<Co
         .map_err(reqwest::Error::without_url)
         .with_context(|| format!("failed to read POST {safe_target} response body"))?;
 
-    Ok(format_response_outcome_with_secrets(
-        "flywheel auto-judge",
-        status,
-        &body,
-        true,
-        &[&cfg.admin_token],
-    ))
+    if !status.is_success() {
+        return Ok(format_response_outcome_with_secrets(
+            "flywheel auto-judge",
+            status,
+            &body,
+            true,
+            &[&cfg.admin_token],
+        ));
+    }
+
+    let mut val: Value = serde_json::from_str(&body)
+        .context("POST /admin/flywheel/auto-judge response was not valid JSON")?;
+    scrub_json_strings_with_secrets(&mut val, &[&cfg.admin_token]);
+
+    Ok(CommandOutcome {
+        success: true,
+        stdout: serde_json::to_string_pretty(&val)?,
+        stderr: String::new(),
+    })
 }
 
 /// Dispatches any parsed `Commands` variant and returns a uniform `CommandOutcome`.
@@ -1880,7 +2049,11 @@ pub async fn execute_command(command: Commands) -> Result<CommandOutcome> {
                 .await
             }
         },
-        Commands::McpSmoke { url, api_key } => run_mcp_smoke(&url, &api_key).await,
+        Commands::McpSmoke {
+            url,
+            api_key,
+            require_decide,
+        } => run_mcp_smoke_with_options(&url, &api_key, require_decide).await,
         Commands::BurstTest {
             url,
             api_key,
@@ -2134,7 +2307,7 @@ pub async fn execute_command(command: Commands) -> Result<CommandOutcome> {
             run_live_token(&LiveTokenConfig {
                 url,
                 api_key,
-                mode,
+                mode: mode.as_str().to_string(),
                 model,
                 target_lang,
                 ttl_sec,

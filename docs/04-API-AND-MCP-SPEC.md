@@ -7,14 +7,15 @@
 ## 1. Quy ước chung & Headers
 
 ### 1.1 Authentication
-- **Data Plane (`/v1/*`) & MCP (`/mcp`):** `Authorization: Bearer gw_live_<...>` (hoặc `X-Internal-Token: <INTERNAL_TOKEN>` khi gọi nội bộ qua Cloudflare Service Binding từ worker cùng hệ sinh thái).
+- **Data Plane (`/v1/*`) & MCP (`/mcp`):** `Authorization: Bearer gw_live_<...>` (hoặc `X-Internal-Token: <INTERNAL_TOKEN>` khi gọi nội bộ qua Cloudflare Service Binding từ worker cùng hệ sinh thái). Virtual Key có `scopes` (`chat`, `embed`, `mcp`, `decisions`, `live`; key mặc định không truyền `scopes` được cấp đủ `["chat","embed","mcp","decisions","live"]`).
 - **Admin Plane (`/admin/*`):** `Authorization: Bearer <ADMIN_TOKEN>`
 - **Health (`/health`):** Công khai, không cần auth (chỉ trả trạng thái cơ bản, không lộ cấu hình).
 
 ### 1.2 Request Control Headers (`X-GW-*`) & Thứ tự ưu tiên Routing
 | Header | Giá trị hợp lệ | Mặc định | Ý nghĩa |
 |---|---|---|---|
-| `X-GW-Route` | `auto:fastest` \| `auto:smart` \| `auto:quota` \| `auto:distilled` \| `explicit` | *(suy ra theo bảng ưu tiên)* | Chiến lược chọn model |
+| `X-GW-Route` | `auto:fastest` \| `auto:smart` \| `auto:quota` \| `auto:distilled` \| `auto:decision` \| `explicit` | *(suy ra theo bảng ưu tiên)* | Chiến lược chọn model (`auto:decision` dùng `gemini-decision-1` phân luồng + guardrail trước khi gọi LLM) |
+| `X-GW-Guardrail` | `flag` \| `block` | `DECISION_GUARDRAIL_MODE` (`flag`) | Chỉ cho phép nâng cấp từ `flag` → `block` trên `auto:decision` (không cho phép client hạ cấp chính sách `block` của server) |
 | `X-GW-No-Fallback` | `false` \| `true` | `false` | `true` = tắt failover tự động sang provider khác khi gọi `explicit` |
 | `X-GW-Cache` | `default` \| `bypass` \| `exact-only` | `default` | Điều khiển L1/L2 cache |
 | `Cache-Control` | `no-store` *(exact comma-separated directive token)* | *(none)* | Nếu chứa directive token `no-store` (tách bởi dấu `,`, trim, không phân biệt hoa/thường), bỏ qua cả đọc & ghi L1/L2 cache (`X-GW-Cache-Status: BYPASS`) |
@@ -40,12 +41,13 @@
 ### 1.3 Response Diagnostic Headers
 Mọi response thành công từ `/v1/chat/completions` đều trả kèm:
 - `X-GW-Request-Id`: UUID v4 dùng đối chiếu trên Langfuse / Grafana / D1 `request_logs`
-- `X-GW-Provider`: `groq` \| `gemini` \| `mistral` \| `sambanova` \| `nvidia-nim` \| `openrouter` \| `workers-ai` \| `cf-byo-lora` \| `modal-vllm` \| `cerebras-opt` \| `custom-openai` \| `proxyllm` \| `cache`
+- `X-GW-Provider`: `groq` \| `gemini` \| `mistral` \| `sambanova` \| `nvidia-nim` \| `openrouter` \| `workers-ai` \| `cf-byo-lora` \| `modal-vllm` \| `cerebras-opt` \| `custom-openai` \| `proxyllm` \| `paid-overflow` \| `cache`
 - `X-GW-Model-Used`: tên model thực tế đã phục vụ
 - `X-GW-Cache-Status`: `HIT-L1` \| `HIT-L2` \| `MISS` \| `BYPASS`
 - `X-GW-TTFT-Ms`: thời gian tới token đầu tiên (ms)
 - `X-GW-Prompt-Version`: `<slug>@v<N>` (nếu có)
 - `X-GW-Experiment`: `<exp_id>:<variant>` (nếu đi qua Canary/Shadow/A-B)
+- Riêng tuyến `auto:decision` trả thêm: `X-GW-Decision-Route`, `X-GW-Decision-Complexity`, `X-GW-Decision-Fresh`, `X-GW-Decision-Escalation`, `X-GW-Decision-Cache`, và `X-GW-Decision-Risk: prompt_injection` (khi phát hiện injection ở chế độ `flag`).
 
 ---
 
@@ -86,12 +88,20 @@ Tương thích OpenAI Chat Completions API (hỗ trợ `stream: true|false`, `re
 - Pass-through chuẩn OpenAI SSE: `data: {"id":"...","object":"chat.completion.chunk","choices":[...]}\n\n` và kết thúc bằng `data: [DONE]\n\n`.
 - Chuẩn hóa các điểm khác biệt giữa Gemini / Workers AI / OpenRouter về đúng định dạng `chat.completion.chunk` của OpenAI trước khi đẩy xuống client.
 
-### 2.2 `POST /v1/embeddings`
-- Mặc định dùng `@cf/qwen/qwen3-embedding-0.6b` (`1024` dims, `32k` ctx) trên Workers AI, fallback `@cf/baai/bge-m3` (hoặc model chỉ định).
+### 2.2 `POST /v1/decisions`
+- Calibrated 0-output-token Decisions API proxy (yêu cầu scope `decisions` hoặc `chat`; chặn `403 privacy_blocked` khi `strict` trừ khi `GEMINI_DECISION_COMMERCIAL_SAFE="true"`).
+- Hỗ trợ 3 dạng câu hỏi chuẩn Gemini Decision 1 (`noul`, `choice`, `score`), tự động cache L0/L1 (tuân thủ `Cache-Control: no-store` / `X-GW-Cache: bypass`), và không cache payload rỗng hoặc bị `prompt_feedback.block_reason`.
+
+### 2.3 `POST /v1/live/token`
+- Ephemeral Auth Token broker qua Gemini `POST /v1beta/auth_tokens` (`bidiGenerateContentSetup`), giữ `0` CPU WebSocket audio trên Worker. Yêu cầu scope `live` hoặc `chat`.
+- Hỗ trợ 4 chế độ (`live`, `live_thinking`, `live_translate`, `live_transcribe`), chốt trần TTL theo gói tenant (`free <= 300s`, `pro`/`internal <= 1800s`), khóa `X-GW-Prompt` phía server (`systemInstruction`), chỉ định duy nhất 1 `response_modalities` (`AUDIO` cho `live_translate`, `TEXT` mặc định cho `live_transcribe`), và trả `Cache-Control: no-store`.
+
+### 2.4 `POST /v1/embeddings`
+- OpenAI-compatible embeddings qua Workers AI `@cf/qwen/qwen3-embedding-0.6b` (`1024` dims, `32k` ctx) trên Workers AI, fallback `@cf/baai/bge-m3` (hoặc model chỉ định).
 - Trả về đúng chuẩn `{"object":"list","data":[{"object":"embedding","index":0,"embedding":[...]}],"model":"...","usage":{...}}`.
 
-### 2.3 `GET /v1/models`
-Trả danh sách cả **virtual route models** (`auto:fastest`, `auto:smart`, `auto:quota`, `auto:distilled`) lẫn các model upstream/student đang ở trạng thái `CLOSED` hoặc `HALF_OPEN`.
+### 2.5 `GET /v1/models`
+Trả danh sách cả **virtual route models** (`auto:fastest`, `auto:smart`, `auto:quota`, `auto:distilled`, `auto:decision`) lẫn các model upstream/student (bao gồm `gemini-decision-1` và 4 model Gemini Live khi `gemini` được cấu hình, không `OPEN`, và thỏa điều kiện privacy). `paid-overflow` chỉ hiển thị cho tenant `pro` hoặc `internal`.
 
 ---
 
@@ -110,6 +120,7 @@ Tuân thủ đặc tả **MCP Streamable HTTP (stateless JSON-RPC 2.0)** — kh�
 | `gateway_extract_json` | `{ text: string, json_schema: object, route?: string }` | Chạy extraction với `temperature=0`, ép kiểm tra JSON Schema; ưu tiên Student BYO-LoRA nếu `route="auto:distilled"` |
 | `gateway_provider_status` | `{}` | Đọc `provider_health` từ D1 trả bảng `circuit_state`, `ewma_ttft_ms`, `daily_requests` |
 | `gateway_eval_prompt` | `{ prompt_slug: string, sample_input: string, expected_schema?: object }` | Chạy thử prompt từ Prompt Registry trên input mẫu và trả kết quả kèm `schema_valid` |
+| `gateway_decide` | `{ input: string \| object \| array, questions: object, model?: string }` | Chấm câu hỏi `noul`/`choice`/`score` 0-output-token qua `gemini-decision-1` (yêu cầu scope `decisions` hoặc `chat`, ghi telemetry & chi phí đầy đủ) |
 
 **Ví dụ gọi `tools/call` qua `POST /mcp`:**
 ```json
@@ -136,7 +147,7 @@ Tuân thủ đặc tả **MCP Streamable HTTP (stateless JSON-RPC 2.0)** — kh�
 | `POST /admin/keys` · `GET /admin/keys` · `DELETE /admin/keys/:id` | Tạo (trả raw key **đúng 1 lần duy nhất**), liệt kê theo prefix, thu hồi Virtual API Key |
 | `POST /admin/prompts` · `GET /admin/prompts` · `PATCH /admin/prompts/:id` | Tạo version prompt mới (hỗ trợ GitOps sync từ `gw-cli`), liệt kê hoặc bật/tắt `is_active` |
 | `POST /admin/experiments` · `GET /admin/experiments` · `PATCH /admin/experiments/:id` | Liệt kê, tạo hoặc đổi trạng thái (`active`, `paused`, `promoted`, `rolled_back`) cho A/B & Canary |
-| `GET /admin/flywheel/samples` · `PATCH /admin/flywheel/samples/:id` · `GET /admin/flywheel/export` | Duyệt/chỉnh điểm hoặc xuất `flywheel_samples` (đã ẩn PII, có lọc `schema_valid=1` & `judge_score>=0.85`) dạng JSONL/NDJSON cho Rust CLI |
+| `GET /admin/flywheel/samples` · `PATCH /admin/flywheel/samples/:id` · `POST /admin/flywheel/auto-judge` · `GET /admin/flywheel/export` | Duyệt/chỉnh điểm, tự chấm rubric bằng `gemini-decision-1` (`limit 1..50`, `task_type?`, `dry_run`, `only_unscored`; mẫu `schema_valid=0` không bao giờ vào `train`) hoặc xuất `flywheel_samples` (đã ẩn PII, có lọc `schema_valid=1` & `judge_score>=0.85`) dạng JSONL/NDJSON cho Rust CLI |
 | `POST /admin/models` · `GET /admin/models` · `PATCH /admin/models/:id` | Liệt kê (trả kèm `promotion_max_p95_ttft_ms` đang cấu hình), đăng ký version Student model (CF BYO-LoRA / Modal `vLLM`) và cập nhật trạng thái promotion. Khi `PATCH` chuyển lên `canary` hoặc `active` (và khi `POST` đăng ký thẳng `canary`/`active`), Promotion Gate ép đủ 4 ngưỡng: `schema_pass_rate >= 0.95`, `field_f1 >= 0.90 * teacher_field_f1`, `abstention_accuracy >= 0.90`, và `p95_ttft_ms <= PROMOTION_MAX_P95_TTFT_MS` (mặc định `1200` ms; cấu hình `2500` ms trên Staging & Production — xem [06 — Distillation, LoRA & Quantization](06-DISTILLATION-LORA-QUANTIZATION.md#5-cổng-thăng-hạng-tự-động-promotion-gate)) |
 | `POST /admin/cache/purge` | Xóa L1 (`exact_cache`) và gọi `VEC.deleteByIds` cho `vector_id` khi `purge_vectorize: true`; hoặc reset Circuit Breaker |
 | `POST /admin/feedback` | Ghi nhận feedback (`score: 0.0..1.0` + tùy chọn `expected_json`) cho `request_id` → cập nhật/tạo mẫu `flywheel_samples` (chỉ tạo mới khi có `expected_json` hợp lệ) & đẩy score bất đồng bộ tới Langfuse v4 `POST /api/public/scores` (mapping `traceId` chuẩn 32-hex OTLP) |
@@ -160,9 +171,9 @@ Mọi lỗi đều trả JSON nhất quán và **không bao giờ rò rỉ stack
 
 | HTTP | `error.code` | Khi nào xảy ra |
 |---|---|---|
-| `400` | `invalid_request` | Payload sai schema OpenAI, `json_schema` không hợp lệ, hoặc custom URL vi phạm SSRF guard |
+| `400` | `invalid_request` \| `guardrail_blocked` | Payload sai schema OpenAI, `json_schema`/live params không hợp lệ, custom URL vi phạm SSRF guard, hoặc `auto:decision` chặn prompt injection ở chế độ `block` |
 | `401` | `unauthorized` | Thiếu hoặc sai Virtual Key / Admin Token |
-| `403` | `route_forbidden` | Key không có scope cho route/endpoint được yêu cầu |
+| `403` | `route_forbidden` \| `scope_forbidden` \| `privacy_blocked` | Key không có scope/route được yêu cầu, hoặc request vi phạm ràng buộc `X-Data-Privacy: strict` |
 | `402` | `budget_exceeded` | Tenant có `daily_budget_usd > 0` đã chạm trần chi phí shadow trong ngày |
 | `429` | `rate_limit_exceeded` | Vượt ngưỡng RPM/RPD/TPM nguyên tử của Virtual Key |
 | `502` | `all_providers_failed` | Toàn bộ chuỗi candidate fallback đều lỗi hoặc circuit đang `OPEN` |

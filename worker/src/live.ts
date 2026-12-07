@@ -1,6 +1,13 @@
 import { parseSessionHeader } from "./chat";
-import { isGeminiDecisionPrivacyAllowed } from "./decisions";
-import { GatewayError, parseJsonBodyWithLength } from "./errors";
+import {
+  isGeminiDecisionPrivacyAllowed,
+  parseRetryAfterSeconds,
+} from "./decisions";
+import {
+  GatewayError,
+  parseJsonBodyWithLength,
+  readResponseTextBounded,
+} from "./errors";
 import {
   STRICT_PRIVACY_PLACEHOLDER,
   emitRateLimit429TelemetryWaitUntil,
@@ -28,8 +35,9 @@ const MIN_NEW_SESSION_TTL_SEC = 15;
 const MAX_NEW_SESSION_TTL_SEC = 300;
 
 const LIVE_MODEL_RE =
-  /^gemini-(4|3\.8|3\.5|3|2\.5)-[a-z0-9.-]{1,64}$/;
-const BCP47_LANG_RE = /^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})?$/;
+  /^gemini-(4|3\.8|3\.5|3|2\.5)-[a-z0-9.-]*(?:live|transcribe|translate|native-audio)[a-z0-9.-]*$/;
+const MAX_LIVE_MODEL_LEN = 80;
+const BCP47_LANG_RE = /^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8}){0,2}$/;
 
 export type LiveMode =
   | "live"
@@ -44,12 +52,7 @@ const VALID_LIVE_MODES = new Set<LiveMode>([
   "live_transcribe",
 ]);
 
-const VALID_THINKING_LEVELS = new Set([
-  "minimal",
-  "low",
-  "medium",
-  "high",
-]);
+const VALID_THINKING_LEVELS = new Set(["low", "medium", "high"]);
 
 export interface LiveTokenRequest {
   mode: LiveMode;
@@ -60,7 +63,7 @@ export interface LiveTokenRequest {
   targetLanguageCode?: string;
   echoTargetLanguage: boolean;
   systemInstruction?: string;
-  thinkingLevel?: "minimal" | "low" | "medium" | "high";
+  thinkingLevel?: "low" | "medium" | "high";
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -139,7 +142,10 @@ export function validateLiveTokenRequest(
       );
     }
     const candidate = body.model.trim().replace(/^models\//, "");
-    if (!LIVE_MODEL_RE.test(candidate)) {
+    if (
+      candidate.length > MAX_LIVE_MODEL_LEN ||
+      !LIVE_MODEL_RE.test(candidate)
+    ) {
       throw new GatewayError(
         400,
         "invalid_request",
@@ -199,37 +205,38 @@ export function validateLiveTokenRequest(
   if (body.response_modalities !== undefined) {
     if (
       !Array.isArray(body.response_modalities) ||
-      body.response_modalities.length === 0 ||
-      body.response_modalities.length > 2
+      body.response_modalities.length !== 1
     ) {
       throw new GatewayError(
         400,
         "invalid_request",
-        "Field 'response_modalities' must be a non-empty array of AUDIO and/or TEXT.",
+        "Field 'response_modalities' must contain exactly one entry ('AUDIO' or 'TEXT').",
       );
     }
-    const mods: Array<"AUDIO" | "TEXT"> = [];
-    for (const item of body.response_modalities) {
-      if (typeof item !== "string") {
-        throw new GatewayError(
-          400,
-          "invalid_request",
-          "Each entry in 'response_modalities' must be 'AUDIO' or 'TEXT'.",
-        );
-      }
-      const upper = item.trim().toUpperCase();
-      if (upper !== "AUDIO" && upper !== "TEXT") {
-        throw new GatewayError(
-          400,
-          "invalid_request",
-          "Each entry in 'response_modalities' must be 'AUDIO' or 'TEXT'.",
-        );
-      }
-      if (!mods.includes(upper)) {
-        mods.push(upper);
-      }
+    const item = body.response_modalities[0];
+    if (typeof item !== "string") {
+      throw new GatewayError(
+        400,
+        "invalid_request",
+        "Entry in 'response_modalities' must be 'AUDIO' or 'TEXT'.",
+      );
     }
-    responseModalities = mods;
+    const upper = item.trim().toUpperCase();
+    if (upper !== "AUDIO" && upper !== "TEXT") {
+      throw new GatewayError(
+        400,
+        "invalid_request",
+        "Entry in 'response_modalities' must be 'AUDIO' or 'TEXT'.",
+      );
+    }
+    if (mode === "live_translate" && upper !== "AUDIO") {
+      throw new GatewayError(
+        400,
+        "invalid_request",
+        "Mode 'live_translate' requires response_modalities=['AUDIO'].",
+      );
+    }
+    responseModalities = [upper];
   }
 
   let targetLanguageCode: string | undefined;
@@ -281,8 +288,15 @@ export function validateLiveTokenRequest(
     systemInstruction = body.system_instruction.trim();
   }
 
-  let thinkingLevel: "minimal" | "low" | "medium" | "high" | undefined;
+  let thinkingLevel: "low" | "medium" | "high" | undefined;
   if (body.thinking_level !== undefined) {
+    if (mode !== "live_thinking") {
+      throw new GatewayError(
+        400,
+        "invalid_request",
+        "Field 'thinking_level' is only supported when mode is 'live_thinking'.",
+      );
+    }
     if (
       typeof body.thinking_level !== "string" ||
       !VALID_THINKING_LEVELS.has(body.thinking_level.trim().toLowerCase())
@@ -290,11 +304,10 @@ export function validateLiveTokenRequest(
       throw new GatewayError(
         400,
         "invalid_request",
-        "Field 'thinking_level' must be one of minimal, low, medium, high.",
+        "Field 'thinking_level' must be one of low, medium, high.",
       );
     }
     thinkingLevel = body.thinking_level.trim().toLowerCase() as
-      | "minimal"
       | "low"
       | "medium"
       | "high";
@@ -369,39 +382,55 @@ export async function handleLiveToken(
 
   const startMs = Date.now();
   const nowSec = Math.floor(startMs / 1000);
+  const privacyStrict =
+    auth.privacyMode === "strict" ||
+    req.headers.get("x-data-privacy")?.trim().toLowerCase() === "strict";
 
   let resolvedPromptRef: string | null = null;
   let effectiveSystemInstruction = liveReq.systemInstruction;
   const promptSpec = req.headers.get("x-gw-prompt")?.trim();
-  if (promptSpec) {
-    const prompt = await loadPromptBySpec(env.DB, promptSpec);
-    resolvedPromptRef = prompt.promptRef;
-    effectiveSystemInstruction = prompt.systemTemplate;
-  }
 
-  try {
-    await checkAndIncrementRateLimit(
-      env.DB,
-      auth,
-      1,
-      nowSec,
-      prefetchedRateLimit,
-    );
-  } catch (err) {
-    if (err instanceof GatewayError && err.status === 429) {
-      emitRateLimit429TelemetryWaitUntil(ctx, env, auth, {
-        requestId,
-        routeMode: "live_token",
-        errorCode: err.code,
-        totalMs: Date.now() - startMs,
-        createdAtSec: nowSec,
-        sessionId,
-        privacyStrict: auth.privacyMode === "strict",
-        inputPreview: STRICT_PRIVACY_PLACEHOLDER,
-        inputPreviewPreScrubbed: true,
-      });
+  const runRateLimit = async () => {
+    try {
+      await checkAndIncrementRateLimit(
+        env.DB,
+        auth,
+        1,
+        nowSec,
+        prefetchedRateLimit,
+      );
+    } catch (err) {
+      if (err instanceof GatewayError && err.status === 429) {
+        emitRateLimit429TelemetryWaitUntil(ctx, env, auth, {
+          requestId,
+          routeMode: "live_token",
+          errorCode: err.code,
+          totalMs: Date.now() - startMs,
+          createdAtSec: nowSec,
+          sessionId,
+          privacyStrict,
+          inputPreview: STRICT_PRIVACY_PLACEHOLDER,
+          inputPreviewPreScrubbed: true,
+        });
+      }
+      throw err;
     }
-    throw err;
+  };
+
+  // Prioritize 429 rate-limit before exposing D1 X-GW-Prompt errors (404/409).
+  const [rlSettled, promptSettled] = await Promise.allSettled([
+    runRateLimit(),
+    promptSpec ? loadPromptBySpec(env.DB, promptSpec) : Promise.resolve(null),
+  ]);
+  if (rlSettled.status === "rejected") {
+    throw rlSettled.reason;
+  }
+  if (promptSettled.status === "rejected") {
+    throw promptSettled.reason;
+  }
+  if (promptSettled.value) {
+    resolvedPromptRef = promptSettled.value.promptRef;
+    effectiveSystemInstruction = promptSettled.value.systemTemplate;
   }
 
   const expireTime = new Date(startMs + liveReq.ttlSec * 1000).toISOString();
@@ -418,7 +447,7 @@ export async function handleLiveToken(
       echoTargetLanguage: liveReq.echoTargetLanguage,
     };
   }
-  if (liveReq.thinkingLevel) {
+  if (liveReq.mode === "live_thinking" && liveReq.thinkingLevel) {
     generationConfig.thinkingConfig = {
       thinkingLevel: liveReq.thinkingLevel.toUpperCase(),
     };
@@ -429,6 +458,12 @@ export async function handleLiveToken(
     generationConfig,
     sessionResumption: {},
   };
+  if (liveReq.mode === "live_transcribe") {
+    bidiSetup.inputAudioTranscription = {};
+  } else if (liveReq.mode === "live_translate") {
+    bidiSetup.inputAudioTranscription = {};
+    bidiSetup.outputAudioTranscription = {};
+  }
   if (effectiveSystemInstruction) {
     bidiSetup.systemInstruction = {
       parts: [{ text: effectiveSystemInstruction }],
@@ -480,6 +515,7 @@ export async function handleLiveToken(
       estimatedCostUsd: 0,
       ok: false,
       createdAtSec: nowSec,
+      privacyStrict,
       failedAttempts: [{ provider: "gemini", errorCode, retryAfterSec: null }],
     });
     throw new GatewayError(
@@ -493,7 +529,7 @@ export async function handleLiveToken(
     clearTimeout(timer);
   }
 
-  const rawText = await upstreamRes.text();
+  const rawText = await readResponseTextBounded(upstreamRes, 65536);
   if (!upstreamRes.ok) {
     const safeDetail = redactSecrets(truncateChars(rawText, 300) ?? "");
     const status =
@@ -508,6 +544,8 @@ export async function handleLiveToken(
         : status === 429
           ? "rate_limit_exceeded"
           : "upstream_error";
+    const retryAfterSec =
+      status === 429 ? parseRetryAfterSeconds(upstreamRes) : null;
     writeTelemetryWaitUntil(ctx, env, auth, {
       requestId,
       routeMode: "live_token",
@@ -526,19 +564,47 @@ export async function handleLiveToken(
       estimatedCostUsd: 0,
       ok: false,
       createdAtSec: nowSec,
-      failedAttempts: [{ provider: "gemini", errorCode, retryAfterSec: null }],
+      privacyStrict,
+      failedAttempts:
+        status === 400
+          ? []
+          : [{ provider: "gemini", errorCode, retryAfterSec }],
     });
     throw new GatewayError(
       status,
       errorCode,
       `Gemini Live auth_tokens error (${upstreamRes.status}): ${safeDetail}`,
+      retryAfterSec ?? undefined,
     );
   }
 
-  let parsedToken: { name?: unknown };
+  let parsedTokenUnknown: unknown;
   try {
-    parsedToken = JSON.parse(rawText) as { name?: unknown };
+    parsedTokenUnknown = JSON.parse(rawText);
   } catch {
+    writeTelemetryWaitUntil(ctx, env, auth, {
+      requestId,
+      routeMode: "live_token",
+      provider: "gemini",
+      modelUsed: liveReq.model,
+      promptRef: resolvedPromptRef,
+      experimentRef: null,
+      sessionId,
+      cacheStatus: "BYPASS",
+      statusCode: 502,
+      errorCode: "upstream_error",
+      ttftMs: null,
+      totalMs: Date.now() - startMs,
+      promptTokens: 0,
+      completionTokens: 0,
+      estimatedCostUsd: 0,
+      ok: false,
+      createdAtSec: nowSec,
+      privacyStrict,
+      failedAttempts: [
+        { provider: "gemini", errorCode: "upstream_error", retryAfterSec: null },
+      ],
+    });
     throw new GatewayError(
       502,
       "upstream_error",
@@ -546,7 +612,33 @@ export async function handleLiveToken(
     );
   }
 
+  const parsedToken = isPlainObject(parsedTokenUnknown)
+    ? (parsedTokenUnknown as { name?: unknown })
+    : {};
   if (typeof parsedToken.name !== "string" || parsedToken.name.trim().length === 0) {
+    writeTelemetryWaitUntil(ctx, env, auth, {
+      requestId,
+      routeMode: "live_token",
+      provider: "gemini",
+      modelUsed: liveReq.model,
+      promptRef: resolvedPromptRef,
+      experimentRef: null,
+      sessionId,
+      cacheStatus: "BYPASS",
+      statusCode: 502,
+      errorCode: "upstream_error",
+      ttftMs: null,
+      totalMs: Date.now() - startMs,
+      promptTokens: 0,
+      completionTokens: 0,
+      estimatedCostUsd: 0,
+      ok: false,
+      createdAtSec: nowSec,
+      privacyStrict,
+      failedAttempts: [
+        { provider: "gemini", errorCode: "upstream_error", retryAfterSec: null },
+      ],
+    });
     throw new GatewayError(
       502,
       "upstream_error",
@@ -573,6 +665,7 @@ export async function handleLiveToken(
     estimatedCostUsd: 0,
     ok: true,
     createdAtSec: nowSec,
+    privacyStrict,
     failedAttempts: [],
   });
 

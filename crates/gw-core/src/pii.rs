@@ -3,7 +3,9 @@ use std::borrow::Cow;
 use std::sync::LazyLock;
 
 const PAT_BEARER: &str = r"(?i)\bBearer\s+[A-Za-z0-9._~+/=:-]{6,}";
-const PAT_API_KEY: &str = r"\b(?:(?:gw_live|gsk|sk|pk|gem|mis)_[A-Za-z0-9_-]{6,}|sk-[A-Za-z0-9_-]{8,}|pk-lf-[A-Za-z0-9_-]{6,}|AIza[0-9A-Za-z_-]{10,}|nvapi-[A-Za-z0-9_-]{8,}|hf_[A-Za-z0-9]{8,}|csk-[A-Za-z0-9_-]{8,}|AQ\.[A-Za-z0-9._-]{10,})\b";
+const PAT_AUTH_TOKEN: &str = r"\bauth_tokens/[A-Za-z0-9._-]{4,}";
+const PAT_JWT: &str = r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9._-]{8,}(?:\.[A-Za-z0-9._-]+)?\b";
+const PAT_API_KEY: &str = r"\b(?:(?:gw_live|pxy|gsk|sk|pk|gem|mis)_[A-Za-z0-9_-]{6,}|sk-[A-Za-z0-9_-]{8,}|pk-lf-[A-Za-z0-9_-]{6,}|AIza[0-9A-Za-z_-]{10,}|nvapi-[A-Za-z0-9_-]{8,}|hf_[A-Za-z0-9]{8,}|csk-[A-Za-z0-9_-]{8,}|AQ\.[A-Za-z0-9._-]{10,})\b";
 const PAT_EMAIL: &str = r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b";
 const PAT_IPV4: &str = r"\b(?:\d{1,3}\.){3}\d{1,3}\b";
 const PAT_CARD: &str = r"\b(?:\d{16}|\d{4}-\d{4}-\d{4}-\d{4}|\d{4} \d{4} \d{4} \d{4})\b";
@@ -14,6 +16,8 @@ const PAT_NUM: &str = r"\b\d{9,16}\b";
 static PII_SET: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
         PAT_BEARER,
+        PAT_AUTH_TOKEN,
+        PAT_JWT,
         PAT_API_KEY,
         PAT_EMAIL,
         PAT_IPV4,
@@ -26,6 +30,11 @@ static PII_SET: LazyLock<RegexSet> = LazyLock::new(|| {
 });
 
 static RE_BEARER: LazyLock<Regex> = LazyLock::new(|| Regex::new(PAT_BEARER).expect("valid regex"));
+
+static RE_AUTH_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(PAT_AUTH_TOKEN).expect("valid regex"));
+
+static RE_JWT: LazyLock<Regex> = LazyLock::new(|| Regex::new(PAT_JWT).expect("valid regex"));
 
 static RE_API_KEY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(PAT_API_KEY).expect("valid regex"));
@@ -58,36 +67,46 @@ pub fn scrub_pii_cow<'a>(input: &'a str) -> Cow<'a, str> {
         s = Cow::Owned(next);
     }
     if matches.matched(1)
-        && let Cow::Owned(next) = RE_API_KEY.replace_all(&s, NoExpand("[REDACTED_API_KEY]"))
+        && let Cow::Owned(next) = RE_AUTH_TOKEN.replace_all(&s, NoExpand("[REDACTED_TOKEN]"))
     {
         s = Cow::Owned(next);
     }
     if matches.matched(2)
-        && let Cow::Owned(next) = RE_EMAIL.replace_all(&s, NoExpand("[REDACTED_EMAIL]"))
+        && let Cow::Owned(next) = RE_JWT.replace_all(&s, NoExpand("[REDACTED_JWT]"))
     {
         s = Cow::Owned(next);
     }
     if matches.matched(3)
-        && let Cow::Owned(next) = RE_IPV4.replace_all(&s, NoExpand("[REDACTED_IP]"))
+        && let Cow::Owned(next) = RE_API_KEY.replace_all(&s, NoExpand("[REDACTED_API_KEY]"))
     {
         s = Cow::Owned(next);
     }
     if matches.matched(4)
-        && let Cow::Owned(next) = RE_CARD.replace_all(&s, NoExpand("[REDACTED_CARD]"))
+        && let Cow::Owned(next) = RE_EMAIL.replace_all(&s, NoExpand("[REDACTED_EMAIL]"))
     {
         s = Cow::Owned(next);
     }
     if matches.matched(5)
-        && let Cow::Owned(next) = RE_VN_PHONE.replace_all(&s, "${pre}[REDACTED_PHONE]")
+        && let Cow::Owned(next) = RE_IPV4.replace_all(&s, NoExpand("[REDACTED_IP]"))
     {
         s = Cow::Owned(next);
     }
     if matches.matched(6)
-        && let Cow::Owned(next) = RE_CCCD.replace_all(&s, NoExpand("[REDACTED_CCCD]"))
+        && let Cow::Owned(next) = RE_CARD.replace_all(&s, NoExpand("[REDACTED_CARD]"))
     {
         s = Cow::Owned(next);
     }
     if matches.matched(7)
+        && let Cow::Owned(next) = RE_VN_PHONE.replace_all(&s, "${pre}[REDACTED_PHONE]")
+    {
+        s = Cow::Owned(next);
+    }
+    if matches.matched(8)
+        && let Cow::Owned(next) = RE_CCCD.replace_all(&s, NoExpand("[REDACTED_CCCD]"))
+    {
+        s = Cow::Owned(next);
+    }
+    if matches.matched(9)
         && let Cow::Owned(next) = RE_NUM.replace_all(&s, NoExpand("[REDACTED_NUM]"))
     {
         s = Cow::Owned(next);
@@ -96,10 +115,33 @@ pub fn scrub_pii_cow<'a>(input: &'a str) -> Cow<'a, str> {
     s
 }
 
-/// Redacts secrets and PII (Bearer tokens, API keys, emails, IPv4 addresses,
-/// 16-digit cards, Vietnamese mobile/landline phone numbers, 12-digit CCCD IDs,
-/// and 9-16 digit CMND/numeric identifiers) without corrupting normal
-/// Vietnamese prose.
+/// Redacts secrets and PII (Bearer tokens, ephemeral auth tokens, JWTs, API keys,
+/// emails, IPv4 addresses, 16-digit cards, Vietnamese mobile/landline phone numbers,
+/// 12-digit CCCD IDs, and 9-16 digit CMND/numeric identifiers) without corrupting
+/// normal Vietnamese prose.
 pub fn scrub_pii(input: &str) -> String {
     scrub_pii_cow(input).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scrub_pii;
+
+    #[test]
+    fn scrubs_live_auth_tokens_pxy_keys_and_jwts() {
+        let input = "err auth_tokens/abc_1234567890 key=pxy_secret_987654 jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig";
+        let out = scrub_pii(input);
+        assert!(!out.contains("abc_1234567890"), "{out}");
+        assert!(!out.contains("pxy_secret_987654"), "{out}");
+        assert!(!out.contains("eyJhbGciOi"), "{out}");
+        assert!(out.contains("[REDACTED_TOKEN]"));
+        assert!(out.contains("[REDACTED_API_KEY]"));
+        assert!(out.contains("[REDACTED_JWT]"));
+    }
+
+    #[test]
+    fn leaves_clean_prose_untouched() {
+        let clean = "Xin chào quý khách, đơn hàng đã xác nhận.";
+        assert_eq!(scrub_pii(clean), clean);
+    }
 }

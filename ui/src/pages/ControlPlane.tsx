@@ -28,9 +28,9 @@ export default function ControlPlane({
   // Create key form
   const [keyName, setKeyName] = useState("");
   const [keyTenant, setKeyTenant] = useState("ten_default");
-  const [keyScopes, setKeyScopes] = useState("chat,embed,mcp");
+  const [keyScopes, setKeyScopes] = useState("chat,embed,mcp,decisions,live");
   const [keyRoutes, setKeyRoutes] = useState(
-    "auto:fastest,auto:smart,auto:quota,auto:distilled",
+    "auto:fastest,auto:smart,auto:quota,auto:distilled,auto:decision",
   );
   const [keyRpm, setKeyRpm] = useState("20");
   const [keyRpd, setKeyRpd] = useState("500");
@@ -442,6 +442,7 @@ export default function ControlPlane({
                   <option value="auto:fastest">auto:fastest</option>
                   <option value="auto:quota">auto:quota</option>
                   <option value="auto:distilled">auto:distilled</option>
+                  <option value="auto:decision">auto:decision</option>
                 </select>
               </div>
             </div>

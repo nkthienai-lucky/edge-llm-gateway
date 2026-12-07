@@ -9,11 +9,13 @@ use axum::response::{IntoResponse, Redirect};
 use axum::routing::{delete, get, patch, post};
 use clap::Parser;
 use gw_cli::control::{
-    CacheCommands, CachePurgeConfig, Cli, Commands, ExperimentAction, ExperimentRollbackConfig,
-    FlywheelCommands, KeyCommands, ModelCommands, PromptCommands, PromptListConfig,
-    PromptPushConfig, PromptRollbackConfig, execute_command, parse_prompt_version, run_cache_purge,
-    run_experiment_rollback, run_key_create, run_key_revoke, run_mcp_smoke, run_prompt_list,
-    run_prompt_push, run_prompt_rollback,
+    CacheCommands, CachePurgeConfig, Cli, Commands, DecideConfig, ExperimentAction,
+    ExperimentRollbackConfig, FlywheelAutoJudgeConfig, FlywheelCommands, KeyCommands,
+    LiveTokenConfig, ModelCommands, PromptCommands, PromptListConfig, PromptPushConfig,
+    PromptRollbackConfig, execute_command, parse_prompt_version, run_cache_purge, run_decide,
+    run_experiment_rollback, run_flywheel_auto_judge, run_key_create, run_key_revoke,
+    run_live_token, run_mcp_smoke, run_mcp_smoke_with_options, run_prompt_list, run_prompt_push,
+    run_prompt_rollback,
 };
 use gw_cli::eval::ModelTargetStatus;
 use gw_cli::load_test::LoadTestMode;
@@ -213,7 +215,7 @@ fn parses_m2_subcommands_and_allowed_routes() {
     ])
     .expect("parse mcp-smoke");
     match cli_mcp.command {
-        Commands::McpSmoke { url, api_key } => {
+        Commands::McpSmoke { url, api_key, .. } => {
             assert_eq!(url, "http://127.0.0.1:8787");
             assert_eq!(api_key, "gw_live_test123");
         }
@@ -343,7 +345,7 @@ fn env_var_fallbacks_work_across_existing_and_m2_subcommands() {
 
     let mcp_smoke = Cli::try_parse_from(["gw-cli", "mcp-smoke"]).expect("mcp-smoke from env");
     match mcp_smoke.command {
-        Commands::McpSmoke { url, api_key } => {
+        Commands::McpSmoke { url, api_key, .. } => {
             assert_eq!(url, "http://127.0.0.1:18787");
             assert_eq!(api_key, "gw_live_env_api_key_xyz");
         }
@@ -721,7 +723,8 @@ async fn mcp_smoke_fails_cleanly_when_tools_missing_or_is_error_true() {
                                     { "name": "gateway_complete" },
                                     { "name": "gateway_extract_json" },
                                     { "name": "gateway_provider_status" },
-                                    { "name": "gateway_eval_prompt" }
+                                    { "name": "gateway_eval_prompt" },
+                                    { "name": "gateway_decide" }
                                 ]
                             }
                         })),
@@ -2097,8 +2100,10 @@ async fn decide_live_token_and_auto_judge_commands_work_and_redact_ephemeral_tok
         .await
         .expect("run decide");
     assert!(decide_out.success, "{}", decide_out.stderr);
-    assert!(decide_out.stdout.contains("cache_status=MISS"));
-    assert!(decide_out.stdout.contains("0.99"));
+    assert!(decide_out.stderr.contains("cache_status=MISS"));
+    let decide_json: Value =
+        serde_json::from_str(&decide_out.stdout).expect("decide stdout must be valid JSON");
+    assert_eq!(decide_json["answers"]["correct"]["noul"], 0.99);
 
     let live_hidden_cli = Cli::try_parse_from([
         "gw-cli",
@@ -2166,4 +2171,348 @@ async fn decide_live_token_and_auto_judge_commands_work_and_redact_ephemeral_tok
         .expect("run flywheel auto-judge");
     assert!(aj_out.success, "{}", aj_out.stderr);
     assert!(aj_out.stdout.contains("\"judged_count\": 2"));
+}
+
+#[tokio::test]
+async fn m10_commands_enforce_validation_redirect_none_non_json_and_secret_scrubbing() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = hits.clone();
+    let app = Router::new()
+        .route(
+            "/redirect-decisions",
+            post({
+                let hits = hits_clone.clone();
+                move || {
+                    let hits = hits.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::FOUND,
+                            [(axum::http::header::LOCATION, "http://127.0.0.1:9/evil")],
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/decisions",
+            post(|| async {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "upstream failed for gw_live_decide_secret and user@example.com auth_tokens/leak_tok_12345",
+                )
+            }),
+        )
+        .route(
+            "/v1/live/token",
+            post(|axum::Json(body): axum::Json<Value>| async move {
+                if body["model"] == "trigger-short" {
+                    return (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "token": "short_tok_12",
+                            "debug_echo": "short_tok_12",
+                            "ws_url": "wss://example.com"
+                        })),
+                    )
+                        .into_response();
+                }
+                if body["model"] == "trigger-num-show" {
+                    return (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "token": "auth_tokens/tok_1234567890_ok",
+                            "note": "user@example.com"
+                        })),
+                    )
+                        .into_response();
+                }
+                (
+                    StatusCode::UNAUTHORIZED,
+                    "bad token auth_tokens/tok_err_leak pxy_leak_12345 gw_live_live_secret",
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/admin/flywheel/auto-judge",
+            post(|axum::Json(body): axum::Json<Value>| async move {
+                if body["task_type"] == "non-json-200" {
+                    return (StatusCode::OK, "<html>captive portal</html>").into_response();
+                }
+                assert_eq!(body["task_type"], "invoice_extract");
+                assert_eq!(body["only_unscored"], false);
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "admin_secret_m10_xyz leaked with pxy_abc123456",
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/mcp",
+            post(|axum::Json(req): axum::Json<Value>| async move {
+                let id = req.get("id").cloned().unwrap_or(Value::Null);
+                match req.get("method").and_then(Value::as_str).unwrap_or("") {
+                    "initialize" => axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "mock" }
+                        }
+                    }))
+                    .into_response(),
+                    "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                    "tools/list" => axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [
+                                { "name": "gateway_complete" },
+                                { "name": "gateway_extract_json" },
+                                { "name": "gateway_provider_status" },
+                                { "name": "gateway_eval_prompt" }
+                            ]
+                        }
+                    }))
+                    .into_response(),
+                    _ => StatusCode::BAD_REQUEST.into_response(),
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base_url = format!("http://{addr}");
+
+    // 1. Pre-flight client validation rejects bad inputs without network calls
+    let err_empty_input = run_decide(&DecideConfig {
+        url: base_url.clone(),
+        api_key: "gw_live_k".to_string(),
+        input: "   ".to_string(),
+        questions_json: r#"{"q":{"type":"noul","instructions":"ok?"}}"#.to_string(),
+        model: None,
+    })
+    .await;
+    assert!(err_empty_input.is_err());
+
+    let err_bad_model = run_decide(&DecideConfig {
+        url: base_url.clone(),
+        api_key: "gw_live_k".to_string(),
+        input: "hi".to_string(),
+        questions_json: r#"{"q":{"type":"noul","instructions":"ok?"}}"#.to_string(),
+        model: Some("gpt-5".to_string()),
+    })
+    .await;
+    assert!(err_bad_model.is_err());
+
+    let err_live_missing_lang = run_live_token(&LiveTokenConfig {
+        url: base_url.clone(),
+        api_key: "gw_live_k".to_string(),
+        mode: "live_translate".to_string(),
+        model: None,
+        target_lang: None,
+        ttl_sec: None,
+        show_token: false,
+    })
+    .await;
+    assert!(err_live_missing_lang.is_err());
+
+    let err_live_zero_ttl = run_live_token(&LiveTokenConfig {
+        url: base_url.clone(),
+        api_key: "gw_live_k".to_string(),
+        mode: "live".to_string(),
+        model: None,
+        target_lang: None,
+        ttl_sec: Some(0),
+        show_token: false,
+    })
+    .await;
+    assert!(err_live_zero_ttl.is_err());
+
+    let err_aj_bounds = run_flywheel_auto_judge(&FlywheelAutoJudgeConfig {
+        url: base_url.clone(),
+        admin_token: "adm_1".to_string(),
+        limit: 51,
+        task_type: None,
+        dry_run: true,
+        only_unscored: true,
+    })
+    .await;
+    assert!(err_aj_bounds.is_err());
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // 2. Non-2xx error scrubbing across decide, live-token, auto-judge
+    let dec_err = run_decide(&DecideConfig {
+        url: base_url.clone(),
+        api_key: "gw_live_decide_secret".to_string(),
+        input: "test".to_string(),
+        questions_json: r#"{"q":{"type":"noul","instructions":"ok?"}}"#.to_string(),
+        model: None,
+    })
+    .await
+    .unwrap();
+    assert!(!dec_err.success);
+    assert!(!dec_err.stderr.contains("gw_live_decide_secret"));
+    assert!(!dec_err.stderr.contains("user@example.com"));
+    assert!(!dec_err.stderr.contains("leak_tok_12345"));
+
+    let live_err = run_live_token(&LiveTokenConfig {
+        url: base_url.clone(),
+        api_key: "gw_live_live_secret".to_string(),
+        mode: "live".to_string(),
+        model: Some("gemini-3.8-live".to_string()),
+        target_lang: None,
+        ttl_sec: Some(60),
+        show_token: false,
+    })
+    .await
+    .unwrap();
+    assert!(!live_err.success);
+    assert!(!live_err.stderr.contains("tok_err_leak"));
+    assert!(!live_err.stderr.contains("pxy_leak_12345"));
+    assert!(!live_err.stderr.contains("gw_live_live_secret"));
+
+    // 3. Short token full redaction + secondary echo scrubbing
+    let live_short = run_live_token(&LiveTokenConfig {
+        url: base_url.clone(),
+        api_key: "gw_live_k".to_string(),
+        mode: "live".to_string(),
+        model: Some("trigger-short".to_string()),
+        target_lang: None,
+        ttl_sec: None,
+        show_token: false,
+    })
+    .await
+    .unwrap();
+    assert!(live_short.success);
+    assert!(!live_short.stdout.contains("short_tok_12"));
+
+    // 4. --show-token preserves numeric segments inside token while scrubbing other fields
+    let live_num = run_live_token(&LiveTokenConfig {
+        url: base_url.clone(),
+        api_key: "gw_live_k".to_string(),
+        mode: "live".to_string(),
+        model: Some("trigger-num-show".to_string()),
+        target_lang: None,
+        ttl_sec: None,
+        show_token: true,
+    })
+    .await
+    .unwrap();
+    assert!(live_num.success);
+    assert!(live_num.stdout.contains("auth_tokens/tok_1234567890_ok"));
+    assert!(!live_num.stdout.contains("user@example.com"));
+
+    // 5. Auto-judge forwards task_type & include_scored, scrubs 500, rejects non-JSON 200
+    let aj_500 = run_flywheel_auto_judge(&FlywheelAutoJudgeConfig {
+        url: base_url.clone(),
+        admin_token: "admin_secret_m10_xyz".to_string(),
+        limit: 5,
+        task_type: Some("invoice_extract".to_string()),
+        dry_run: false,
+        only_unscored: false,
+    })
+    .await
+    .unwrap();
+    assert!(!aj_500.success);
+    assert!(!aj_500.stderr.contains("admin_secret_m10_xyz"));
+    assert!(!aj_500.stderr.contains("pxy_abc123456"));
+
+    let aj_non_json = run_flywheel_auto_judge(&FlywheelAutoJudgeConfig {
+        url: base_url.clone(),
+        admin_token: "adm_tok".to_string(),
+        limit: 5,
+        task_type: Some("non-json-200".to_string()),
+        dry_run: true,
+        only_unscored: true,
+    })
+    .await;
+    assert!(aj_non_json.is_err());
+
+    // 6. mcp-smoke --require-decide fails when gateway_decide is absent from tools/list
+    let mcp_missing_decide = run_mcp_smoke_with_options(&base_url, "gw_live_k", true)
+        .await
+        .unwrap();
+    assert!(!mcp_missing_decide.success);
+    assert!(
+        mcp_missing_decide.stderr.contains("gateway_decide"),
+        "{}",
+        mcp_missing_decide.stderr
+    );
+
+    // 7. ValueEnum rejects invalid --mode on CLI
+    assert!(
+        Cli::try_parse_from([
+            "gw-cli",
+            "live-token",
+            "--url",
+            &base_url,
+            "--api-key",
+            "gw_live_k",
+            "--mode",
+            "invalid_mode",
+        ])
+        .is_err()
+    );
+
+    // 8. Policy::none() blocks 302 redirects on M10 endpoints without leaking secrets
+    let redir_app = Router::new()
+        .route(
+            "/v1/decisions",
+            post(|| async { Redirect::temporary("http://127.0.0.1:9/evil") }),
+        )
+        .route(
+            "/v1/live/token",
+            post(|| async { Redirect::temporary("http://127.0.0.1:9/evil") }),
+        )
+        .route(
+            "/admin/flywheel/auto-judge",
+            post(|| async { Redirect::temporary("http://127.0.0.1:9/evil") }),
+        );
+    let r_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r_addr = r_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(r_listener, redir_app).await.unwrap() });
+    let redir_base = format!("http://{r_addr}");
+
+    for res in [
+        run_decide(&DecideConfig {
+            url: redir_base.clone(),
+            api_key: "gw_live_redir_secret".to_string(),
+            input: "hi".to_string(),
+            questions_json: r#"{"q":{"type":"noul","instructions":"ok?"}}"#.to_string(),
+            model: None,
+        })
+        .await
+        .expect("decide 302 outcome"),
+        run_live_token(&LiveTokenConfig {
+            url: redir_base.clone(),
+            api_key: "gw_live_redir_secret".to_string(),
+            mode: "live".to_string(),
+            model: None,
+            target_lang: None,
+            ttl_sec: None,
+            show_token: false,
+        })
+        .await
+        .expect("live-token 302 outcome"),
+        run_flywheel_auto_judge(&FlywheelAutoJudgeConfig {
+            url: redir_base.clone(),
+            admin_token: "adm_redir_secret".to_string(),
+            limit: 5,
+            task_type: None,
+            dry_run: true,
+            only_unscored: true,
+        })
+        .await
+        .expect("auto-judge 302 outcome"),
+    ] {
+        assert!(!res.success, "302 redirect must be treated as non-success");
+        assert!(!res.stderr.contains("gw_live_redir_secret"));
+        assert!(!res.stderr.contains("adm_redir_secret"));
+    }
 }

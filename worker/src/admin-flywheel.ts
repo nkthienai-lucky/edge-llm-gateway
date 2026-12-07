@@ -1,5 +1,9 @@
 import { judgeFlywheelSampleWithDecision } from "./decisions";
-import { GatewayError, parseJsonBody } from "./errors";
+import {
+  GatewayError,
+  parseJsonBody,
+  parseOptionalJsonObjectBody,
+} from "./errors";
 import { exportLangfuseScoreWaitUntil, isLangfuseConfigured } from "./llmops";
 import { redactPiiJsonValue, redactPiiText } from "./redact";
 import type { Env } from "./types";
@@ -1375,34 +1379,14 @@ async function autoJudgeFlywheelSamples(
   ctx: ExecutionContext,
 ): Promise<Response> {
   const maxBytes = parseMaxRequestBytes(env);
-  const rawText = await req.text();
-  if (rawText.length > maxBytes) {
+  const rawBody = await parseOptionalJsonObjectBody(req, maxBytes);
+
+  if (!env.GEMINI_API_KEY?.trim()) {
     throw new GatewayError(
-      413,
-      "payload_too_large",
-      "Request body exceeds limit.",
+      502,
+      "provider_unconfigured",
+      "GEMINI_API_KEY is required for flywheel auto-judge.",
     );
-  }
-  let rawBody: Record<string, unknown> = {};
-  if (rawText.trim().length > 0) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawText);
-    } catch {
-      throw new GatewayError(
-        400,
-        "invalid_request",
-        "Request body must be valid JSON.",
-      );
-    }
-    if (!isPlainObject(parsed)) {
-      throw new GatewayError(
-        400,
-        "invalid_request",
-        "Request body must be a JSON object.",
-      );
-    }
-    rawBody = parsed;
   }
 
   let limit = 20;
@@ -1498,7 +1482,15 @@ async function autoJudgeFlywheelSamples(
   const dbStatements: D1PreparedStatement[] = [];
 
   const CONCURRENCY = 4;
+  const WALL_CLOCK_BUDGET_MS = 25_000;
+  const deadlineMs = Date.now() + WALL_CLOCK_BUDGET_MS;
+  let budgetExhausted = false;
+
   for (let i = 0; i < rows.length; i += CONCURRENCY) {
+    if (i > 0 && Date.now() >= deadlineMs) {
+      budgetExhausted = true;
+      break;
+    }
     const chunk = rows.slice(i, i + CONCURRENCY);
     const settled = await Promise.allSettled(
       chunk.map(async (row) => {
@@ -1552,6 +1544,7 @@ async function autoJudgeFlywheelSamples(
       dry_run: dryRun,
       judged_count: results.length,
       failed_count: failedCount,
+      budget_exhausted: budgetExhausted,
       split_counts: splitCounts,
       results,
     },

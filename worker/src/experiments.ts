@@ -355,6 +355,13 @@ export function runShadowExperimentWaitUntil(
     return;
   }
   if (
+    shadowSpec.provider === "paid-overflow" &&
+    auth.tenantPlan !== "pro" &&
+    auth.tenantPlan !== "internal"
+  ) {
+    return;
+  }
+  if (
     (commercialSafe || auth.tenantPlan === "pro") &&
     shadowSpec.provider === "nvidia-nim"
   ) {

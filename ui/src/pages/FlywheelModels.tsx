@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   adminFetch,
   adminFetchText,
@@ -20,6 +20,11 @@ interface SampleDraft {
   judgeScore: string;
 }
 
+interface StatusBanner {
+  kind: "ok" | "warn" | "error";
+  text: string;
+}
+
 export default function FlywheelModels({
   hasAdminToken,
   tokenRevision,
@@ -29,8 +34,16 @@ export default function FlywheelModels({
   const [promotionMaxP95TtftMs, setPromotionMaxP95TtftMs] = useState(1200);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [exportStatus, setExportStatus] = useState<string | null>(null);
+  const [exportStatus, setExportStatus] = useState<StatusBanner | null>(null);
+  const [judgeStatus, setJudgeStatus] = useState<StatusBanner | null>(null);
+  const [exporting, setExporting] = useState(false);
   const [autoJudging, setAutoJudging] = useState(false);
+
+  const tokenRevRef = useRef(tokenRevision);
+  tokenRevRef.current = tokenRevision;
+  const loadSeqRef = useRef(0);
+  const exportingRef = useRef(false);
+  const autoJudgingRef = useRef(false);
 
   // Sample filters
   const [splitFilter, setSplitFilter] = useState("");
@@ -56,13 +69,17 @@ export default function FlywheelModels({
   const [abstentionAcc, setAbstentionAcc] = useState("0.93");
   const [p95TtftMs, setP95TtftMs] = useState("650");
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (): Promise<boolean> => {
+    const seq = ++loadSeqRef.current;
+    const revAtStart = tokenRevRef.current;
     if (!hasAdminToken) {
       setSamples([]);
       setModels([]);
       setPromotionMaxP95TtftMs(1200);
       setError(null);
-      return;
+      setExportStatus(null);
+      setJudgeStatus(null);
+      return true;
     }
     setLoading(true);
     setError(null);
@@ -81,6 +98,9 @@ export default function FlywheelModels({
         ),
         listModels(),
       ]);
+      if (seq !== loadSeqRef.current || revAtStart !== tokenRevRef.current) {
+        return false;
+      }
       setSamples(samplesRes.samples);
       setModels(modelsRes.models);
       setPromotionMaxP95TtftMs(
@@ -100,12 +120,20 @@ export default function FlywheelModels({
         }
         return next;
       });
+      return true;
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to load flywheel & models",
-      );
+      if (seq === loadSeqRef.current && revAtStart === tokenRevRef.current) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : "Failed to load flywheel & models",
+        );
+      }
+      return false;
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current && revAtStart === tokenRevRef.current) {
+        setLoading(false);
+      }
     }
   }, [hasAdminToken, splitFilter, schemaFilter, minScoreFilter]);
 
@@ -147,8 +175,12 @@ export default function FlywheelModels({
   };
 
   const handleExportNdjson = async () => {
+    if (exportingRef.current || !hasAdminToken) return;
+    exportingRef.current = true;
+    const revAtStart = tokenRevRef.current;
     setError(null);
     setExportStatus(null);
+    setExporting(true);
     try {
       const params = new URLSearchParams();
       if (splitFilter) params.set("split", splitFilter);
@@ -157,6 +189,9 @@ export default function FlywheelModels({
       const ndjson = await adminFetchText(
         `/admin/flywheel/export${qs ? `?${qs}` : ""}`,
       );
+      if (revAtStart !== tokenRevRef.current) {
+        return;
+      }
       const count = ndjson
         .split("\n")
         .filter((line) => line.trim().length > 0).length;
@@ -170,27 +205,56 @@ export default function FlywheelModels({
         anchor.click();
         URL.revokeObjectURL(href);
       }
-      setExportStatus(`Exported ${count} NDJSON sample(s).`);
+      setExportStatus({
+        kind: "ok",
+        text: `Exported ${count} NDJSON sample(s).`,
+      });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to export NDJSON");
+      if (revAtStart === tokenRevRef.current) {
+        setError(err instanceof Error ? err.message : "Failed to export NDJSON");
+      }
+    } finally {
+      exportingRef.current = false;
+      setExporting(false);
     }
   };
 
   const handleAutoJudge = async () => {
+    if (autoJudgingRef.current || !hasAdminToken) return;
+    autoJudgingRef.current = true;
+    const revAtStart = tokenRevRef.current;
     setError(null);
-    setExportStatus(null);
+    setJudgeStatus(null);
     setAutoJudging(true);
     try {
       const res = await triggerFlywheelAutoJudge({ limit: 20 });
-      setExportStatus(
-        `Decision-1 judged ${res.judged_count} sample(s): train=${res.split_counts.train}, dpo_pref=${res.split_counts.dpo_pref}, excluded=${res.split_counts.excluded}.`,
-      );
-      await loadData();
+      if (revAtStart !== tokenRevRef.current) {
+        return;
+      }
+      const hasFailures = res.failed_count > 0;
+      const summary = `Decision-1 judged ${res.judged_count} sample(s): train=${res.split_counts.train}, dpo_pref=${res.split_counts.dpo_pref}, excluded=${res.split_counts.excluded}${hasFailures ? `, failed=${res.failed_count}` : ""}${res.budget_exhausted ? " (budget limit reached)" : ""}.`;
+      const banner: StatusBanner = {
+        kind: hasFailures
+          ? res.judged_count === 0
+            ? "error"
+            : "warn"
+          : res.budget_exhausted
+            ? "warn"
+            : "ok",
+        text: summary,
+      };
+      const reloaded = await loadData();
+      if (revAtStart === tokenRevRef.current) {
+        setJudgeStatus(reloaded ? banner : null);
+      }
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to auto-judge samples",
-      );
+      if (revAtStart === tokenRevRef.current) {
+        setError(
+          err instanceof Error ? err.message : "Failed to auto-judge samples",
+        );
+      }
     } finally {
+      autoJudgingRef.current = false;
       setAutoJudging(false);
     }
   };
@@ -570,16 +634,30 @@ export default function FlywheelModels({
               type="button"
               className="btn primary sm"
               onClick={() => void handleExportNdjson()}
-              disabled={!hasAdminToken}
+              disabled={!hasAdminToken || exporting}
             >
-              Export NDJSON
+              {exporting ? "Exporting..." : "Export NDJSON"}
             </button>
           </div>
         </div>
 
+        {judgeStatus && (
+          <div
+            className={`banner ${judgeStatus.kind}`}
+            role={judgeStatus.kind === "error" ? "alert" : "status"}
+            style={{ marginBottom: 12 }}
+          >
+            <span>{judgeStatus.text}</span>
+          </div>
+        )}
+
         {exportStatus && (
-          <div className="banner ok" style={{ marginBottom: 12 }}>
-            <span>{exportStatus}</span>
+          <div
+            className={`banner ${exportStatus.kind}`}
+            role={exportStatus.kind === "error" ? "alert" : "status"}
+            style={{ marginBottom: 12 }}
+          >
+            <span>{exportStatus.text}</span>
           </div>
         )}
 

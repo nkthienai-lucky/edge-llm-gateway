@@ -193,6 +193,7 @@ export type RouteMode =
   | "auto:smart"
   | "auto:quota"
   | "auto:distilled"
+  | "auto:decision"
   | "explicit";
 
 export interface ProviderHealthRow {
@@ -599,20 +600,38 @@ export function evaluatePromotionGate(
   };
 }
 
+export interface AutoJudgeItemResult {
+  id: string;
+  request_id: string;
+  judge_score: number;
+  split: "train" | "dpo_pref" | "excluded";
+  accuracy_score: number;
+  format_score: number;
+  hallucination_prob: number;
+  training_worthiness: string;
+}
+
 export interface AutoJudgeResponse {
   ok: boolean;
   dry_run: boolean;
   judged_count: number;
   failed_count: number;
+  budget_exhausted?: boolean;
   split_counts: {
     train: number;
     dpo_pref: number;
     excluded: number;
   };
+  results?: AutoJudgeItemResult[];
 }
 
 export async function triggerFlywheelAutoJudge(
-  opts: { limit?: number; dry_run?: boolean; only_unscored?: boolean } = {},
+  opts: {
+    limit?: number;
+    dry_run?: boolean;
+    only_unscored?: boolean;
+    task_type?: string;
+  } = {},
 ): Promise<AutoJudgeResponse> {
   return await adminFetch<AutoJudgeResponse>("/admin/flywheel/auto-judge", {
     method: "POST",

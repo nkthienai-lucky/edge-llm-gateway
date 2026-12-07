@@ -87,7 +87,7 @@ CREATE TABLE IF NOT EXISTS exact_cache (
 CREATE INDEX IF NOT EXISTS idx_exact_cache_expires ON exact_cache(expires_at);
 
 CREATE TABLE IF NOT EXISTS provider_health (
-  provider        TEXT PRIMARY KEY,              -- 'groq' | 'gemini' | 'mistral' | 'sambanova' | 'nvidia-nim' | 'openrouter' | 'workers-ai' | 'cf-byo-lora' | 'modal-vllm' | 'cerebras-opt' | 'custom-openai' | 'proxyllm'
+  provider        TEXT PRIMARY KEY,              -- 'groq' | 'gemini' | 'mistral' | 'sambanova' | 'nvidia-nim' | 'openrouter' | 'workers-ai' | 'cf-byo-lora' | 'modal-vllm' | 'cerebras-opt' | 'custom-openai' | 'proxyllm' | 'paid-overflow'
   circuit_state   TEXT NOT NULL DEFAULT 'CLOSED',-- 'CLOSED' | 'OPEN' | 'HALF_OPEN'
   ewma_ttft_ms    REAL NOT NULL DEFAULT 500.0,
   consecutive_failures INTEGER NOT NULL DEFAULT 0,
@@ -216,7 +216,7 @@ ALTER TABLE model_versions ADD COLUMN teacher_field_f1 REAL;
 ALTER TABLE provider_health ADD COLUMN warm_until INTEGER NOT NULL DEFAULT 0;
 ```
 
-> **Ghi chú `provider_health`:** Bảng lưu trạng thái Circuit Breaker & quota ngày UTC cho toàn bộ 12 `ProviderId`, bao gồm cả `custom-openai` và `proxyllm` (ngoài nhóm free-tier mặc định).
+> **Ghi chú `provider_health`:** Bảng lưu trạng thái Circuit Breaker & quota ngày UTC cho toàn bộ 13 `ProviderId`, bao gồm cả `custom-openai`, `proxyllm` và `paid-overflow` (Tier-2 cô lập riêng cho `pro`/`internal`).
 
 ---
 

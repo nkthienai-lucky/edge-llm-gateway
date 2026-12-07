@@ -168,6 +168,13 @@ describe("Edge LLM Gateway Admin Console", () => {
         });
       }
       if (url === "/admin/keys" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as {
+          scopes: string;
+          allowed_routes: string;
+        };
+        expect(body.scopes).toContain("decisions");
+        expect(body.scopes).toContain("live");
+        expect(body.allowed_routes).toContain("auto:decision");
         return jsonRes(
           {
             id: "key_new",
@@ -175,8 +182,14 @@ describe("Edge LLM Gateway Admin Console", () => {
             name: "ci-key",
             key_prefix: "gw_live_abcd",
             raw_key: "gw_live_abcd1234567890",
-            scopes: ["chat"],
-            allowed_routes: ["auto:fastest"],
+            scopes: ["chat", "embed", "mcp", "decisions", "live"],
+            allowed_routes: [
+              "auto:fastest",
+              "auto:smart",
+              "auto:quota",
+              "auto:distilled",
+              "auto:decision",
+            ],
             rpm_limit: 20,
             rpd_limit: 500,
             tpm_limit: 40000,
@@ -210,6 +223,9 @@ describe("Edge LLM Gateway Admin Console", () => {
         return jsonRes({ samples: [] });
       }
       if (url === "/admin/flywheel/auto-judge" && init?.method === "POST") {
+        const hdrs = new Headers(init.headers);
+        expect(hdrs.get("Authorization")).toBe("Bearer adm-test-tok");
+        expect(JSON.parse(String(init.body))).toEqual({ limit: 20 });
         return jsonRes({
           ok: true,
           dry_run: false,
@@ -323,16 +339,6 @@ describe("Edge LLM Gateway Admin Console", () => {
       }
       if (url.startsWith("/admin/flywheel/samples")) {
         return jsonRes({ samples: [] });
-      }
-      if (url === "/admin/flywheel/auto-judge" && init?.method === "POST") {
-        return jsonRes({
-          ok: true,
-          dry_run: false,
-          judged_count: 3,
-          failed_count: 0,
-          split_counts: { train: 2, dpo_pref: 1, excluded: 0 },
-          results: [],
-        });
       }
       if (url === "/admin/models") {
         return jsonRes({ models });
@@ -744,5 +750,63 @@ describe("Edge LLM Gateway Admin Console", () => {
       });
     }
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("surfaces failed_count warnings and HTTP errors on Flywheel Auto-Judge without hiding failures", async () => {
+    sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, "adm-test-tok");
+
+    let mode: "partial_fail" | "server_500" = "partial_fail";
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/health") return jsonRes({ status: "ok", region: "asia-southeast1" });
+      if (url === "/admin/overview") {
+        return jsonRes({
+          window_hours: 24,
+          total_requests: 0,
+          error_count: 0,
+          cache: { hit_l1: 0, hit_l2: 0, miss: 0, bypass: 0, hit_rate: 0 },
+          latency_ms: { p50_ttft_ms: null, p95_ttft_ms: null },
+          providers: [],
+        });
+      }
+      if (url.startsWith("/admin/flywheel/samples")) {
+        return jsonRes({ samples: [] });
+      }
+      if (url === "/admin/models") {
+        return jsonRes({ models: [] });
+      }
+      if (url === "/admin/flywheel/auto-judge" && init?.method === "POST") {
+        if (mode === "partial_fail") {
+          return jsonRes({
+            ok: true,
+            dry_run: false,
+            judged_count: 1,
+            failed_count: 4,
+            split_counts: { train: 1, dpo_pref: 0, excluded: 0 },
+            results: [],
+          });
+        }
+        return jsonRes(
+          { error: { code: "upstream_error", message: "Decision-1 failed" } },
+          500,
+        );
+      }
+      return jsonRes({ error: { code: "not_found", message: "Unexpected" } }, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    fireEvent.click(screen.getByRole("tab", { name: /Flywheel & Model Registry/i }));
+    const btn = await screen.findByRole("button", { name: /Auto-Judge \(Decision-1\)/i });
+
+    fireEvent.click(btn);
+    const statusBanner = await screen.findByRole("status");
+    expect(statusBanner).toHaveTextContent(/failed=4/i);
+    expect(statusBanner.className).toContain("warn");
+
+    mode = "server_500";
+    fireEvent.click(btn);
+    const alertBanner = await screen.findByRole("alert");
+    expect(alertBanner).toHaveTextContent(/Decision-1 failed/i);
   });
 });

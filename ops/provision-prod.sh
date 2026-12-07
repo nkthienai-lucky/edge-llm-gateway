@@ -22,7 +22,7 @@ usage() {
 Usage: ops/provision-prod.sh [--dry-run | --apply] [--skip-migrations]
 
 Provisions Cloudflare Production resources for edge-llm-gateway:
-  1. D1 database (`gw-prod-db`) + remote migrations (`0001`..`0005`)
+  1. D1 database (`gw-prod-db`) + remote migrations (`0001`..`0006`)
   2. Vectorize index (`gw-semantic-cache`, 1024 dims, cosine) + 5 metadata indexes
   3. Production `wrangler secret put` checklist
 
@@ -83,6 +83,7 @@ OPTIONAL_SECRETS=(
   "CEREBRAS_API_KEY"
   "CUSTOM_OPENAI_API_KEY"
   "PROXYLLM_API_KEY"
+  "PAID_OVERFLOW_API_KEY"
   "UPSTASH_REDIS_REST_URL"
   "UPSTASH_REDIS_REST_TOKEN"
   "LANGFUSE_PUBLIC_KEY"
@@ -112,6 +113,10 @@ print_secret_checklist() {
   done
   echo "# Note: paired non-secret vars live in worker/wrangler.jsonc [env.production.vars]:"
   echo "#   CUSTOM_OPENAI_BASE_URL, CUSTOM_OPENAI_MODEL, PROXYLLM_BASE_URL, PROXYLLM_MODEL,"
+  echo "#   PAID_OVERFLOW_BASE_URL, PAID_OVERFLOW_MODEL, PAID_OVERFLOW_DAILY_CAP,"
+  echo "#   GEMINI_SMART_MODEL, GEMINI_DECISION_MODEL, DECISION_TIMEOUT_MS, DECISION_GUARDRAIL_MODE,"
+  echo "#   DECISION_INJECTION_THRESHOLD, DECISION_FRESH_THRESHOLD, GEMINI_DECISION_COMMERCIAL_SAFE,"
+  echo "#   GEMINI_LIVE_MODEL, GEMINI_LIVE_THINKING_MODEL, GEMINI_LIVE_TRANSLATE_MODEL, GEMINI_LIVE_TRANSCRIBE_MODEL,"
   echo "#   MODAL_VLLM_BASE_URL, MODAL_VLLM_LORA_NAME, CF_BYO_LORA_ID, MODAL_HEALTH_PREWARM, PROMOTION_MAX_P95_TTFT_MS"
 }
 

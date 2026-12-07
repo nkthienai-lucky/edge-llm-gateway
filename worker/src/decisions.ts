@@ -1,3 +1,14 @@
+import { redactPiiText, redactSecrets } from "./redact";
+import { writeTelemetryWaitUntil } from "./telemetry";
+import type {
+  AuthContext,
+  ChatCompletionRequest,
+  ChatMessage,
+  Env,
+  ProviderHealthRow,
+  ProviderId,
+  RouteMode,
+} from "./types";
 import {
   DEFAULT_EXACT_CACHE_TTL_SEC,
   buildRecordCacheHitStatement,
@@ -8,7 +19,11 @@ import {
   storeExactCache,
 } from "./cache";
 import { canonicalCacheKey } from "./canonical";
-import { GatewayError, parseJsonBodyWithLength } from "./errors";
+import {
+  GatewayError,
+  parseJsonBodyWithLength,
+  readResponseTextBounded,
+} from "./errors";
 import {
   STRICT_PRIVACY_PLACEHOLDER,
   emitRateLimit429TelemetryWaitUntil,
@@ -19,15 +34,6 @@ import {
   estimateInputTokens,
   type RateLimitSnapshot,
 } from "./ratelimit";
-import { redactPiiText, redactSecrets } from "./redact";
-import { writeTelemetryWaitUntil } from "./telemetry";
-import type {
-  AuthContext,
-  ChatCompletionRequest,
-  ChatMessage,
-  Env,
-  RouteMode,
-} from "./types";
 
 const GEMINI_DECISIONS_URL =
   "https://generativelanguage.googleapis.com/v1beta/decisions";
@@ -37,10 +43,47 @@ const EXPLICIT_DECISION_TIMEOUT_MS = 8000;
 const DEFAULT_INJECTION_THRESHOLD = 0.9;
 const DEFAULT_FRESH_THRESHOLD = 0.75;
 const DEFAULT_MAX_REQUEST_BYTES = 65536;
-const DECISION_COST_USD_PER_1M_INPUT = 0.1;
+const DECISION_MAX_RESPONSE_BYTES = 262144;
+export const DECISION_COST_USD_PER_1M_INPUT = 0.1;
 const MAX_DECISION_QUESTIONS = 1000;
 const MAX_DECISION_OPTIONS = 255;
 const SESSION_ID_RE = /^[\x21-\x7E]{1,128}$/;
+const SAFE_HEADER_TOKEN_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+export function estimateDecisionCostUsd(inputTokens: number): number {
+  if (!Number.isFinite(inputTokens) || inputTokens <= 0) {
+    return 0;
+  }
+  return (inputTokens / 1_000_000) * DECISION_COST_USD_PER_1M_INPUT;
+}
+
+export function parseRetryAfterSeconds(res: Response): number | null {
+  const raw = res.headers.get("retry-after")?.trim();
+  if (!raw || !/^\d+$/.test(raw)) {
+    return null;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return null;
+  }
+  return Math.min(3600, Math.max(1, Math.floor(parsed)));
+}
+
+export function resolveEffectiveDecisionGuardrailMode(
+  req: Request,
+  env: Env,
+): "flag" | "block" {
+  const envMode =
+    env.DECISION_GUARDRAIL_MODE?.trim().toLowerCase() === "block"
+      ? "block"
+      : "flag";
+  if (envMode === "block") {
+    return "block";
+  }
+  return req.headers.get("x-gw-guardrail")?.trim().toLowerCase() === "block"
+    ? "block"
+    : "flag";
+}
 
 export interface DecisionNoulQuestion {
   type: "noul";
@@ -242,11 +285,14 @@ export function validateDecisionRequest(
       );
     }
     const candidateModel = rawBody.model.trim();
-    if (!candidateModel.startsWith("gemini-decision-")) {
+    if (
+      !candidateModel.startsWith("gemini-decision-") ||
+      !SAFE_HEADER_TOKEN_RE.test(candidateModel)
+    ) {
       throw new GatewayError(
         400,
         "invalid_request",
-        "Field 'model' on /v1/decisions must target a 'gemini-decision-*' model.",
+        "Field 'model' on /v1/decisions must target a valid 'gemini-decision-*' model.",
       );
     }
     model = candidateModel;
@@ -453,7 +499,10 @@ export async function callGeminiDecision(
   }
 
   const latencyMs = Math.max(0, Date.now() - startedAt);
-  const rawText = await upstreamRes.text();
+  const rawText = await readResponseTextBounded(
+    upstreamRes,
+    DECISION_MAX_RESPONSE_BYTES,
+  );
   if (!upstreamRes.ok) {
     const safeDetail = redactSecrets(truncateChars(rawText, 300) ?? "");
     const status =
@@ -462,6 +511,8 @@ export async function callGeminiDecision(
         : upstreamRes.status === 429
           ? 429
           : 502;
+    const retryAfterSec =
+      status === 429 ? (parseRetryAfterSeconds(upstreamRes) ?? undefined) : undefined;
     throw new GatewayError(
       status,
       status === 400
@@ -470,12 +521,13 @@ export async function callGeminiDecision(
           ? "rate_limit_exceeded"
           : "upstream_error",
       `Gemini Decisions API error (${upstreamRes.status}): ${safeDetail}`,
+      retryAfterSec,
     );
   }
 
-  let parsed: DecisionResponsePayload;
+  let parsedUnknown: unknown;
   try {
-    parsed = JSON.parse(rawText) as DecisionResponsePayload;
+    parsedUnknown = JSON.parse(rawText);
   } catch {
     throw new GatewayError(
       502,
@@ -483,6 +535,14 @@ export async function callGeminiDecision(
       "Gemini Decisions API returned invalid JSON.",
     );
   }
+  if (!isPlainObject(parsedUnknown)) {
+    throw new GatewayError(
+      502,
+      "upstream_error",
+      "Gemini Decisions API returned a non-object JSON payload.",
+    );
+  }
+  const parsed = parsedUnknown as DecisionResponsePayload;
 
   const inputTokens =
     typeof parsed.usage?.total_input_tokens === "number" &&
@@ -573,6 +633,9 @@ export async function handleDecisions(
   const startMs = Date.now();
   const nowSec = Math.floor(startMs / 1000);
   const estTokens = Math.max(16, estimateInputTokens(validated));
+  const privacyStrict =
+    auth.privacyMode === "strict" ||
+    req.headers.get("x-data-privacy")?.trim().toLowerCase() === "strict";
 
   const runRateLimit = async () => {
     try {
@@ -592,7 +655,7 @@ export async function handleDecisions(
           totalMs: Date.now() - startMs,
           createdAtSec: nowSec,
           sessionId,
-          privacyStrict: auth.privacyMode === "strict",
+          privacyStrict,
           inputPreview: STRICT_PRIVACY_PLACEHOLDER,
           inputPreviewPreScrubbed: true,
         });
@@ -612,13 +675,16 @@ export async function handleDecisions(
     },
     auth,
   );
-  const cacheKey = await computeDecisionCacheKey(
-    auth.tenantId,
-    validated.model,
-    validated.input,
-    validated.questions,
-    "v1/decisions",
-  );
+  const cacheKey =
+    cacheDecision.allowRead || cacheDecision.allowWrite
+      ? await computeDecisionCacheKey(
+          auth.tenantId,
+          validated.model,
+          validated.input,
+          validated.questions,
+          "v1/decisions",
+        )
+      : "";
 
   if (cacheDecision.allowRead) {
     const l0Hit = lookupL0Cache(env.DB, cacheKey, auth.tenantId, nowSec);
@@ -644,6 +710,7 @@ export async function handleDecisions(
         ok: true,
         createdAtSec: nowSec,
         failedAttempts: [],
+        privacyStrict,
         extraDbStatements: [
           buildRecordCacheHitStatement(env.DB, cacheKey, auth.tenantId),
         ],
@@ -690,6 +757,7 @@ export async function handleDecisions(
         ok: true,
         createdAtSec: nowSec,
         failedAttempts: [],
+        privacyStrict,
         extraDbStatements: [
           buildRecordCacheHitStatement(env.DB, cacheKey, auth.tenantId),
         ],
@@ -718,8 +786,7 @@ export async function handleDecisions(
     );
     const responseJson = JSON.stringify(upstream.data);
     const totalMs = Math.max(0, Date.now() - startMs);
-    const estimatedCostUsd =
-      (upstream.inputTokens / 1_000_000) * DECISION_COST_USD_PER_1M_INPUT;
+    const estimatedCostUsd = estimateDecisionCostUsd(upstream.inputTokens);
     const cacheStatus = cacheDecision.allowRead ? "MISS" : "BYPASS";
 
     if (cacheDecision.allowWrite) {
@@ -732,6 +799,7 @@ export async function handleDecisions(
           modelUsed: validated.model,
           provider: "gemini",
           responseJson,
+          parsedResponse: upstream.data,
           promptTokens: upstream.inputTokens,
           completionTokens: 0,
           nowSec,
@@ -759,8 +827,10 @@ export async function handleDecisions(
       ok: true,
       createdAtSec: nowSec,
       failedAttempts: [],
-      inputPreview:
-        typeof validated.input === "string"
+      privacyStrict,
+      inputPreview: privacyStrict
+        ? STRICT_PRIVACY_PLACEHOLDER
+        : typeof validated.input === "string"
           ? redactPiiText(truncateChars(validated.input, 512) ?? "")
           : null,
       inputPreviewPreScrubbed: true,
@@ -776,6 +846,10 @@ export async function handleDecisions(
   } catch (err) {
     const status = err instanceof GatewayError ? err.status : 502;
     const errorCode = err instanceof GatewayError ? err.code : "upstream_error";
+    const retryAfterSec =
+      err instanceof GatewayError ? (err.retryAfterSec ?? null) : null;
+    const shouldRecordFailure =
+      status !== 400 && errorCode !== "provider_unconfigured";
     const totalMs = Math.max(0, Date.now() - startMs);
     writeTelemetryWaitUntil(ctx, env, auth, {
       requestId,
@@ -795,7 +869,10 @@ export async function handleDecisions(
       estimatedCostUsd: 0,
       ok: false,
       createdAtSec: nowSec,
-      failedAttempts: [{ provider: "gemini", errorCode, retryAfterSec: null }],
+      privacyStrict,
+      failedAttempts: shouldRecordFailure
+        ? [{ provider: "gemini", errorCode, retryAfterSec }]
+        : [],
     });
     throw err;
   }
@@ -920,13 +997,7 @@ function interpretDecisionClassification(
     env.DECISION_FRESH_THRESHOLD,
     DEFAULT_FRESH_THRESHOLD,
   );
-  const guardrailHeader = req.headers.get("x-gw-guardrail")?.trim().toLowerCase();
-  const guardrailMode =
-    guardrailHeader === "block" || guardrailHeader === "flag"
-      ? guardrailHeader
-      : env.DECISION_GUARDRAIL_MODE?.trim().toLowerCase() === "block"
-        ? "block"
-        : "flag";
+  const guardrailMode = resolveEffectiveDecisionGuardrailMode(req, env);
 
   const injAns = answers?.prompt_injection;
   const injectionProbability =
@@ -987,6 +1058,11 @@ export async function classifyChatForDecisionRouting(
   ctx: ExecutionContext,
   nowSec: number,
   hasStructuredOrTools: boolean,
+  opts?: {
+    allowCacheRead?: boolean;
+    allowCacheWrite?: boolean;
+    healthMap?: Map<ProviderId, ProviderHealthRow> | null;
+  },
 ): Promise<ChatDecisionClassification> {
   const defaultFallback = (latencyMs = 0): ChatDecisionClassification => ({
     fallback: true,
@@ -1008,6 +1084,17 @@ export async function classifyChatForDecisionRouting(
     return defaultFallback(0);
   }
 
+  const geminiHealth = opts?.healthMap?.get("gemini");
+  if (
+    geminiHealth &&
+    geminiHealth.circuit_state === "OPEN" &&
+    nowSec < geminiHealth.cooldown_until
+  ) {
+    return defaultFallback(0);
+  }
+
+  const allowRead = opts?.allowCacheRead ?? true;
+  const allowWrite = opts?.allowCacheWrite ?? true;
   const startedAt = Date.now();
   const model =
     env.GEMINI_DECISION_MODEL?.trim() || DEFAULT_GEMINI_DECISION_MODEL;
@@ -1018,46 +1105,51 @@ export async function classifyChatForDecisionRouting(
   );
 
   try {
-    const cacheKey = await computeDecisionCacheKey(
-      auth.tenantId,
-      model,
-      compactInput,
-      CHAT_ROUTER_QUESTIONS,
-      "decision-router-v1",
-    );
+    const cacheKey =
+      allowRead || allowWrite
+        ? await computeDecisionCacheKey(
+            auth.tenantId,
+            model,
+            compactInput,
+            CHAT_ROUTER_QUESTIONS,
+            "decision-router-v1",
+          )
+        : "";
 
-    const l0Hit = lookupL0Cache(env.DB, cacheKey, auth.tenantId, nowSec);
-    if (l0Hit) {
-      const parsed = JSON.parse(
-        new TextDecoder().decode(l0Hit.jsonBytes),
-      ) as DecisionResponsePayload;
-      return interpretDecisionClassification(
-        parsed.answers,
-        env,
-        req,
-        hasStructuredOrTools,
-        "HIT-L1",
-        0,
-        Date.now() - startedAt,
-      );
-    }
+    if (allowRead) {
+      const l0Hit = lookupL0Cache(env.DB, cacheKey, auth.tenantId, nowSec);
+      if (l0Hit) {
+        const parsed = JSON.parse(
+          l0Hit.payload.responseJson,
+        ) as DecisionResponsePayload;
+        return interpretDecisionClassification(
+          parsed.answers,
+          env,
+          req,
+          hasStructuredOrTools,
+          "HIT-L1",
+          0,
+          Date.now() - startedAt,
+        );
+      }
 
-    const l1Hit = await lookupExactCache(env, cacheKey, auth.tenantId, nowSec, ctx, {
-      deferHitRecord: false,
-      useL0: false,
-    });
-    if (l1Hit) {
-      setL0Cache(env.DB, l1Hit);
-      const parsed = JSON.parse(l1Hit.responseJson) as DecisionResponsePayload;
-      return interpretDecisionClassification(
-        parsed.answers,
-        env,
-        req,
-        hasStructuredOrTools,
-        "HIT-L1",
-        0,
-        Date.now() - startedAt,
-      );
+      const l1Hit = await lookupExactCache(env, cacheKey, auth.tenantId, nowSec, ctx, {
+        deferHitRecord: false,
+        useL0: false,
+      });
+      if (l1Hit) {
+        setL0Cache(env.DB, l1Hit);
+        const parsed = JSON.parse(l1Hit.responseJson) as DecisionResponsePayload;
+        return interpretDecisionClassification(
+          parsed.answers,
+          env,
+          req,
+          hasStructuredOrTools,
+          "HIT-L1",
+          0,
+          Date.now() - startedAt,
+        );
+      }
     }
 
     const upstream = await callGeminiDecision(
@@ -1071,28 +1163,34 @@ export async function classifyChatForDecisionRouting(
     );
 
     if (upstream.data.prompt_feedback?.block_reason) {
+      const guardrailMode = resolveEffectiveDecisionGuardrailMode(req, env);
       return {
         ...defaultFallback(Date.now() - startedAt),
         injectionFlagged: true,
+        injectionBlocked: guardrailMode === "block",
         injectionProbability: 1.0,
+        inputTokens: upstream.inputTokens,
       };
     }
 
-    const responseJson = JSON.stringify(upstream.data);
-    ctx.waitUntil(
-      storeExactCache(env, {
-        cacheKey,
-        tenantId: auth.tenantId,
-        vectorId: null,
-        modelUsed: model,
-        provider: "gemini",
-        responseJson,
-        promptTokens: upstream.inputTokens,
-        completionTokens: 0,
-        nowSec,
-        expiresAt: nowSec + DEFAULT_EXACT_CACHE_TTL_SEC,
-      }).catch(() => false),
-    );
+    if (allowWrite) {
+      const responseJson = JSON.stringify(upstream.data);
+      ctx.waitUntil(
+        storeExactCache(env, {
+          cacheKey,
+          tenantId: auth.tenantId,
+          vectorId: null,
+          modelUsed: model,
+          provider: "gemini",
+          responseJson,
+          parsedResponse: upstream.data,
+          promptTokens: upstream.inputTokens,
+          completionTokens: 0,
+          nowSec,
+          expiresAt: nowSec + DEFAULT_EXACT_CACHE_TTL_SEC,
+        }).catch(() => false),
+      );
+    }
 
     return interpretDecisionClassification(
       upstream.data.answers,
@@ -1164,17 +1262,20 @@ export async function judgeFlywheelSampleWithDecision(
     task_type: string;
     input_redacted_json: string;
     output_json: string;
+    schema_valid?: number | null;
   },
   env: Env,
 ): Promise<FlywheelAutoJudgeResult> {
   const model =
     env.GEMINI_DECISION_MODEL?.trim() || DEFAULT_GEMINI_DECISION_MODEL;
-  const evalText = redactSecrets(
-    [
-      `Task type: ${sample.task_type}`,
-      `Input (redacted): ${truncateChars(sample.input_redacted_json, 4000) ?? ""}`,
-      `Output: ${truncateChars(sample.output_json, 4000) ?? ""}`,
-    ].join("\n\n"),
+  const evalText = redactPiiText(
+    redactSecrets(
+      [
+        `Task type: ${sample.task_type}`,
+        `Input (redacted): ${truncateChars(sample.input_redacted_json, 4000) ?? ""}`,
+        `Output: ${truncateChars(sample.output_json, 4000) ?? ""}`,
+      ].join("\n\n"),
+    ),
   );
 
   const timeoutMs = Math.max(
@@ -1191,24 +1292,50 @@ export async function judgeFlywheelSampleWithDecision(
     timeoutMs,
   );
 
-  const answers = res.data.answers ?? {};
-  const accAns = answers.accuracy as DecisionScoreAnswer | undefined;
-  const fmtAns = answers.format_adherence as DecisionScoreAnswer | undefined;
-  const halAns = answers.hallucination_risk as DecisionNoulAnswer | undefined;
-  const worthAns = answers.training_worthiness as
+  if (res.data.prompt_feedback?.block_reason) {
+    throw new GatewayError(
+      502,
+      "upstream_error",
+      `Decision-1 blocked flywheel sample evaluation (${res.data.prompt_feedback.block_reason}).`,
+    );
+  }
+
+  const answers = isPlainObject(res.data.answers) ? res.data.answers : undefined;
+  const accAns = answers?.accuracy as DecisionScoreAnswer | undefined;
+  const fmtAns = answers?.format_adherence as DecisionScoreAnswer | undefined;
+  const halAns = answers?.hallucination_risk as DecisionNoulAnswer | undefined;
+  const worthAns = answers?.training_worthiness as
     | DecisionChoiceAnswer
     | undefined;
 
-  const accuracyScore =
-    accAns && typeof accAns.score === "number" ? accAns.score : 1.5;
-  const formatScore =
-    fmtAns && typeof fmtAns.score === "number" ? fmtAns.score : 1.0;
-  const hallucinationProb =
-    halAns && typeof halAns.noul === "number" ? halAns.noul : 0.25;
-  const trainingWorthiness =
-    worthAns && typeof worthAns.choice === "string"
-      ? worthAns.choice
-      : "dpo_rejected";
+  const accuracyScore = accAns?.score;
+  const formatScore = fmtAns?.score;
+  const hallucinationProb = halAns?.noul;
+  const trainingWorthiness = worthAns?.choice;
+
+  if (
+    typeof accuracyScore !== "number" ||
+    !Number.isFinite(accuracyScore) ||
+    accuracyScore < 0 ||
+    accuracyScore > 3 ||
+    typeof formatScore !== "number" ||
+    !Number.isFinite(formatScore) ||
+    formatScore < 0 ||
+    formatScore > 2 ||
+    typeof hallucinationProb !== "number" ||
+    !Number.isFinite(hallucinationProb) ||
+    hallucinationProb < 0 ||
+    hallucinationProb > 1 ||
+    (trainingWorthiness !== "train_sft" &&
+      trainingWorthiness !== "dpo_rejected" &&
+      trainingWorthiness !== "exclude")
+  ) {
+    throw new GatewayError(
+      502,
+      "upstream_error",
+      "Decision-1 returned incomplete or invalid flywheel rubric answers.",
+    );
+  }
 
   const judgeScore = clampUnit(
     0.55 * (accuracyScore / 3) +
@@ -1230,6 +1357,10 @@ export async function judgeFlywheelSampleWithDecision(
     split = "dpo_pref";
   } else {
     split = "excluded";
+  }
+
+  if (sample.schema_valid === 0 && split === "train") {
+    split = judgeScore >= 0.35 ? "dpo_pref" : "excluded";
   }
 
   return {

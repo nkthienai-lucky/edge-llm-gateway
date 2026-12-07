@@ -107,7 +107,7 @@ jobs:
             --rpm 250 \
             --rpd 500 \
             --tpm 200000 \
-            --allowed-routes "auto:fastest,auto:quota,explicit" | python3 -c '
+            --allowed-routes "auto:fastest,auto:quota,auto:decision,explicit" | python3 -c '
           import json, os, sys
           data = json.load(sys.stdin)
           raw_key = data["raw_key"]
@@ -122,7 +122,7 @@ jobs:
             --name "ci-burst-gate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             --rpm 10 \
             --rpd 100 \
-            --allowed-routes "auto:fastest,auto:quota,explicit" | python3 -c '
+            --allowed-routes "auto:fastest,auto:quota,auto:decision,explicit" | python3 -c '
           import json, os, sys
           data = json.load(sys.stdin)
           raw_key = data["raw_key"]
@@ -151,12 +151,17 @@ jobs:
       - name: Gate 4 — MCP Streamable HTTP smoke check
         env:
           GATEWAY_API_KEY: ${{ steps.ci_keys.outputs.eval_raw_key }}
-        run: ./target/release/gw-cli mcp-smoke
+        run: ./target/release/gw-cli mcp-smoke --require-decide
 
       - name: Gate 5 — Load-test smoke check
         env:
           GATEWAY_API_KEY: ${{ steps.ci_keys.outputs.eval_raw_key }}
         run: ./target/release/gw-cli load-test --mode health-models --vus 10 --requests 40
+
+      - name: Gate 6 — M10 Flywheel Auto-Judge dry-run check
+        env:
+          GATEWAY_ADMIN_TOKEN: ${{ secrets.STAGING_ADMIN_TOKEN }}
+        run: ./target/release/gw-cli flywheel auto-judge --dry-run --limit 1
 
       - name: Cleanup temporary keys and purge cache
         if: always()

@@ -189,6 +189,9 @@ export default function LogsFeedback({
             <option value="auto:smart">auto:smart</option>
             <option value="auto:quota">auto:quota</option>
             <option value="auto:distilled">auto:distilled</option>
+            <option value="auto:decision">auto:decision</option>
+            <option value="decisions">decisions</option>
+            <option value="live_token">live_token</option>
             <option value="explicit">explicit</option>
           </select>
         </div>

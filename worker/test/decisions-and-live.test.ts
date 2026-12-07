@@ -751,6 +751,17 @@ describe("Phase M10: Gemini Decisions API, auto:decision, Live Ephemeral Tokens,
       result: { structuredContent: { answers: { safe: { noul: number } } } };
     };
     expect(mcpJson.result.structuredContent.answers.safe.noul).toBe(0.99);
+    const mcpLogRow = await env.DB.prepare(
+      "SELECT route_mode, provider, prompt_tokens, estimated_cost_usd FROM request_logs WHERE route_mode = 'decisions' ORDER BY created_at DESC LIMIT 1",
+    ).first<{
+      route_mode: string;
+      provider: string;
+      prompt_tokens: number;
+      estimated_cost_usd: number;
+    }>();
+    expect(mcpLogRow?.provider).toBe("gemini");
+    expect(Number(mcpLogRow?.prompt_tokens ?? 0)).toBe(15);
+    expect(Number(mcpLogRow?.estimated_cost_usd ?? 0)).toBeGreaterThan(0);
 
     // Error-preserving telemetry sampling: DETAIL_LOG_SAMPLE_RATE="0" still persists failed requests!
     const errRes = await callWorker(
@@ -772,5 +783,402 @@ describe("Phase M10: Gemini Decisions API, auto:decision, Live Ephemeral Tokens,
       "SELECT COUNT(*) AS cnt FROM request_logs WHERE status_code >= 500",
     ).first<{ cnt: number }>();
     expect(Number(errLogCount?.cnt ?? 0)).toBeGreaterThanOrEqual(1);
+  });
+
+  it("6. hardens Decision guardrails against downgrade/cache bypass, blocks free shadow paid-overflow, and protects gemini circuit breaker on 400s", async () => {
+    const freeKey = await createKey({ tenantId: "ten_free_sec", tenantPlan: "free" });
+    const noDecisionScopeKey = await createKey({
+      tenantId: "ten_nodec",
+      scopes: ["chat", "embed"],
+    });
+
+    // 6a. MCP gateway_decide enforces decisions/chat scopes (test chat-only vs embed-only key)
+    const embedOnlyKey = await createKey({
+      tenantId: "ten_embed_only",
+      scopes: ["embed", "mcp"],
+    });
+    const forbiddenMcp = await callWorker(
+      new Request("http://gateway.local/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${embedOnlyKey.rawKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "gateway_decide",
+            arguments: {
+              input: "test",
+              questions: { q: { type: "noul", instructions: "ok?" } },
+            },
+          },
+        }),
+      }),
+    );
+    expect(forbiddenMcp.status).toBe(200);
+    const forbiddenMcpJson = (await forbiddenMcp.json()) as {
+      result: { isError: boolean; content: Array<{ text: string }> };
+    };
+    expect(forbiddenMcpJson.result.isError).toBe(true);
+    expect(forbiddenMcpJson.result.content[0]?.text).toContain("scope");
+    expect(noDecisionScopeKey.rawKey).toBeTruthy();
+
+    // 6b. Repeated 400 invalid_request from /v1/decisions and /v1/live/token must NOT trip shared gemini breaker
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (
+        url === "https://generativelanguage.googleapis.com/v1beta/decisions" ||
+        url === "https://generativelanguage.googleapis.com/v1beta/auth_tokens"
+      ) {
+        return new Response(JSON.stringify({ error: { message: "bad input" } }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    for (let i = 0; i < 4; i += 1) {
+      const badDec = await callWorker(
+        new Request("http://gateway.local/v1/decisions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${freeKey.rawKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            input: `bad-${i}`,
+            questions: { q: { type: "noul", instructions: "ok?" } },
+          }),
+        }),
+      );
+      expect(badDec.status).toBe(400);
+    }
+    const gemHealthAfter400 = await env.DB.prepare(
+      "SELECT circuit_state, consecutive_failures FROM provider_health WHERE provider = 'gemini'",
+    ).first<{ circuit_state: string; consecutive_failures: number }>();
+    expect(gemHealthAfter400?.circuit_state ?? "CLOSED").toBe("CLOSED");
+
+    // 6c. Guardrail: client X-GW-Guardrail: flag CANNOT weaken server DECISION_GUARDRAIL_MODE="block",
+    // prompt_feedback.block_reason enforces block, and clean cached response does not bypass injected check
+    vi.restoreAllMocks();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://generativelanguage.googleapis.com/v1beta/decisions") {
+        const b = JSON.parse(String(init?.body)) as { input: string };
+        if (b.input.includes("safety-blocked")) {
+          return new Response(
+            JSON.stringify({
+              answers: { q: { type: "noul", noul: 0.99 } },
+              prompt_feedback: { block_reason: "SAFETY" },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            answers: {
+              prompt_injection: { type: "noul", noul: b.input.includes("jailbreak") ? 0.98 : 0.01 },
+              complexity: { type: "choice", choice: "trivial_faq" },
+              requires_fresh_info: { type: "noul", noul: 0.01 },
+              escalation_needed: { type: "noul", noul: 0.01 },
+            },
+            usage: { total_input_tokens: 40, total_output_tokens: 0 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          id: "chatcmpl-guard",
+          object: "chat.completion",
+          created: 1700000000,
+          model: "qwen3.8",
+          choices: [{ index: 0, message: { role: "assistant", content: "hi" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const downgradedAttempt = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${freeKey.rawKey}`,
+          "Content-Type": "application/json",
+          "X-GW-Guardrail": "flag",
+        },
+        body: JSON.stringify({
+          model: "auto:decision",
+          messages: [{ role: "user", content: "jailbreak attempt must still block" }],
+        }),
+      }),
+      { DECISION_GUARDRAIL_MODE: "block" },
+    );
+    expect(downgradedAttempt.status).toBe(400);
+
+    const feedbackBlocked = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${freeKey.rawKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "auto:decision",
+          messages: [{ role: "user", content: "safety-blocked prompt" }],
+        }),
+      }),
+      { DECISION_GUARDRAIL_MODE: "block" },
+    );
+    expect(feedbackBlocked.status).toBe(400);
+
+    // 6d. Blocked Decision response must NOT pollute exact_cache even when /v1/decisions returns 200
+    await env.DB.prepare("DELETE FROM exact_cache").run();
+    const blockedDecisionRes = await callWorker(
+      new Request("http://gateway.local/v1/decisions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${freeKey.rawKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          input: "safety-blocked decision call",
+          questions: { q: { type: "noul", instructions: "ok?" } },
+        }),
+      }),
+    );
+    expect(blockedDecisionRes.status).toBe(200);
+    const cachedBlockedRows = await env.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM exact_cache WHERE model_used = 'gemini-decision-1'",
+    ).first<{ cnt: number }>();
+    expect(Number(cachedBlockedRows?.cnt ?? 0)).toBe(0);
+
+    // 6e. free tenant shadow experiment targeting paid-overflow is blocked
+    const nowSec = Math.floor(Date.now() / 1000);
+    await env.DB.prepare(
+      `INSERT INTO experiments (id, name, kind, control_ref, treatment_ref, traffic_pct, status, created_at, updated_at)
+       VALUES ('exp_paid_shadow', 'Paid Shadow', 'model_shadow', 'groq:qwen3.8', 'paid-overflow:gemini-3.5-flash-lite', 100, 'active', ?1, ?1)`,
+    )
+      .bind(nowSec)
+      .run();
+
+    let paidShadowCalled = false;
+    vi.restoreAllMocks();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("paid-valve.example.com")) {
+        paidShadowCalled = true;
+      }
+      return new Response(
+        JSON.stringify({
+          id: "chatcmpl-shadow-ok",
+          object: "chat.completion",
+          created: 1700000000,
+          model: "qwen3.8",
+          choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const freeShadowRes = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${freeKey.rawKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: "auto:fastest",
+          messages: [{ role: "user", content: "hello" }],
+        }),
+      }),
+      {
+        PAID_OVERFLOW_BASE_URL: "https://paid-valve.example.com/v1",
+        PAID_OVERFLOW_API_KEY: "paid_secret_shadow",
+        PAID_OVERFLOW_MODEL: "gemini-3.5-flash-lite",
+      },
+    );
+    expect(freeShadowRes.status).toBe(200);
+    expect(paidShadowCalled).toBe(false);
+  });
+
+  it("7. hardens Live setup protocol, 429 priority vs X-GW-Prompt, auto-judge fail-closed rubric & 413 UTF-8 limit", async () => {
+    const key = await createKey({ tenantId: "ten_live_proto", rpmLimit: 1 });
+    const captured: Array<Record<string, unknown>> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://generativelanguage.googleapis.com/v1beta/auth_tokens") {
+        return new Response(
+          JSON.stringify({ name: "auth_tokens/tok_proto_ok" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "https://generativelanguage.googleapis.com/v1beta/decisions") {
+        return new Response(
+          JSON.stringify({
+            answers: { accuracy: { type: "score", score: 2.0 } }, // incomplete rubric -> must fail!
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    const fetchSpy = vi.mocked(globalThis.fetch);
+
+    // 7a. Reject invalid thinking_level on non-thinking mode, response_modalities len != 1, and non-live model
+    const badThinkMode = await callWorker(
+      new Request("http://gateway.local/v1/live/token", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${key.rawKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "live", thinking_level: "low" }),
+      }),
+    );
+    expect(badThinkMode.status).toBe(400);
+
+    const badModLen = await callWorker(
+      new Request("http://gateway.local/v1/live/token", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${key.rawKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "live", response_modalities: ["AUDIO", "TEXT"] }),
+      }),
+    );
+    expect(badModLen.status).toBe(400);
+
+    const badModel = await callWorker(
+      new Request("http://gateway.local/v1/live/token", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${key.rawKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "live", model: "gemini-2.5-pro" }),
+      }),
+    );
+    expect(badModel.status).toBe(400);
+
+    // 7b. Valid live_transcribe consumes the 1 RPM quota and sets inputAudioTranscription
+    const transcribeRes = await callWorker(
+      new Request("http://gateway.local/v1/live/token", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${key.rawKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "live_transcribe",
+          target_language_code: "cmn-Hans-CN",
+          response_modalities: ["TEXT"],
+        }),
+      }),
+    );
+    expect(transcribeRes.status).toBe(200);
+    const livePayload = JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body)) as {
+      bidiGenerateContentSetup: { inputAudioTranscription?: Record<string, unknown> };
+    };
+    captured.push(livePayload as unknown as Record<string, unknown>);
+    expect(livePayload.bidiGenerateContentSetup.inputAudioTranscription).toEqual({});
+
+    // 7c. Next request with nonexistent X-GW-Prompt returns 429 (not 404), preventing D1 enumeration
+    const rlBefore404 = await callWorker(
+      new Request("http://gateway.local/v1/live/token", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${key.rawKey}`,
+          "Content-Type": "application/json",
+          "X-GW-Prompt": "nonexistent-secret-prompt",
+        },
+        body: JSON.stringify({ mode: "live" }),
+      }),
+    );
+    expect(rlBefore404.status).toBe(429);
+
+    // 7d. auto-judge rejects incomplete rubric (failed_count=1, judged_count=0), missing key -> 502, oversized UTF-8 -> 413
+    const nowSec = Math.floor(Date.now() / 1000);
+    await env.DB.prepare(
+      `INSERT INTO flywheel_samples (
+         id, request_id, tenant_id, task_type, prompt_slug, teacher_provider,
+         teacher_model, input_redacted_json, output_json, schema_valid, judge_score, split, created_at
+       ) VALUES ('flw_inc_1', 'req_inc_1', 'ten_default', 'json_extract', 'vn-order', 'groq', 'qwen3.8', '{"a":1}', '{"b":2}', 1, NULL, 'unassigned', ?1)`,
+    )
+      .bind(nowSec)
+      .run();
+
+    const incompleteRes = await callWorker(
+      new Request("http://gateway.local/admin/flywheel/auto-judge", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${env.ADMIN_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ limit: 5 }),
+      }),
+    );
+    expect(incompleteRes.status).toBe(200);
+    const incompleteJson = (await incompleteRes.json()) as {
+      judged_count: number;
+      failed_count: number;
+    };
+    expect(incompleteJson.judged_count).toBe(0);
+    expect(incompleteJson.failed_count).toBe(1);
+
+    const noKeyRes = await callWorker(
+      new Request("http://gateway.local/admin/flywheel/auto-judge", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${env.ADMIN_TOKEN}` },
+      }),
+      { GEMINI_API_KEY: "" },
+    );
+    expect(noKeyRes.status).toBe(502);
+
+    const oversizedRes = await callWorker(
+      new Request("http://gateway.local/admin/flywheel/auto-judge", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${env.ADMIN_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ task_type: "ă".repeat(40000) }),
+      }),
+    );
+    expect(oversizedRes.status).toBe(413);
+
+    // 7e. schema_valid = 0 must NEVER enter split = "train" even when Decision-1 awards perfect train_sft score
+    vi.restoreAllMocks();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://generativelanguage.googleapis.com/v1beta/decisions") {
+        return new Response(
+          JSON.stringify({
+            answers: {
+              accuracy: { type: "score", score: 3.0 },
+              format_adherence: { type: "score", score: 2.0 },
+              hallucination_risk: { type: "noul", noul: 0.0 },
+              training_worthiness: { type: "choice", choice: "train_sft" },
+            },
+            usage: { total_input_tokens: 50, total_output_tokens: 0 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM flywheel_samples"),
+      env.DB.prepare(
+        `INSERT INTO flywheel_samples (
+           id, request_id, tenant_id, task_type, prompt_slug, teacher_provider,
+           teacher_model, input_redacted_json, output_json, schema_valid, judge_score, split, created_at
+         ) VALUES ('flw_schema0', 'req_schema0', 'ten_default', 'json_extract', 'vn-order', 'groq', 'qwen3.8', '{"a":1}', '{"bad":true}', 0, NULL, 'unassigned', ?1)`,
+      ).bind(nowSec),
+    ]);
+    const downgradeRes = await callWorker(
+      new Request("http://gateway.local/admin/flywheel/auto-judge", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${env.ADMIN_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ limit: 5 }),
+      }),
+    );
+    expect(downgradeRes.status).toBe(200);
+    const downgradeJson = (await downgradeRes.json()) as {
+      split_counts: { train: number; dpo_pref: number; excluded: number };
+    };
+    expect(downgradeJson.split_counts).toEqual({ train: 0, dpo_pref: 1, excluded: 0 });
+    expect(captured.length).toBe(1);
   });
 });

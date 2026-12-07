@@ -47,9 +47,9 @@ flowchart LR
 
 ---
 
-## Cấu trúc Repository (M1–M7 Implemented)
+## Cấu trúc Repository (M1–M10 Implemented)
 
-> **Trạng thái hiện tại:** Toàn bộ **M1–M7** đã hoàn thành và kiểm chứng live! Cụ thể: **M1–M5** CI/CD GitHub Actions push gate (`47669242616` PASS), `0` `exceededCpu`; **M6** chưng cất `372` SFT / `372` DPO `0` leak, Modal `L4` `Qwen/Qwen3.5-4B` BF16 LoRA SFT + DPO (`dpo_lr=2e-6`, `delta_F1=0.0114`), CF BYO-LoRA `6dbbf441-c2ac-476d-99e7-7ba0309bfaf7`, promote `mv-qwen35-4b-bf16-dpo-fp8-v1` lên **`active`** (`schema=95.5%`, `F1=0.863`, `p95_ttft_ms=2338.82`); và **M7** vá routing/schema + `--delay-ms`/`--max-retries` đạt **`64/64` (`schema=1.0`, `field_f1=0.9419`, `tool=1.0`, `abstain=1.0`, `errors=0`)** trên Staging, đồng thời kích hoạt live **Langfuse Cloud v4 OTLP + Scores API**, **Grafana Cloud Tempo/Loki/Mimir**, dashboard `15` panel (`edge-llm-gateway-llmops`) & `6` alert rules (`GW-01`..`GW-06`). *(Commit M7 đang giữ local chờ user xác nhận `git push` để kích hoạt lại `workflow_dispatch` `full_eval=true` trên GitHub).*
+> **Trạng thái hiện tại:** Toàn bộ **M1–M10** đã hoàn thành và kiểm chứng live trên cả Cloudflare Staging & Production! Cụ thể: **M1–M5** CI/CD GitHub Actions push gate (`47669242616` PASS), `0` `exceededCpu`; **M6** chưng cất `372` SFT / `372` DPO `0` leak, Modal `L4` `Qwen/Qwen3.5-4B` BF16 LoRA SFT + DPO (`dpo_lr=2e-6`, `delta_F1=0.0114`), CF BYO-LoRA `6dbbf441-c2ac-476d-99e7-7ba0309bfaf7`, promote `mv-qwen35-4b-bf16-dpo-fp8-v1` lên **`active`** (`schema=95.5%`, `F1=0.863`, `p95_ttft_ms=2338.82`); **M7** vá routing/schema đạt **`64/64`** trên Staging kèm Langfuse v4 + Grafana Cloud; **M8–M9** tối ưu zero-copy (`6.0 ms` CPU), `86.1k RPS` Rust `gw-local`, `792.1 ms` Modal protected-GDN FP8; và **M10** ứng dụng sâu `gemini-decision-1`, `auto:decision`, Gemini Live/Translate ephemeral broker (`/v1/live/token`), `POST /admin/flywheel/auto-judge`, MCP `gateway_decide`, `gemini-4-hydrogen` + Tier-2 `paid-overflow`.
 
 ```text
 edge-llm-gateway/
@@ -58,7 +58,7 @@ edge-llm-gateway/
 ├── LESSONS.md
 ├── .env.example
 ├── .gitignore
-├── Cargo.toml                           # [M1-M7] Rust workspace (gw-core, gw-cli, gw-local)
+├── Cargo.toml                           # [M1-M10] Rust workspace (gw-core, gw-cli, gw-local)
 ├── docs/                                # Tài liệu chuẩn production & M5-M7 completion spec
 │   ├── 01-PRD-AND-SCOPE.md
 │   ├── 02-ARCHITECTURE.md
@@ -72,8 +72,8 @@ edge-llm-gateway/
 │   ├── 10-PRODUCTION-COMPLETION-SPEC.md # [M5-M7] Live CI/CD, Kaggle+Modal L4 Distillation, Langfuse/Grafana Spec
 │   └── adr/                             # Architecture Decision Records (ADR-001..006)
 ├── test-vectors/                        # [M1] Shared cross-language canonical SHA-256 vectors
-├── worker/                              # [M1-M7] Edge Hot Path (TypeScript / Cloudflare Workers + [assets])
-│   ├── migrations/                      #   D1 SQLite migrations (0001..0005)
+├── worker/                              # [M1-M10] Edge Hot Path (TypeScript / Cloudflare Workers + [assets])
+│   ├── migrations/                      #   D1 SQLite migrations (0001..0006)
 │   └── src/
 │       ├── index.ts                     #   Entrypoint, fail-closed auth gates, scheduled() cron, SPA asset routing
 │       ├── auth.ts / admin-keys.ts      #   HMAC-SHA256 Virtual Keys & /admin/keys CRUD
@@ -92,9 +92,9 @@ edge-llm-gateway/
 │       ├── admin-cache.ts               #   [M2] POST /admin/cache/purge & chunked Vectorize purge
 │       ├── admin-flywheel.ts            #   [M3] /admin/flywheel/*, /admin/feedback & /admin/models* promotion gate
 │       └── mcp.ts                       #   [M2] Stateless Streamable HTTP JSON-RPC 2.0 POST /mcp
-├── crates/                              # [M1-M7] Rust Workspace (pure rustls, zero openssl-sys)
+├── crates/                              # [M1-M10] Rust Workspace (pure rustls, zero openssl-sys)
 │   ├── gw-core/                         #   [M1] Canonical NFC/JSON hash, VN-safe PII scrub
-│   ├── gw-cli/                          #   [M1-M7] health, key, prompt, experiment, cache, mcp-smoke, burst-test, eval (--stream/--require-provider/--delay-ms/--max-retries), flywheel, model, load-test
+│   ├── gw-cli/                          #   [M1-M10] health, key, prompt, experiment, cache, mcp-smoke, burst-test, eval, flywheel (export/score/auto-judge), model, decide, live-token, load-test
 │   └── gw-local/                        #   [M2] Local native Axum server (SQLite + Ollama/llama-server/mock)
 ├── eval/                                # [M3, M6] Frozen bilingual VN/EN datasets (`dev.jsonl`, `held_out.jsonl`, `baseline.json`, `SHA256SUMS`)
 ├── training/                            # [M3, M6] Python `gw_train` under `training/src/gw_train/` (`common.py`, `_seed_bank.py`, `synth_teacher.py`, `train_qlora_local.py`, `train_modal_bf16_dpo.py`, `quant_benchmark.py`) & `training/kaggle/` (`train_mistral_byo_lora.py`)
@@ -104,7 +104,7 @@ edge-llm-gateway/
 └── .github/workflows/                   # [M4-M5] CI/CD (`ci.yml`, `deploy.yml` with auto:fastest Streaming Eval & Burst Gate)
 ```
 
-### API Endpoints & `gw-cli` Commands (M1–M7)
+### API Endpoints & `gw-cli` Commands (M1–M10)
 
 - **Admin Console SPA (`/` & client routes):** Served từ `ui/dist` qua Cloudflare Wrangler `[assets]` (`not_found_handling: "single-page-application"`, `run_worker_first` cho `/v1`, `/v1/*`, `/mcp`, `/mcp/`, `/sse`, `/sse/`, `/admin`, `/admin/*`, `/health`, `/health/`).
 - **Data Plane (`/v1/*` & `/mcp`, yêu cầu Virtual Key + atomic rate limit):**
@@ -165,7 +165,7 @@ edge-llm-gateway/
 
 ---
 
-## Lộ trình triển khai (Milestones M1–M7)
+## Lộ trình triển khai (Milestones M1–M10)
 
 | Milestone | Trọng tâm | Tiêu chí nghiệm thu chính |
 |---|---|---|

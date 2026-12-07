@@ -2,15 +2,21 @@ import { executeChatPipeline } from "./chat";
 import { loadProviderHealth } from "./circuit-breaker";
 import {
   callGeminiDecision,
+  estimateDecisionCostUsd,
   isGeminiDecisionPrivacyAllowed,
   validateDecisionRequest,
 } from "./decisions";
 import { GatewayError, parseJsonBody } from "./errors";
-import { emitRateLimit429TelemetryWaitUntil } from "./llmops";
+import {
+  STRICT_PRIVACY_PLACEHOLDER,
+  emitRateLimit429TelemetryWaitUntil,
+  truncateChars,
+} from "./llmops";
 import { listActivePrompts, loadPromptBySpec } from "./prompts";
 import { checkAndIncrementRateLimit, estimateInputTokens } from "./ratelimit";
-import { redactSecrets } from "./redact";
+import { redactPiiText, redactSecrets } from "./redact";
 import { validateJsonAgainstSchema } from "./schema-check";
+import { writeTelemetryWaitUntil } from "./telemetry";
 import type {
   AuthContext,
   ChatCompletionRequest,
@@ -723,6 +729,13 @@ async function handleToolDecide(
   auth: AuthContext,
   requestId: string,
 ): Promise<Response> {
+  if (!auth.scopes.includes("decisions") && !auth.scopes.includes("chat")) {
+    throw new GatewayError(
+      403,
+      "scope_forbidden",
+      "API key does not include 'decisions' or 'chat' scope.",
+    );
+  }
   if (!isGeminiDecisionPrivacyAllowed(req, auth, env)) {
     throw new GatewayError(
       403,
@@ -730,6 +743,9 @@ async function handleToolDecide(
       "Gemini Decisions API is blocked under strict data privacy unless GEMINI_DECISION_COMMERCIAL_SAFE is enabled.",
     );
   }
+  const privacyStrict =
+    auth.privacyMode === "strict" ||
+    req.headers.get("x-data-privacy")?.trim().toLowerCase() === "strict";
   const validated = validateDecisionRequest(
     {
       model: args.model,
@@ -752,25 +768,88 @@ async function handleToolDecide(
         errorCode: err.code,
         totalMs: Math.max(0, Date.now() - startedMs),
         createdAtSec: nowSec,
-        privacyStrict: auth.privacyMode === "strict",
-        inputPreview: null,
+        privacyStrict,
+        inputPreview: STRICT_PRIVACY_PLACEHOLDER,
+        inputPreviewPreScrubbed: true,
       });
     }
     throw err;
   }
 
-  const res = await callGeminiDecision(validated, env);
-  const payload = {
-    model: validated.model,
-    answers: res.data.answers ?? {},
-    usage: res.data.usage ?? null,
-    latency_ms: res.latencyMs,
-  };
-  return jsonRpcResult(rpcId, {
-    isError: false,
-    content: [{ type: "text", text: JSON.stringify(payload) }],
-    structuredContent: payload,
-  });
+  try {
+    const res = await callGeminiDecision(validated, env);
+    const totalMs = Math.max(0, Date.now() - startedMs);
+    const estimatedCostUsd = estimateDecisionCostUsd(res.inputTokens);
+    writeTelemetryWaitUntil(ctx, env, auth, {
+      requestId,
+      routeMode: "decisions",
+      provider: "gemini",
+      modelUsed: validated.model,
+      promptRef: null,
+      experimentRef: null,
+      sessionId: null,
+      cacheStatus: "BYPASS",
+      statusCode: 200,
+      errorCode: null,
+      ttftMs: res.latencyMs,
+      totalMs,
+      promptTokens: res.inputTokens,
+      completionTokens: 0,
+      estimatedCostUsd,
+      ok: true,
+      createdAtSec: nowSec,
+      privacyStrict,
+      failedAttempts: [],
+      inputPreview: privacyStrict
+        ? STRICT_PRIVACY_PLACEHOLDER
+        : typeof validated.input === "string"
+          ? redactPiiText(truncateChars(validated.input, 512) ?? "")
+          : null,
+      inputPreviewPreScrubbed: true,
+    });
+    const payload = {
+      model: validated.model,
+      answers: res.data.answers ?? {},
+      usage: res.data.usage ?? null,
+      latency_ms: res.latencyMs,
+    };
+    return jsonRpcResult(rpcId, {
+      isError: false,
+      content: [{ type: "text", text: JSON.stringify(payload) }],
+      structuredContent: payload,
+    });
+  } catch (err) {
+    const status = err instanceof GatewayError ? err.status : 502;
+    const errorCode = err instanceof GatewayError ? err.code : "upstream_error";
+    const retryAfterSec =
+      err instanceof GatewayError ? (err.retryAfterSec ?? null) : null;
+    const shouldRecordFailure =
+      status !== 400 && errorCode !== "provider_unconfigured";
+    writeTelemetryWaitUntil(ctx, env, auth, {
+      requestId,
+      routeMode: "decisions",
+      provider: "gemini",
+      modelUsed: validated.model,
+      promptRef: null,
+      experimentRef: null,
+      sessionId: null,
+      cacheStatus: "BYPASS",
+      statusCode: status,
+      errorCode,
+      ttftMs: null,
+      totalMs: Math.max(0, Date.now() - startedMs),
+      promptTokens: 0,
+      completionTokens: 0,
+      estimatedCostUsd: 0,
+      ok: false,
+      createdAtSec: nowSec,
+      privacyStrict,
+      failedAttempts: shouldRecordFailure
+        ? [{ provider: "gemini", errorCode, retryAfterSec }]
+        : [],
+    });
+    throw err;
+  }
 }
 
 async function handleToolsCall(

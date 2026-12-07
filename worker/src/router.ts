@@ -725,8 +725,9 @@ function scoreProvider(
   let dailyCap = SOFT_DAILY_CAPS[provider];
   if (provider === "paid-overflow" && env?.PAID_OVERFLOW_DAILY_CAP) {
     const parsedCap = Number(env.PAID_OVERFLOW_DAILY_CAP);
-    if (Number.isFinite(parsedCap) && parsedCap > 0) {
-      dailyCap = Math.floor(parsedCap);
+    const floored = Number.isFinite(parsedCap) ? Math.floor(parsedCap) : 0;
+    if (floored >= 1) {
+      dailyCap = floored;
     }
   }
   const quotaRatio = dailyRequests / dailyCap;

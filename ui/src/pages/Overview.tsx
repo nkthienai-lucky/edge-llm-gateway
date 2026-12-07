@@ -22,6 +22,7 @@ const ROUTE_MODES: RouteMode[] = [
   "auto:smart",
   "auto:quota",
   "auto:distilled",
+  "auto:decision",
   "explicit",
 ];
 

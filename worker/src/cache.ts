@@ -741,6 +741,23 @@ export async function storeExactCache(
     return false;
   }
 
+  if (
+    !Array.isArray(parsedResponse.choices) &&
+    isPlainObject(parsedResponse.answers)
+  ) {
+    const promptFeedback = parsedResponse.prompt_feedback;
+    if (
+      isPlainObject(promptFeedback) &&
+      typeof promptFeedback.block_reason === "string" &&
+      promptFeedback.block_reason.trim().length > 0
+    ) {
+      return false;
+    }
+    if (Object.keys(parsedResponse.answers).length === 0) {
+      return false;
+    }
+  }
+
   const schema = extractJsonSchemaFromResponseFormat(entry.responseFormat);
   if (schema !== null) {
     let targetForValidation: unknown = parsedResponse;

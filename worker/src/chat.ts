@@ -17,6 +17,9 @@ import {
 } from "./circuit-breaker";
 import {
   classifyChatForDecisionRouting,
+  estimateDecisionCostUsd,
+  isGeminiDecisionPrivacyAllowed,
+  resolveEffectiveDecisionGuardrailMode,
   type ChatDecisionClassification,
 } from "./decisions";
 import { GatewayError, parseJsonBodyWithLength } from "./errors";
@@ -452,6 +455,9 @@ export async function executeChatPipeline(
       env,
     ) ||
       routingCtx.privacyMode === "strict" ||
+      (shadowCandidateSpec.provider === "paid-overflow" &&
+        auth.tenantPlan !== "pro" &&
+        auth.tenantPlan !== "internal") ||
       (routingCtx.commercialSafe &&
         shadowCandidateSpec.provider === "nvidia-nim") ||
       !isProviderConfigured(shadowCandidateSpec.provider, env, true))
@@ -550,8 +556,11 @@ export async function executeChatPipeline(
 
   let l2QueryVector: number[] | null = null;
   let semanticTopScore: number | null = null;
+  const guardrailBlockMode =
+    routeMode === "auto:decision" &&
+    resolveEffectiveDecisionGuardrailMode(req, env) === "block";
 
-  if (cacheDecision.allowRead) {
+  if (cacheDecision.allowRead && !guardrailBlockMode) {
     const l0Hit = lookupL0Cache(env.DB, exactCacheKey, auth.tenantId, nowSec);
     if (l0Hit) {
       await runRateLimitCheck(effectiveEstTokens);
@@ -792,12 +801,22 @@ export async function executeChatPipeline(
   });
   let telemetrySettled = false;
 
+  let decisionExtraTokens = 0;
+  let decisionExtraCost = 0;
   const scheduleTelemetry = (record: TelemetryRecord) => {
     if (telemetrySettled) {
       return;
     }
     telemetrySettled = true;
-    void writeTelemetryNow(env, auth, record).finally(() => {
+    const enrichedRecord =
+      decisionExtraTokens > 0 || decisionExtraCost > 0
+        ? {
+            ...record,
+            promptTokens: record.promptTokens + decisionExtraTokens,
+            estimatedCostUsd: record.estimatedCostUsd + decisionExtraCost,
+          }
+        : record;
+    void writeTelemetryNow(env, auth, enrichedRecord).finally(() => {
       resolveTelemetryDone();
     });
   };
@@ -808,6 +827,9 @@ export async function executeChatPipeline(
     let effectiveRoutingCtx = routingCtx;
     let decisionInfo: ChatDecisionClassification | null = null;
     if (routingCtx.routeMode === "auto:decision") {
+      if (healthMap === null) {
+        healthMap = await loadProviderHealthRaw(env.DB, nowSec);
+      }
       decisionInfo = await classifyChatForDecisionRouting(
         req,
         effectiveBody,
@@ -816,13 +838,146 @@ export async function executeChatPipeline(
         ctx,
         nowSec,
         Boolean(routingCtx.requiresStructuredOrTools),
+        {
+          allowCacheRead: cacheDecision.allowRead,
+          allowCacheWrite: cacheDecision.allowWrite,
+          healthMap,
+        },
       );
+      decisionExtraTokens = decisionInfo.inputTokens;
+      decisionExtraCost = estimateDecisionCostUsd(decisionExtraTokens);
       if (decisionInfo.injectionBlocked) {
         throw new GatewayError(
           400,
           "guardrail_blocked",
           "Request blocked by Decision guardrail (prompt injection detected).",
         );
+      }
+      if (
+        guardrailBlockMode &&
+        cacheDecision.allowRead &&
+        !decisionInfo.requiresFreshInfo
+      ) {
+        const postL0Hit = lookupL0Cache(
+          env.DB,
+          exactCacheKey,
+          auth.tenantId,
+          nowSec,
+        );
+        if (postL0Hit) {
+          const totalMs = Math.max(0, Date.now() - requestStartMs);
+          scheduleTelemetry({
+            requestId,
+            routeMode,
+            provider: "cache",
+            modelUsed: postL0Hit.payload.modelUsed,
+            promptRef,
+            experimentRef,
+            sessionId,
+            cacheStatus: "HIT-L1",
+            statusCode: 200,
+            errorCode: null,
+            ttftMs: totalMs,
+            totalMs,
+            promptTokens: 0,
+            completionTokens: 0,
+            estimatedCostUsd: 0,
+            ok: true,
+            createdAtSec: nowSec,
+            failedAttempts: [],
+            privacyStrict,
+            buildInputPreview,
+            buildOutputPreview: () =>
+              extractResponsePreviewFromJson(postL0Hit.payload.responseJson),
+            extraDbStatements: [
+              buildRecordCacheHitStatement(env.DB, exactCacheKey, auth.tenantId),
+            ],
+          });
+          return attachExperimentAndPromptHeaders(
+            buildCacheHitResponseFromL0(
+              env.DB,
+              postL0Hit,
+              isStream,
+              "HIT-L1",
+              requestId,
+              routeMode,
+              promptRef,
+              experimentRef,
+              totalMs,
+            ),
+            promptRef,
+            experimentRef,
+            decisionInfo,
+          );
+        }
+
+        const postL1Hit = await lookupExactCache(
+          env,
+          exactCacheKey,
+          auth.tenantId,
+          nowSec,
+          ctx,
+          { deferHitRecord: true, useL0: false },
+        );
+        if (postL1Hit) {
+          const populatedL0 = setL0Cache(env.DB, postL1Hit);
+          const totalMs = Math.max(0, Date.now() - requestStartMs);
+          scheduleTelemetry({
+            requestId,
+            routeMode,
+            provider: "cache",
+            modelUsed: postL1Hit.modelUsed,
+            promptRef,
+            experimentRef,
+            sessionId,
+            cacheStatus: "HIT-L1",
+            statusCode: 200,
+            errorCode: null,
+            ttftMs: totalMs,
+            totalMs,
+            promptTokens: 0,
+            completionTokens: 0,
+            estimatedCostUsd: 0,
+            ok: true,
+            createdAtSec: nowSec,
+            failedAttempts: [],
+            privacyStrict,
+            buildInputPreview,
+            buildOutputPreview: () =>
+              extractResponsePreviewFromJson(postL1Hit.responseJson),
+            extraDbStatements: [
+              buildRecordCacheHitStatement(env.DB, exactCacheKey, auth.tenantId),
+            ],
+          });
+          const hitRes = populatedL0
+            ? buildCacheHitResponseFromL0(
+                env.DB,
+                populatedL0,
+                isStream,
+                "HIT-L1",
+                requestId,
+                routeMode,
+                promptRef,
+                experimentRef,
+                totalMs,
+              )
+            : buildCacheHitResponse(
+                postL1Hit,
+                isStream,
+                "HIT-L1",
+                requestId,
+                routeMode,
+                promptRef,
+                experimentRef,
+                totalMs,
+              );
+          return attachExperimentAndPromptHeaders(
+            hitRes,
+            promptRef,
+            experimentRef,
+            decisionInfo,
+          );
+        }
       }
       effectiveRoutingCtx = {
         ...routingCtx,
@@ -874,7 +1029,7 @@ export async function executeChatPipeline(
       ((canaryCandidateSpec !== null && !pipelineOpts?.canaryOverrideCandidate) ||
         isProviderEligible(
           canaryCandidate.provider,
-          routingCtx,
+          effectiveRoutingCtx,
           effectiveHealthMap,
           env,
           nowSec,
@@ -908,7 +1063,9 @@ export async function executeChatPipeline(
     );
 
     const allowCacheWriteAfterDecision =
-      cacheDecision.allowWrite && !(decisionInfo?.requiresFreshInfo ?? false);
+      cacheDecision.allowWrite &&
+      !(decisionInfo?.requiresFreshInfo ?? false) &&
+      !(decisionInfo?.injectionFlagged ?? false);
 
     const onCacheableCompletion = allowCacheWriteAfterDecision
       ? (info: CacheableCompletionInfo) => {
@@ -1224,20 +1381,36 @@ export async function handleListModels(
     }
   }
 
-  if (isProviderConfigured("gemini", env) && auth.privacyMode !== "strict") {
+  const decisionAndLiveAllowed =
+    isProviderConfigured("gemini", env) &&
+    isGeminiDecisionPrivacyAllowed(req, auth, env) &&
+    (() => {
+      const gemHealth = healthMap.get("gemini");
+      return !(
+        gemHealth &&
+        gemHealth.circuit_state === "OPEN" &&
+        nowSec < gemHealth.cooldown_until
+      );
+    })();
+  if (decisionAndLiveAllowed) {
     const extraGeminiModels = [
       env.GEMINI_DECISION_MODEL?.trim() || "gemini-decision-1",
       env.GEMINI_LIVE_MODEL?.trim() || "gemini-3.8-live",
+      env.GEMINI_LIVE_THINKING_MODEL?.trim() ||
+        "gemini-3.8-live-extended-thinking",
       env.GEMINI_LIVE_TRANSLATE_MODEL?.trim() ||
         "gemini-3.5-live-translate-preview",
+      env.GEMINI_LIVE_TRANSCRIBE_MODEL?.trim() || "gemini-3.5-transcribe-live",
     ];
     for (const gemId of extraGeminiModels) {
-      data.push({
-        id: gemId,
-        object: "model",
-        created: 0,
-        owned_by: "gemini",
-      });
+      if (!data.some((entry) => entry.id === gemId)) {
+        data.push({
+          id: gemId,
+          object: "model",
+          created: 0,
+          owned_by: "gemini",
+        });
+      }
     }
   }
 

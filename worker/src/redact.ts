@@ -7,7 +7,7 @@ const MAX_REDACT_DEPTH = 32;
 export function redactSecrets(text: string): string {
   return text
     .replace(
-      /\bBearer\s+[A-Za-z0-9._~+/=:-]{6,}(?=\s|$|["',;\)\}\]>])/gi,
+      /\bBearer\s+[A-Za-z0-9._~+/=:-]{6,}(?=\s|$|["'\\,;\)\}\]>])/gi,
       "Bearer [REDACTED]",
     )
     .replace(
@@ -20,7 +20,8 @@ export function redactSecrets(text: string): string {
     .replace(/\bAQ\.[A-Za-z0-9._-]{10,}/g, "[REDACTED_KEY]")
     .replace(/\bnvapi-[A-Za-z0-9_-]{8,}/g, "[REDACTED_KEY]")
     .replace(/\bhf_[A-Za-z0-9]{8,}/g, "[REDACTED_KEY]")
-    .replace(/\bcsk-[A-Za-z0-9_-]{8,}/g, "[REDACTED_KEY]");
+    .replace(/\bcsk-[A-Za-z0-9_-]{8,}/g, "[REDACTED_KEY]")
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9._-]{8,}/g, "[REDACTED_JWT]");
 }
 
 /**

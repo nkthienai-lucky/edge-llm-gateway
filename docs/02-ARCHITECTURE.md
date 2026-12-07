@@ -1,6 +1,6 @@
 # 02 — System Architecture
 
-> **Nguyên tắc thiết kế chủ đạo:** Tách biệt tuyệt đối **Edge Hot Path (`<5 ms` CPU, TypeScript)** khỏi **Control Plane / Eval / Load Test (Rust native)** và **Training / Quantization / Heavy GPU Serving (Python / RTX 5060 / Modal)**.
+> **Nguyên tắc thiết kế chủ đạo:** Tách biệt tuyệt đối **Edge Hot Path (`<5 ms` CPU trên light routes / `0` `exceededCpu` dưới tải hỗn hợp, TypeScript)** khỏi **Control Plane / Eval / Load Test (Rust native)** và **Training / Quantization / Heavy GPU Serving (Python / RTX 5060 / Modal)**.
 
 ---
 
@@ -14,7 +14,7 @@ flowchart TB
         UI["Admin Console (React + Vite)"]
     end
 
-    subgraph Edge["Cloudflare Workers Free — gcp:asia-southeast1 (<5 ms CPU)"]
+    subgraph Edge["Cloudflare Workers Free — gcp:asia-southeast1 (<5 ms CPU light / 0 exceededCpu)"]
         Auth["Auth & Atomic Rate Limit\n(HMAC-SHA256 + D1 / Upstash)"]
         Cache["2-Tier Cache\nL1: D1 / Upstash · L2: Vectorize 1024d"]
         Prompt["Prompt Registry & A/B Splitter"]
@@ -26,7 +26,7 @@ flowchart TB
     subgraph Data["Cloudflare Free Persistence"]
         D1[("Cloudflare D1 SQLite\nKeys, Quota, Cache, Rollups, Flywheel")]
         VEC[("Cloudflare Vectorize\nSemantic Cache 1024d Cosine")]
-        Cron["Cron Trigger (0 */6 * * *)\nRetention & Rollup Compaction"]
+        Cron["Cron Trigger (0 */6 * * *)\nRetention & Vectorize/D1 Cleanup"]
     end
 
     subgraph Upstreams["Inference Upstreams ($0/tháng — Standing 12/2026)"]
@@ -88,7 +88,7 @@ sequenceDiagram
             alt L1 HIT
                 W-->>C: 200 OK (X-GW-Cache-Status: HIT-L1, <50 ms)
             else L1 MISS & Semantic Cache ON
-                W->>V: Embed query (qwen3-embedding-0.6b) -> Vectorize topK=1
+                W->>V: Embed query (qwen3-embedding-0.6b) -> Vectorize topK=5
                 alt Cosine >= 0.96
                     W-->>C: 200 OK (X-GW-Cache-Status: HIT-L2)
                 end
@@ -113,9 +113,9 @@ sequenceDiagram
 | Phân hệ | Công nghệ | Trách nhiệm duy nhất | Không được phép làm |
 |---|---|---|---|
 | **Edge Hot Path (`worker/`)** | TypeScript, Cloudflare Workers (`gcp:asia-southeast1`) | Auth, Atomic Rate Limit, L1/L2 Cache, Prompt lookup, Router + Circuit Breaker, SSE pass-through, Stateless MCP, async `waitUntil` telemetry | Không chạy Rust/WASM nặng; không chạy multi-step agent loop dài; không log secret/PII thô |
-| **Control Plane & Eval CLI (`crates/`)** | Rust (`gw-core`, `gw-cli`, `gw-local` dùng `rustls` + `Axum`) | Canonical hashing & PII scrubbing dùng chung spec, Local Axum dev gateway (phản chiếu `/v1/*`, `/mcp`, `/health`, `/admin/*` trên SQLite local dùng cùng DDL D1, trỏ tới Ollama/`llama.cpp` hoặc mock offline), Rust Eval Regression Gate, Burst Load Tester, Flywheel JSONL Exporter, GitOps sync | Không biên dịch lên Workers Free hot path (`workers-rs` vượt 10 ms CPU); không dùng `native-tls` |
+| **Control Plane & Eval CLI (`crates/`)** | Rust (`gw-core`, `gw-cli`, `gw-local` dùng `rustls` + `Axum`) | Canonical hashing & PII scrubbing dùng chung spec, Local Axum dev gateway (phản chiếu `/health`, `/v1/models`, `/v1/chat/completions`, `/mcp`, `/sse`, `/admin/keys*`, `/admin/overview`, `/admin/logs`, `/admin/prompts*`, `/admin/cache/purge` trên SQLite local với migration `0001..0005`, trỏ tới Ollama/`llama.cpp` hoặc `LOCAL_MOCK_UPSTREAM=true`), Rust Eval Regression Gate, Burst Load Tester, Flywheel JSONL Exporter, GitOps sync | Không biên dịch lên Workers Free hot path (`workers-rs` vượt 10 ms CPU); không dùng `native-tls` |
 | **Distillation & Quantization (`training/`)** | Python (`transformers`, `peft`, `trl`, `bitsandbytes`, `unsloth`, `llama.cpp`, `modal`) | QLoRA & BF16 LoRA SFT, DPO/GRPO alignment, `NVFP4`/`GSQ-RCO`/`Dynamic 2.0 GGUF`/`AWQ`/`FP8` quantization, benchmark so sánh với Teacher, upload HF Hub & BYO-LoRA / Modal `vLLM V1 + XGrammar` | Không tự ý promote model lên production nếu chưa qua Rust Eval Gate |
-| **Admin Console (`ui/`)** | React 19 + Vite + TypeScript (gắn qua Wrangler `[assets]` trên cùng Worker với `run_worker_first: ["/v1/*", "/mcp", "/admin/*", "/health"]`, `not_found_handling: "single-page-application"`) | Playground so sánh model song song, xem metrics/TTFT/cache/circuit-breaker, quản lý Prompt & A/B, tạo/thu hồi Virtual API Key, duyệt mẫu Flywheel | Không chứa Admin secret cứng trong bundle; Admin action luôn đòi `ADMIN_TOKEN` nhập phiên |
+| **Admin Console (`ui/`)** | React 19 + Vite + TypeScript (gắn qua Wrangler `[assets]` trên cùng Worker với `run_worker_first: ["/v1", "/v1/*", "/mcp", "/mcp/", "/sse", "/sse/", "/admin", "/admin/*", "/health", "/health/"]`, `not_found_handling: "single-page-application"`) | Playground so sánh model song song, xem metrics/TTFT/cache/circuit-breaker, quản lý Prompt & A/B, tạo/thu hồi Virtual API Key, duyệt mẫu Flywheel | Không chứa Admin secret cứng trong bundle; Admin action luôn đòi `ADMIN_TOKEN` nhập phiên |
 
 ---
 
@@ -131,14 +131,14 @@ Cloudflare Workers Free giới hạn **10 ms CPU thực thi** cho mỗi request 
 | Đọc `provider_health` cache in-isolate (TTL `15s`) + chọn route | `~0.3 ms` | Tránh query lại D1 liên tục trong cùng isolate |
 | Proxy SSE chunks (pass-through parser nhẹ) | `~1.5 – 2.5 ms` | Chỉ trích token cuối (`usage`) khi stream kết thúc |
 | Đóng gói payload D1 / Langfuse / OTLP trong `ctx.waitUntil` | `~0.8 ms` | JSON stringify gọn, cắt ngắn text > 8 KB |
-| **Tổng CPU dự kiến** | **`~3.5 – 4.5 ms`** | **Còn biên an toàn >50% dưới trần `10 ms`** |
+| **Tổng CPU mục tiêu (light routes)** | **`~3.5 – 4.5 ms`** | **`/health` đo thực tế `1 ms`; tải hỗn hợp `/v1/chat/completions` (canonical JSON + D1 + PII scrub + L1/L2) đo thực tế `12–14 ms` median với `0` `exceededCpu` (`Error 1102`)** |
 
 ---
 
 ## 5. Kiến trúc Bảo mật & Quyền riêng tư (Security & Privacy by Design)
 
 1. **Virtual API Key & Constant-Time Verification:**
-   - Key phát hành có dạng `gw_live_<32_chars>`. Server **không bao giờ lưu key gốc** — chỉ lưu `HMAC-SHA256(KEY_PEPPER, raw_key)` kèm `key_prefix` (8 ký tự đầu).
+   - Key phát hành có dạng `gw_live_<32_chars>`. Server **không bao giờ lưu key gốc** — chỉ lưu `HMAC-SHA256(KEY_PEPPER, raw_key)` kèm `key_prefix` (`12` ký tự đầu, gồm `"gw_live_"` + 4 ký tự ngẫu nhiên, vd `gw_live_a1b2`).
    - Mọi so sánh token (`ADMIN_TOKEN`, `gw_live_...`, `INTERNAL_TOKEN`) dùng constant-time comparison trên SHA-256 digest để chống timing side-channel.
    - Fail-closed: nếu `ADMIN_TOKEN` hoặc `KEY_PEPPER` rỗng/chưa cấu hình, toàn bộ route `/admin/*` và `/v1/*` trả `503 Service Misconfigured` thay vì cho qua.
 2. **SSRF Guard cho Custom Endpoints & Redirect Lock:**

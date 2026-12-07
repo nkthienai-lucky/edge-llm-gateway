@@ -112,7 +112,7 @@
     },
     {
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "description": "SLO: Auto-Fastest TTFT P50 < 450 ms, P95 < 1200 ms. Alert: P95 > 2500 ms for 10m.",
+      "description": "SLO: Auto-Fastest TTFT P50 < 450 ms, P95 < 1200 ms. Alert: P95 > 2500 ms for 10m. Note: Grafana Mimir normalizes OTLP gw_ttft_ms (unit: \"ms\") to gw_ttft_ms_milliseconds.",
       "fieldConfig": {
         "defaults": {
           "unit": "ms",
@@ -131,27 +131,27 @@
       "id": 201,
       "targets": [
         {
-          "expr": "max by (gw_provider) (quantile_over_time(0.50, gw_ttft_ms{gw_cache_status=~\"MISS|BYPASS\"}[5m]))",
+          "expr": "max by (gw_provider) (quantile_over_time(0.50, gw_ttft_ms_milliseconds{gw_cache_status=~\"MISS|BYPASS\"}[5m]))",
           "legendFormat": "P50 {{gw_provider}}",
           "refId": "A"
         },
         {
-          "expr": "max by (gw_provider) (quantile_over_time(0.95, gw_ttft_ms{gw_cache_status=~\"MISS|BYPASS\"}[10m]))",
+          "expr": "max by (gw_provider) (quantile_over_time(0.95, gw_ttft_ms_milliseconds{gw_cache_status=~\"MISS|BYPASS\"}[10m]))",
           "legendFormat": "P95 {{gw_provider}} (SLO < 1200ms, Alert > 2500ms)",
           "refId": "B"
         },
         {
-          "expr": "max by (gw_provider) (quantile_over_time(0.99, gw_ttft_ms{gw_cache_status=~\"MISS|BYPASS\"}[10m]))",
+          "expr": "max by (gw_provider) (quantile_over_time(0.99, gw_ttft_ms_milliseconds{gw_cache_status=~\"MISS|BYPASS\"}[10m]))",
           "legendFormat": "P99 {{gw_provider}}",
           "refId": "C"
         }
       ],
-      "title": "TTFT Latency (P50 / P95 / P99) by Provider (gw_ttft_ms)",
+      "title": "TTFT Latency (P50 / P95 / P99) by Provider (gw_ttft_ms_milliseconds)",
       "type": "timeseries"
     },
     {
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "description": "SLO: Cache Hit Latency P95 < 80 ms (Alert > 200 ms). Edge Worker CPU time (Median < 5 ms, Alert P90 >= 8 ms) is tracked via Cloudflare Workers Observability per docs/07 §2.2.",
+      "description": "SLO: Cache Hit Latency P95 < 80 ms (Alert > 200 ms). Grafana Mimir normalizes OTLP gw_ttft_ms (unit: \"ms\") to gw_ttft_ms_milliseconds. Edge Worker CPU time (Median < 5 ms, Alert P90 >= 8 ms) is tracked via Cloudflare Workers Observability per docs/07 §2.2.",
       "fieldConfig": {
         "defaults": {
           "unit": "ms",
@@ -170,12 +170,12 @@
       "id": 202,
       "targets": [
         {
-          "expr": "max by (gw_cache_status) (quantile_over_time(0.95, gw_ttft_ms{gw_cache_status=~\"HIT-L1|HIT-L2\"}[5m]))",
+          "expr": "max by (gw_cache_status) (quantile_over_time(0.95, gw_ttft_ms_milliseconds{gw_cache_status=~\"HIT-L1|HIT-L2\"}[5m]))",
           "legendFormat": "Cache Hit P95 {{gw_cache_status}} (SLO < 80ms)",
           "refId": "A"
         }
       ],
-      "title": "Cache Hit P95 Latency (gw_ttft_ms)",
+      "title": "Cache Hit P95 Latency (gw_ttft_ms_milliseconds)",
       "type": "timeseries"
     },
     {

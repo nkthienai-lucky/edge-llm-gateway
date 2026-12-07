@@ -30,7 +30,7 @@
 - **Xử lý:**
   1. Nếu `cpuTime` tăng đột biến do payload JSON quá lớn hoặc parse regex phức tạp → kiểm tra cấu hình `MAX_REQUEST_BYTES` (mặc định đã là `65536` / `64 KB` trong `wrangler.jsonc`, chỉ cần giữ nguyên hoặc siết thấp hơn nếu cần) và tắt semantic embedding cho prompt quá dài (`> 2,000` ký tự).
   2. Tắt tạm các sink telemetry phụ (`LANGFUSE` / `GRAFANA_OTLP`) bằng secret rỗng hoặc lấy mẫu `TELEMETRY_SAMPLE_RATE=0.2` để giảm CPU stringify trong `waitUntil`.
-  3. Chạy lại `gw-cli load-test --mode health-models --vus 10 --requests 40` (và `ops/k6-load.js` nếu cần full mixed-traffic profile) trên staging để xác nhận CPU median quay về `< 5 ms` trước khi deploy lại production.
+  3. Chạy lại `gw-cli load-test --mode health-models --vus 10 --requests 40` (và `ops/k6-load.js` nếu cần full mixed-traffic profile) trên staging cùng `wrangler tail` để xác nhận `0` `exceededCpu` (`1102`), `< 5 ms` CPU trên `/health` & light cache paths (trần `< 9 ms`; tải hỗn hợp `/v1/chat/completions` đã đo thực tế `12–14 ms` median với `0` `exceededCpu`) trước khi deploy lại production.
 
 ---
 

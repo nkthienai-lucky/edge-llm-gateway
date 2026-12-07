@@ -8,6 +8,7 @@ import {
 import { GatewayError } from "../src/errors";
 import {
   defaultModelForProvider,
+  isProviderEligible,
   resolveRoutingContext,
   selectCandidates,
 } from "../src/router";
@@ -1349,6 +1350,80 @@ describe("Task 4: Smart Router, Precedence Matrix, Filters & Circuit Breaker", (
         expect(jsonTeacherProviders).not.toContain("cf-byo-lora");
         expect(jsonTeacherProviders).not.toContain("workers-ai");
       }
+    });
+
+    it("[I-2] treats response_format.type === 'text' as non-structured and rejects cf-byo-lora / workers-ai canary eligibility on tools/structured requests", () => {
+      const nowSec = 1796300000;
+      const fullEnv = makeEnv({
+        AI: {} as Ai,
+        CF_BYO_LORA_ID: "lora_distilled_v1",
+        CF_WORKERS_AI_CHAT_MODEL: "@cf/meta/llama-3.1-8b-instruct",
+      });
+      const health = makeHealthMap({}, nowSec);
+
+      // response_format: { type: "text" } is non-structured -> workers-ai stays eligible
+      const textRfCtx = resolveRoutingContext(
+        new Request("https://gw.test/v1/chat/completions", { method: "POST" }),
+        makeBody({
+          model: "auto:quota",
+          response_format: { type: "text" },
+        }),
+        makeAuth(),
+        fullEnv,
+      );
+      expect(textRfCtx.requiresStructuredOrTools).toBe(false);
+      expect(textRfCtx.requiresTools).toBe(false);
+      const textQuotaProviders = selectCandidates(
+        textRfCtx,
+        health,
+        fullEnv,
+        nowSec,
+      ).map((c) => c.provider);
+      expect(textQuotaProviders).toContain("workers-ai");
+      expect(
+        isProviderEligible("workers-ai", textRfCtx, health, fullEnv, nowSec, true, true),
+      ).toBe(true);
+
+      // tools request -> cf-byo-lora and workers-ai rejected when forCanary=true, while explicit (forCanary=false) remains allowed
+      const toolsCtx = resolveRoutingContext(
+        new Request("https://gw.test/v1/chat/completions", { method: "POST" }),
+        makeBody({
+          model: "auto:fastest",
+          tools: [{ type: "function", function: { name: "get_weather" } }],
+        }),
+        makeAuth(),
+        fullEnv,
+      );
+      expect(toolsCtx.requiresTools).toBe(true);
+      expect(
+        isProviderEligible("cf-byo-lora", toolsCtx, health, fullEnv, nowSec, true, true),
+      ).toBe(false);
+      expect(
+        isProviderEligible("workers-ai", toolsCtx, health, fullEnv, nowSec, true, true),
+      ).toBe(false);
+      expect(
+        isProviderEligible("cf-byo-lora", toolsCtx, health, fullEnv, nowSec, true, false),
+      ).toBe(true);
+
+      // json_schema request -> cf-byo-lora canary allowed (json_extract), workers-ai canary rejected
+      const jsonCtx = resolveRoutingContext(
+        new Request("https://gw.test/v1/chat/completions", { method: "POST" }),
+        makeBody({
+          model: "auto:fastest",
+          response_format: {
+            type: "json_schema",
+            json_schema: { name: "extract", schema: { type: "object" } },
+          },
+        }),
+        makeAuth(),
+        fullEnv,
+      );
+      expect(
+        isProviderEligible("cf-byo-lora", jsonCtx, health, fullEnv, nowSec, true, true),
+      ).toBe(true);
+      expect(
+        isProviderEligible("workers-ai", jsonCtx, health, fullEnv, nowSec, true, true),
+      ).toBe(false);
     });
   });
 });

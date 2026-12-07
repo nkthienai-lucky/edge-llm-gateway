@@ -100,7 +100,7 @@ Trả danh sách cả **virtual route models** (`auto:fastest`, `auto:smart`, `a
 Tuân thủ đặc tả **MCP Streamable HTTP (stateless JSON-RPC 2.0)** — không yêu cầu Durable Objects hay sticky session, mỗi request có thể chạy ở bất kỳ edge node nào với `<3 ms` CPU.
 
 - **Route `POST /mcp`:** nhận JSON-RPC 2.0 request (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`, `prompts/list`, `prompts/get`).
-- **Route `GET /mcp` / `GET /sse` (legacy):** trả `405 Method Not Allowed` / `410 Gone` hướng dẫn client dùng `POST /mcp` Streamable HTTP.
+- **Route `/mcp` & `/sse` (legacy):** mọi method ngoài `POST` trên `/mcp` trả `405 Method Not Allowed`; `/sse` (mọi HTTP method) trả `410 Gone` hướng dẫn client dùng `POST /mcp` Streamable HTTP; `/mcp/` và `/sse/` (có dấu `/` cuối) trả `404 Not Found`.
 
 ### Danh sách MCP Tools cung cấp sẵn
 

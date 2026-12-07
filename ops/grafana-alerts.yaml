@@ -1,7 +1,7 @@
 # Grafana Unified Alerting provisioning rules for Edge LLM Gateway.
 # Prometheus/Loki metric & label names match worker/src/llmops.ts and ops/grafana-dashboard.json:
-#   Metrics: gw_requests_total, gw_ttft_ms, gw_cache_hits_total,
-#            gw_provider_failovers_total, gw_rate_limit_429_total,
+#   Metrics: gw_requests_total, gw_ttft_ms_milliseconds (Mimir-normalized from OTLP gw_ttft_ms unit: "ms"),
+#            gw_cache_hits_total, gw_provider_failovers_total, gw_rate_limit_429_total,
 #            gw_canary_attempts_total
 #   Labels:  gw_route, gw_provider, gw_cache_status, gw_outcome, http_status_code
 #
@@ -81,7 +81,7 @@ groups:
               to: 0
             datasourceUid: $__env{GRAFANA_PROMETHEUS_UID}
             model:
-              expr: 'max by (gw_provider) (quantile_over_time(0.95, gw_ttft_ms{gw_cache_status="MISS",gw_route="auto:fastest"}[10m]))'
+              expr: 'max by (gw_provider) (quantile_over_time(0.95, gw_ttft_ms_milliseconds{gw_cache_status="MISS",gw_route="auto:fastest"}[10m]))'
               instant: true
               refId: A
           - refId: B
@@ -113,7 +113,7 @@ groups:
         for: 10m
         annotations:
           summary: "Upstream TTFT P95 exceeded 2500ms for 10m (auto:fastest MISS)"
-          runbook: "docs/08-RUNBOOKS-AND-INCIDENTS.md#rb-02-cloudflare-workers-free-chạm-trần-10-ms-cpu-error-1102"
+          runbook: "docs/08-RUNBOOKS-AND-INCIDENTS.md#rb-01-bão-429-too-many-requests--chạm-8000-tpm-từ-groq--gemini--mistral"
         labels:
           severity: warning
           service: edge-llm-gateway
@@ -129,7 +129,7 @@ groups:
               to: 0
             datasourceUid: $__env{GRAFANA_PROMETHEUS_UID}
             model:
-              expr: 'max by (gw_cache_status) (quantile_over_time(0.95, gw_ttft_ms{gw_cache_status=~"HIT-L1|HIT-L2"}[5m]))'
+              expr: 'max by (gw_cache_status) (quantile_over_time(0.95, gw_ttft_ms_milliseconds{gw_cache_status=~"HIT-L1|HIT-L2"}[5m]))'
               instant: true
               refId: A
           - refId: B

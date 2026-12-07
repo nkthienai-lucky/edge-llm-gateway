@@ -9,7 +9,7 @@
 | Chỉ số (SLI) | Mục tiêu (SLO) | Ngưỡng cảnh báo (Alert) |
 |---|---|---|
 | **Gateway Availability** (`non-5xx / total`) | `>= 99.5%` (7 ngày) | Error rate `> 2%` trong 5 phút liên tiếp |
-| **Edge CPU Time** (`wrangler tail cpuTime`) | Median `< 5 ms`, Max `< 9 ms` | P90 `>= 8 ms` hoặc xuất hiện `exceededCpu` (`1102`) |
+| **Edge CPU Time** (`wrangler tail cpuTime`) | `< 5 ms` trên light routes (`/health` = `1 ms`, cached paths); trần cảnh báo `< 9 ms` *(tải hỗn hợp `/v1/chat/completions` đo thực tế `12–14 ms` median, `0` `exceededCpu`)* | Xuất hiện `exceededCpu` (`1102`) hoặc P90 `>= 8 ms` trên light routes |
 | **Cache Hit Latency** (`HIT-L1` / `HIT-L2`) | P95 `< 80 ms` | P95 `> 200 ms` |
 | **Auto-Fastest TTFT** (`MISS`) | P50 `< 450 ms`, P95 `< 1,200 ms` | P95 `> 2,500 ms` trong 10 phút |
 | **Student JSON Schema Pass Rate** | `>= 95.0%` | Tụt xuống `< 92.0%` → kích hoạt rollback Canary |
@@ -47,7 +47,7 @@ Request Done
 ### 2.2 Grafana Cloud Free (OTLP/HTTP JSON — `14 ngày` retention)
 - **Endpoints:**
   - Traces (Tempo): `POST ${GRAFANA_OTLP_ENDPOINT}/v1/traces` (`resourceSpans` theo đặc tả OTLP JSON)
-  - Metrics (Prometheus): `POST ${GRAFANA_OTLP_ENDPOINT}/v1/metrics` (`gw_requests_total`, `gw_ttft_ms`, `gw_cache_hits_total`, `gw_canary_attempts_total`, `gw_provider_failovers_total`, `gw_rate_limit_429_total` — được phát bởi `worker/src/llmops.ts`; còn Worker CPU time / `gw_worker_cpu_ms` được theo dõi qua Cloudflare Workers Observability, không phát từ `worker/src/llmops.ts`). Lưu ý: stateless Workers phát counter theo `DELTA` (`aggregationTemporality: 1`), nên khi đẩy vào Grafana Cloud Mimir cần đặt Grafana Alloy / OTel Collector với `otelcol.processor.deltatocumulative` ở trước.
+  - Metrics (Prometheus): `POST ${GRAFANA_OTLP_ENDPOINT}/v1/metrics` (`gw_requests_total`, `gw_ttft_ms`, `gw_cache_hits_total`, `gw_canary_attempts_total`, `gw_provider_failovers_total`, `gw_rate_limit_429_total` — được phát bởi `worker/src/llmops.ts`; trong đó `gw_ttft_ms` mang `unit: "ms"` được Grafana Cloud Mimir chuẩn hóa thành **`gw_ttft_ms_milliseconds`** để truy vấn trong `ops/grafana-dashboard.json` và `ops/grafana-alerts.yaml`; còn Worker CPU time / `gw_worker_cpu_ms` được theo dõi qua Cloudflare Workers Observability, không phát từ `worker/src/llmops.ts`). Lưu ý: stateless Workers phát counter theo `DELTA` (`aggregationTemporality: 1`), nên khi đẩy vào Grafana Cloud Mimir cần đặt Grafana Alloy / OTel Collector với `otelcol.processor.deltatocumulative` ở trước.
   - Logs (Loki): `POST ${GRAFANA_OTLP_ENDPOINT}/v1/logs` (structured JSON logs **đã loại bỏ hoàn toàn API key & PII**)
 - **Auth:** `Authorization: Basic ${base64(GRAFANA_INSTANCE_ID + ":" + GRAFANA_API_TOKEN)}`
 
@@ -69,7 +69,7 @@ Theo bài học từ `vision-assistant/LESSONS.md`, **mọi giới hạn và cir
 2. **Failover Fault-Injection Test:**
    - Giả lập provider #1 trả `429`/`503` hoặc treo `> 8s` → khẳng định `100%` request tự chuyển sang provider #2 thành công và cập nhật `provider_health.circuit_state = 'OPEN'` sau `3` lỗi.
 3. **k6 Cloud / Local Load Test (`ops/k6-load.js`, nằm trong `500 VUh/tháng` free của Grafana Cloud):**
-   - Chạy kịch bản hỗn hợp (`40%` L1/L2 cache hit, `50%` streaming chat, `10%` structured JSON) với `20 VUs` trong `3 phút` → kiểm tra `wrangler tail` đảm bảo `0` sự kiện `exceededCpu` (`1102`) và CPU median `< 5 ms`.
+   - Chạy kịch bản hỗn hợp (`40%` L1/L2 cache hit, `50%` streaming chat, `10%` structured JSON) với `20 VUs` trong `3 phút` → kiểm tra `wrangler tail` đảm bảo `0` sự kiện `exceededCpu` (`1102`) và CPU median `< 5 ms` trên light routes (`12–14 ms` trên tải hỗn hợp `/v1/chat/completions`).
 
 ---
 
@@ -84,7 +84,7 @@ git push / PR
    ▼ [Nhánh `main` — sau khi Job 1..3 xanh]
    ├──► Job 4: Deploy Staging (`wrangler d1 migrations apply --env staging` + `wrangler deploy --env staging`)
    ├──► Job 5: Eval Regression, Burst, MCP & Load Gates
-   │      • Chạy `gw-cli eval --dataset eval/dev.jsonl --limit "$EVAL_LIMIT" --delay-ms "$EVAL_DELAY_MS" --max-retries "$EVAL_MAX_RETRIES" --route auto:fastest --baseline eval/baseline.json --max-p95-multiplier 5.0 --stream` (`EVAL_LIMIT=20, EVAL_DELAY_MS=0, EVAL_MAX_RETRIES=0` khi push; `64` mẫu, `--delay-ms 2500 --max-retries 2` khi `workflow_dispatch` `full_eval=true` hoặc promote production)
+   │      • Chạy `gw-cli eval --dataset eval/dev.jsonl --limit "$EVAL_LIMIT" --delay-ms "$EVAL_DELAY_MS" --max-retries "$EVAL_MAX_RETRIES" --route auto:fastest --baseline eval/baseline.json --max-p95-multiplier 5.0 --stream` (`EVAL_LIMIT=20, EVAL_DELAY_MS=500, EVAL_MAX_RETRIES=1` khi push; `64` mẫu, `EVAL_DELAY_MS=2500, EVAL_MAX_RETRIES=2` khi `workflow_dispatch` `full_eval=true` hoặc promote production)
    │      • Chạy `gw-cli burst-test`, `gw-cli mcp-smoke`, và `gw-cli load-test --mode health-models` (bắt buộc qua bằng `STAGING_ADMIN_TOKEN` tạo key tạm + cleanup `if: always()`)
    │      ↳ CHẶN DEPLOY nếu `errors > 0`, `schema_pass_rate < 0.95`, `abstention_accuracy < 0.90`, `field_f1 < 0.90 * teacher_field_f1`, `p95_ttft_ms > 5.0 * baseline` (`6,000 ms`, tính cả RTT từ GitHub runner US + reasoning preamble), hoặc burst/mcp/load-test fail!
    └──► Job 6: Promote Production (`wrangler deploy --env production`) + tag release

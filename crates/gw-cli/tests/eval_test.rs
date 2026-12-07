@@ -605,6 +605,7 @@ async fn eval_passes_on_compliant_mock_server_and_writes_metrics() {
     assert_eq!(summary["field_f1"], 1.0);
     assert_eq!(summary["tool_accuracy"], 1.0);
     assert_eq!(summary["abstention_accuracy"], 1.0);
+    assert_eq!(summary["retries"], 0);
     assert_eq!(summary["passed"], true);
 
     let persisted: Value =
@@ -2634,4 +2635,724 @@ async fn eval_max_retries_retries_transient_502_but_never_400_and_validates_boun
         1,
         "400 must not be retried"
     );
+}
+
+fn write_single_ok_eval_dataset(label: &str) -> std::path::PathBuf {
+    let ds_path = temp_path(label, "jsonl");
+    let row = json!({
+        "id": format!("{label}-row-1"),
+        "task_type": "json_extract",
+        "messages": [{"role": "user", "content": "hi"}],
+        "json_schema": {
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"],
+            "additionalProperties": false
+        },
+        "expected_json": {"ok": true},
+        "should_abstain": false
+    });
+    std::fs::write(&ds_path, format!("{row}\n")).unwrap();
+    ds_path
+}
+
+fn make_eval_cfg(
+    dataset: std::path::PathBuf,
+    url: String,
+    stream: bool,
+    require_provider: Option<String>,
+    delay_ms: u64,
+    max_retries: u32,
+) -> EvalConfig {
+    EvalConfig {
+        dataset,
+        limit: Some(1),
+        route: "auto:fastest".to_string(),
+        url,
+        api_key: "gw_live_test_secret_1234567890".to_string(),
+        baseline: None,
+        min_schema_pass: 0.95,
+        max_p95_multiplier: 1.0,
+        max_p95_ms: None,
+        min_f1_ratio: 0.90,
+        stream,
+        require_provider,
+        out_metrics: None,
+        delay_ms,
+        max_retries,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eval_rejects_delay_ms_over_60000_and_max_retries_over_5_with_zero_http_hits() {
+    let ds_path = write_single_ok_eval_dataset("bounds_zero_hits");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let cnt = Arc::clone(&hits_srv);
+            async move {
+                cnt.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base_url = format!("http://{addr}");
+
+    let delay_err = run_eval(&make_eval_cfg(
+        ds_path.clone(),
+        base_url.clone(),
+        false,
+        None,
+        60_001,
+        0,
+    ))
+    .await
+    .expect_err("delay_ms > 60000 must fail");
+    assert!(delay_err.to_string().contains("--delay-ms"));
+
+    let retries_err = run_eval(&make_eval_cfg(
+        ds_path.clone(),
+        base_url.clone(),
+        false,
+        None,
+        0,
+        6,
+    ))
+    .await
+    .expect_err("max_retries > 5 must fail");
+    assert!(retries_err.to_string().contains("--max-retries"));
+
+    let bin = env!("CARGO_BIN_EXE_gw-cli");
+    for args in [
+        vec!["--delay-ms", "60001"],
+        vec!["--max-retries", "6"],
+        vec!["--delay-ms", "-1"],
+        vec!["--max-retries", "-1"],
+    ] {
+        let out = Command::new(bin)
+            .env_remove("PROMOTION_MAX_P95_TTFT_MS")
+            .args([
+                "eval",
+                "--dataset",
+                ds_path.to_str().unwrap(),
+                "--url",
+                &base_url,
+                "--api-key",
+                "gw_live_test_secret_1234567890",
+            ])
+            .args(&args)
+            .output()
+            .expect("spawn gw-cli bounds check");
+        assert!(!out.status.success(), "expected failure for {args:?}");
+    }
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "invalid bounds must hit mock server 0 times"
+    );
+    let _ = std::fs::remove_file(&ds_path);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eval_retries_429_retry_after_503_504_and_transport_disconnects() {
+    use tokio::io::AsyncWriteExt;
+
+    let ds_path = write_single_ok_eval_dataset("transient_retry_matrix");
+
+    // 1. 429 with numeric Retry-After: 1, 503, 504 all retry and pass
+    for (status, retry_after) in [
+        (StatusCode::TOO_MANY_REQUESTS, Some("1")),
+        (StatusCode::TOO_MANY_REQUESTS, Some("0")),
+        (StatusCode::SERVICE_UNAVAILABLE, None),
+        (StatusCode::GATEWAY_TIMEOUT, None),
+    ] {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let cnt = Arc::clone(&hits_srv);
+                async move {
+                    let n = cnt.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        if let Some(ra) = retry_after {
+                            (
+                                status,
+                                [("retry-after", ra)],
+                                axum::Json(json!({"error": "rate_limited"})),
+                            )
+                                .into_response()
+                        } else {
+                            (status, axum::Json(json!({"error": "transient"}))).into_response()
+                        }
+                    } else {
+                        (
+                            StatusCode::OK,
+                            [("x-gw-provider", "groq")],
+                            axum::Json(json!({
+                                "choices": [{"message": {"role": "assistant", "content": "{\"ok\":true}"}}]
+                            })),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let out = run_eval(&make_eval_cfg(
+            ds_path.clone(),
+            format!("http://{addr}"),
+            false,
+            None,
+            0,
+            1,
+        ))
+        .await
+        .expect("transient status retry");
+        assert!(
+            out.success,
+            "status {status} should recover: {}",
+            out.stderr
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let summary: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(summary["retries"], 1);
+        assert_eq!(summary["errors"], 0);
+    }
+
+    // 2. Non-streaming transport body read disconnect (Content-Length mismatch -> resp.text() Err) retries
+    let body_disc_hits = Arc::new(AtomicUsize::new(0));
+    let body_disc_hits_srv = Arc::clone(&body_disc_hits);
+    let body_disc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let body_disc_addr = body_disc_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for attempt in 0..2 {
+            let (mut socket, _) = body_disc_listener.accept().await.unwrap();
+            body_disc_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = read_http_request_body(&mut socket).await;
+            if attempt == 0 {
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 120\r\nConnection: close\r\n\r\n{\"choices\":[",
+                    )
+                    .await;
+                let _ = socket.shutdown().await;
+            } else {
+                let body =
+                    r#"{"choices":[{"message":{"role":"assistant","content":"{\"ok\":true}"}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-GW-Provider: modal-vllm\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let body_disc_out = run_eval(&make_eval_cfg(
+        ds_path.clone(),
+        format!("http://{body_disc_addr}"),
+        false,
+        Some("modal-vllm".to_string()),
+        0,
+        1,
+    ))
+    .await
+    .expect("body disconnect retry");
+    assert!(
+        body_disc_out.success,
+        "body disconnect should retry and pass: {}",
+        body_disc_out.stderr
+    );
+    assert_eq!(body_disc_hits.load(Ordering::SeqCst), 2);
+    let body_disc_summary: Value = serde_json::from_str(&body_disc_out.stdout).unwrap();
+    assert_eq!(body_disc_summary["retries"], 1);
+
+    // 3. Streaming SSE transport read disconnect (chunked encoding truncated mid-chunk -> resp.chunk() Err) retries
+    let sse_disc_hits = Arc::new(AtomicUsize::new(0));
+    let sse_disc_hits_srv = Arc::clone(&sse_disc_hits);
+    let sse_disc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sse_disc_addr = sse_disc_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for attempt in 0..2 {
+            let (mut socket, _) = sse_disc_listener.accept().await.unwrap();
+            sse_disc_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = read_http_request_body(&mut socket).await;
+            if attempt == 0 {
+                // Chunk declares 0x80 bytes but drops after a few bytes -> hyper returns chunk transport error
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n80\r\ndata: {\"choices\":",
+                    )
+                    .await;
+                let _ = socket.shutdown().await;
+            } else {
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-GW-Provider: modal-vllm\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"ok\\\":true}\"}}]}\n\ndata: [DONE]\n\n",
+                    )
+                    .await;
+            }
+        }
+    });
+
+    let sse_disc_out = run_eval(&make_eval_cfg(
+        ds_path.clone(),
+        format!("http://{sse_disc_addr}"),
+        true,
+        Some("modal-vllm".to_string()),
+        0,
+        1,
+    ))
+    .await
+    .expect("SSE chunk disconnect retry");
+    assert!(
+        sse_disc_out.success,
+        "SSE chunk disconnect should retry and pass: {}",
+        sse_disc_out.stderr
+    );
+    assert_eq!(sse_disc_hits.load(Ordering::SeqCst), 2);
+    let sse_disc_summary: Value = serde_json::from_str(&sse_disc_out.stdout).unwrap();
+    assert_eq!(sse_disc_summary["retries"], 1);
+
+    let _ = std::fs::remove_file(&ds_path);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eval_never_retries_401_403_404_422_500_or_302_redirect_and_drains_bounded() {
+    let ds_path = write_single_ok_eval_dataset("non_retryable_statuses");
+
+    for status in [
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    ] {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let cnt = Arc::clone(&hits_srv);
+                async move {
+                    cnt.fetch_add(1, Ordering::SeqCst);
+                    // > 1 KiB body with secret to exercise bounded drain + scrubbing
+                    let big_padding = "x".repeat(4096);
+                    (
+                        status,
+                        format!("error gw_live_test_secret_1234567890 {big_padding}"),
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let out = run_eval(&make_eval_cfg(
+            ds_path.clone(),
+            format!("http://{addr}"),
+            false,
+            None,
+            0,
+            2,
+        ))
+        .await
+        .expect("non-retryable status outcome");
+        assert!(!out.success);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "status {status} must never retry"
+        );
+        let summary: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(summary["retries"], 0);
+        assert_eq!(summary["errors"], 1);
+    }
+
+    // 302 redirect must not be followed and must never retry
+    let redir_hits = Arc::new(AtomicUsize::new(0));
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let redir_hits_srv = Arc::clone(&redir_hits);
+    let target_hits_srv = Arc::clone(&target_hits);
+    let redir_app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(move || {
+                let cnt = Arc::clone(&redir_hits_srv);
+                async move {
+                    cnt.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::FOUND,
+                        [(axum::http::header::LOCATION, "/redirect-target")],
+                    )
+                }
+            }),
+        )
+        .route(
+            "/redirect-target",
+            post(move || {
+                let cnt = Arc::clone(&target_hits_srv);
+                async move {
+                    cnt.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+    let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redir_addr = redir_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(redir_listener, redir_app).await.unwrap() });
+
+    let redir_out = run_eval(&make_eval_cfg(
+        ds_path.clone(),
+        format!("http://{redir_addr}"),
+        false,
+        None,
+        0,
+        2,
+    ))
+    .await
+    .expect("302 outcome");
+    assert!(!redir_out.success);
+    assert_eq!(redir_hits.load(Ordering::SeqCst), 1, "302 must not retry");
+    assert_eq!(
+        target_hits.load(Ordering::SeqCst),
+        0,
+        "302 redirect target must not be followed"
+    );
+
+    // Subprocess check: warning emitted on stderr never leaks raw API key
+    let leak_app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            (
+                StatusCode::UNAUTHORIZED,
+                "rejected key gw_live_test_secret_1234567890 for alice@example.com",
+            )
+        }),
+    );
+    let leak_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let leak_addr = leak_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(leak_listener, leak_app).await.unwrap() });
+
+    let bin = env!("CARGO_BIN_EXE_gw-cli");
+    let sub_out = Command::new(bin)
+        .env_remove("PROMOTION_MAX_P95_TTFT_MS")
+        .args([
+            "eval",
+            "--dataset",
+            ds_path.to_str().unwrap(),
+            "--url",
+            &format!("http://{leak_addr}"),
+            "--api-key",
+            "gw_live_test_secret_1234567890",
+            "--max-retries",
+            "2",
+        ])
+        .output()
+        .expect("spawn gw-cli 401 scrub check");
+    assert!(!sub_out.status.success());
+    let stderr_str = String::from_utf8_lossy(&sub_out.stderr);
+    assert!(!stderr_str.contains("gw_live_test_secret_1234567890"));
+    assert!(!stderr_str.contains("alice@example.com"));
+    assert!(stderr_str.contains("[REDACTED]"));
+
+    let _ = std::fs::remove_file(&ds_path);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eval_never_retries_post_200_protocol_json_schema_or_sse_content_errors() {
+    use tokio::io::AsyncWriteExt;
+
+    let ds_path = write_single_ok_eval_dataset("post_200_no_retry");
+
+    // 1. Non-streaming invalid JSON body
+    let hits_bad_json = Arc::new(AtomicUsize::new(0));
+    let hits_bad_json_srv = Arc::clone(&hits_bad_json);
+    let app_bad_json = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let cnt = Arc::clone(&hits_bad_json_srv);
+            async move {
+                cnt.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::OK, "not-valid-json-at-all")
+            }
+        }),
+    );
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a1 = l1.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l1, app_bad_json).await.unwrap() });
+
+    let o1 = run_eval(&make_eval_cfg(
+        ds_path.clone(),
+        format!("http://{a1}"),
+        false,
+        None,
+        0,
+        2,
+    ))
+    .await
+    .unwrap();
+    assert!(!o1.success);
+    assert_eq!(hits_bad_json.load(Ordering::SeqCst), 1);
+    let s1: Value = serde_json::from_str(&o1.stdout).unwrap();
+    assert_eq!(s1["retries"], 0);
+    assert_eq!(s1["errors"], 1);
+
+    // 2. Non-streaming 200 valid JSON envelope with schema mismatch
+    let hits_bad_schema = Arc::new(AtomicUsize::new(0));
+    let hits_bad_schema_srv = Arc::clone(&hits_bad_schema);
+    let app_bad_schema = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let cnt = Arc::clone(&hits_bad_schema_srv);
+            async move {
+                cnt.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "choices": [{"message": {"role": "assistant", "content": "{\"wrong\":123}"}}]
+                    })),
+                )
+            }
+        }),
+    );
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a2 = l2.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l2, app_bad_schema).await.unwrap() });
+
+    let o2 = run_eval(&make_eval_cfg(
+        ds_path.clone(),
+        format!("http://{a2}"),
+        false,
+        None,
+        0,
+        2,
+    ))
+    .await
+    .unwrap();
+    assert!(!o2.success);
+    assert_eq!(hits_bad_schema.load(Ordering::SeqCst), 1);
+    let s2: Value = serde_json::from_str(&o2.stdout).unwrap();
+    assert_eq!(s2["retries"], 0);
+    assert_eq!(s2["schema_pass_rate"], 0.0);
+
+    // 3. Streaming 200 SSE `event: error` and truncated missing `[DONE]`
+    for raw_sse_body in [
+        b"event: error\ndata: {\"message\":\"upstream failed\"}\n\n".as_slice(),
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"ok\\\":true}\"}}]}\n\n".as_slice(),
+        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\xff\xfe\"}}]}\n\ndata: [DONE]\n\n".as_slice(),
+    ] {
+        let hits_sse = Arc::new(AtomicUsize::new(0));
+        let hits_sse_srv = Arc::clone(&hits_sse);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = raw_sse_body.to_vec();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                hits_sse_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_request_body(&mut socket).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = socket.write_all(&payload).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let out = run_eval(&make_eval_cfg(
+            ds_path.clone(),
+            format!("http://{addr}"),
+            true,
+            None,
+            0,
+            2,
+        ))
+        .await
+        .unwrap();
+        assert!(!out.success);
+        assert_eq!(
+            hits_sse.load(Ordering::SeqCst),
+            1,
+            "post-200 SSE protocol error must never retry"
+        );
+        let summary: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(summary["retries"], 0);
+        assert_eq!(summary["errors"], 1);
+    }
+
+    let _ = std::fs::remove_file(&ds_path);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eval_502_then_200_sse_recovery_tracks_retries_cumulative_wall_ms_and_terminal_provider() {
+    use tokio::io::AsyncWriteExt;
+
+    let ds_path = write_single_ok_eval_dataset("sse_recovery_502");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        for attempt in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = read_http_request_body(&mut socket).await;
+            if attempt == 0 {
+                let body = r#"{"error":"bad gateway"}"#;
+                let resp = format!(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-GW-Provider: groq\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            } else {
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-GW-Provider: modal-vllm\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let _ = socket
+                    .write_all(
+                        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"ok\\\":true}\"}}]}\n\ndata: [DONE]\n\n",
+                    )
+                    .await;
+            }
+        }
+    });
+
+    let out = run_eval(&make_eval_cfg(
+        ds_path.clone(),
+        format!("http://{addr}"),
+        true,
+        Some("modal-vllm".to_string()),
+        0,
+        1,
+    ))
+    .await
+    .expect("502 -> 200 SSE recovery");
+
+    let _ = std::fs::remove_file(&ds_path);
+
+    assert!(out.success, "expected recovery to pass: {}", out.stderr);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    let summary: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(summary["retries"], 1);
+    assert_eq!(summary["errors"], 0);
+    assert_eq!(summary["provider_counts"], json!({ "modal-vllm": 1 }));
+    assert_eq!(summary["provider_mismatches"], 0);
+    let p95_wall = summary["p95_wall_ms"].as_f64().unwrap();
+    let p95_ttft = summary["p95_ttft_ms"].as_f64().unwrap();
+    assert!(
+        p95_wall >= 1950.0,
+        "expected cumulative p95_wall_ms >= 1950.0 (including 2s backoff), got {p95_wall}"
+    );
+    assert!(
+        p95_ttft < 1200.0,
+        "expected terminal attempt p95_ttft_ms < 1200.0, got {p95_ttft}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eval_max_retries_5_succeeds_and_exhaustion_runs_max_retries_plus_one_attempts() {
+    let ds_path = write_single_ok_eval_dataset("retry_5_and_exhaustion");
+
+    // 1. max_retries: 5 is accepted and succeeds after transient 503
+    let hits_5 = Arc::new(AtomicUsize::new(0));
+    let hits_5_srv = Arc::clone(&hits_5);
+    let app_5 = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let cnt = Arc::clone(&hits_5_srv);
+            async move {
+                if cnt.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(json!({"error": "warm-up"})),
+                    )
+                        .into_response()
+                } else {
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "choices": [{"message": {"role": "assistant", "content": "{\"ok\":true}"}}]
+                        })),
+                    )
+                        .into_response()
+                }
+            }
+        }),
+    );
+    let l_5 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a_5 = l_5.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l_5, app_5).await.unwrap() });
+
+    let ok_5 = run_eval(&make_eval_cfg(
+        ds_path.clone(),
+        format!("http://{a_5}"),
+        false,
+        None,
+        0,
+        5,
+    ))
+    .await
+    .expect("max_retries: 5 succeeds");
+    assert!(ok_5.success, "max_retries: 5 failed: {}", ok_5.stderr);
+    assert_eq!(hits_5.load(Ordering::SeqCst), 2);
+    let summary_5: Value = serde_json::from_str(&ok_5.stdout).unwrap();
+    assert_eq!(summary_5["retries"], 1);
+    assert_eq!(summary_5["errors"], 0);
+
+    // 2. Retry exhaustion with max_retries: 2 executes max_retries + 1 (3) requests and fails cleanly
+    let hits_ex = Arc::new(AtomicUsize::new(0));
+    let hits_ex_srv = Arc::clone(&hits_ex);
+    let app_ex = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let cnt = Arc::clone(&hits_ex_srv);
+            async move {
+                cnt.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    axum::Json(json!({"error": "still down"})),
+                )
+            }
+        }),
+    );
+    let l_ex = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a_ex = l_ex.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l_ex, app_ex).await.unwrap() });
+
+    let exhaust_out = run_eval(&make_eval_cfg(
+        ds_path.clone(),
+        format!("http://{a_ex}"),
+        false,
+        None,
+        0,
+        2,
+    ))
+    .await
+    .expect("retry exhaustion returns CommandOutcome");
+    let _ = std::fs::remove_file(&ds_path);
+
+    assert!(!exhaust_out.success);
+    assert_eq!(hits_ex.load(Ordering::SeqCst), 3);
+    let summary_ex: Value = serde_json::from_str(&exhaust_out.stdout).unwrap();
+    assert_eq!(summary_ex["retries"], 2);
+    assert_eq!(summary_ex["errors"], 1);
+    assert_eq!(summary_ex["passed"], false);
 }

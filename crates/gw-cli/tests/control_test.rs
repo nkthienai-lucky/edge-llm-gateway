@@ -1883,3 +1883,126 @@ async fn experiment_rollback_sends_rolled_back_payload_validates_id_and_scrubs_e
     assert!(!redir_out.success);
     assert_eq!(redirect_hits.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn eval_parses_max_retries_and_rejects_negative_and_out_of_range_bounds() {
+    let parsed = Cli::try_parse_from([
+        "gw-cli",
+        "eval",
+        "--dataset",
+        "eval/dev.jsonl",
+        "--url",
+        "http://127.0.0.1:8787",
+        "--api-key",
+        "gw_live_test_12345",
+        "--delay-ms",
+        "2500",
+        "--max-retries",
+        "2",
+    ])
+    .expect("parse eval --delay-ms 2500 --max-retries 2");
+    match parsed.command {
+        Commands::Eval {
+            delay_ms,
+            max_retries,
+            ..
+        } => {
+            assert_eq!(delay_ms, 2500);
+            assert_eq!(max_retries, 2);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    assert!(
+        Cli::try_parse_from([
+            "gw-cli",
+            "eval",
+            "--dataset",
+            "eval/dev.jsonl",
+            "--url",
+            "http://127.0.0.1:8787",
+            "--api-key",
+            "gw_live_test_12345",
+            "--max-retries",
+            "-1",
+        ])
+        .is_err(),
+        "--max-retries -1 must be rejected"
+    );
+
+    assert!(
+        Cli::try_parse_from([
+            "gw-cli",
+            "eval",
+            "--dataset",
+            "eval/dev.jsonl",
+            "--url",
+            "http://127.0.0.1:8787",
+            "--api-key",
+            "gw_live_test_12345",
+            "--delay-ms",
+            "-1",
+        ])
+        .is_err(),
+        "--delay-ms -1 must be rejected"
+    );
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let cnt = Arc::clone(&hits_srv);
+            async move {
+                cnt.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base_url = format!("http://{addr}");
+
+    let bad_delay = Cli::try_parse_from([
+        "gw-cli",
+        "eval",
+        "--dataset",
+        "eval/dev.jsonl",
+        "--url",
+        &base_url,
+        "--api-key",
+        "gw_live_test_12345",
+        "--delay-ms",
+        "60001",
+    ])
+    .expect("parses u64 before run_eval bounds check");
+    let delay_err = execute_command(bad_delay.command)
+        .await
+        .expect_err("--delay-ms 60001 must fail");
+    assert!(delay_err.to_string().contains("--delay-ms"));
+
+    let bad_retries = Cli::try_parse_from([
+        "gw-cli",
+        "eval",
+        "--dataset",
+        "eval/dev.jsonl",
+        "--url",
+        &base_url,
+        "--api-key",
+        "gw_live_test_12345",
+        "--max-retries",
+        "6",
+    ])
+    .expect("parses u32 before run_eval bounds check");
+    let retries_err = execute_command(bad_retries.command)
+        .await
+        .expect_err("--max-retries 6 must fail");
+    assert!(retries_err.to_string().contains("--max-retries"));
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "bounds validation must fail before sending HTTP requests"
+    );
+}

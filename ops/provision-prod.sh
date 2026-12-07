@@ -122,7 +122,7 @@ if [[ "$MODE" == "dry-run" ]]; then
   echo "# 0. Install Worker dependencies and verify Cloudflare auth:"
   echo "(cd \"$WORKER_DIR\" && npm ci && npx --no-install wrangler whoami)"
   echo ""
-  echo "# 1. Create production D1 database and substitute database_id for 'production-placeholder-database-id' in worker/wrangler.jsonc:"
+  echo "# 1. Create production D1 database and update env.production.d1_databases[0].database_id in worker/wrangler.jsonc with your newly created database UUID:"
   echo "npx --no-install wrangler d1 create gw-prod-db --location=apac --update-config=false"
   if [[ "$SKIP_MIGRATIONS" == "false" ]]; then
     echo "npx --no-install wrangler d1 migrations apply DB --remote --env production --force"

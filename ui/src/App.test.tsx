@@ -396,7 +396,7 @@ describe("Edge LLM Gateway Admin Console", () => {
 
     for (const metric of [
       "gw_requests_total",
-      "gw_ttft_ms",
+      "gw_ttft_ms_milliseconds",
       "gw_cache_hits_total",
       "gw_provider_failovers_total",
       "gw_rate_limit_429_total",

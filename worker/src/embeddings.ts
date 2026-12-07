@@ -1,3 +1,4 @@
+import { parseSessionHeader } from "./chat";
 import { GatewayError, parseJsonBody } from "./errors";
 import {
   MAX_PREVIEW_CHARS,
@@ -191,6 +192,7 @@ export async function handleEmbeddings(
   const rawBody = await parseJsonBody<unknown>(req, maxBytes);
   const { texts, requestedModel } = validateEmbeddingsBody(rawBody);
 
+  const sessionId = parseSessionHeader(req);
   const estTokens = estimateInputTokens(texts);
   const startMs = Date.now();
   const nowSec = Math.floor(startMs / 1000);
@@ -207,6 +209,7 @@ export async function handleEmbeddings(
         errorCode: err.code,
         totalMs: Date.now() - startMs,
         createdAtSec: nowSec,
+        sessionId,
         privacyStrict,
         inputPreview: privacyStrict
           ? STRICT_PRIVACY_PLACEHOLDER
@@ -244,6 +247,7 @@ export async function handleEmbeddings(
       modelUsed,
       promptRef: null,
       experimentRef: null,
+      sessionId,
       cacheStatus: "BYPASS",
       statusCode,
       errorCode,
@@ -257,6 +261,7 @@ export async function handleEmbeddings(
       ok,
       createdAtSec: nowSec,
       failedAttempts: [],
+      privacyStrict,
     });
   };
 

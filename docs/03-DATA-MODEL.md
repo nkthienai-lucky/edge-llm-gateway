@@ -87,7 +87,7 @@ CREATE TABLE IF NOT EXISTS exact_cache (
 CREATE INDEX IF NOT EXISTS idx_exact_cache_expires ON exact_cache(expires_at);
 
 CREATE TABLE IF NOT EXISTS provider_health (
-  provider        TEXT PRIMARY KEY,              -- 'groq' | 'gemini' | 'mistral' | 'sambanova' | 'nvidia-nim' | 'openrouter' | 'workers-ai' | 'cf-byo-lora' | 'modal-vllm' | 'cerebras-opt'
+  provider        TEXT PRIMARY KEY,              -- 'groq' | 'gemini' | 'mistral' | 'sambanova' | 'nvidia-nim' | 'openrouter' | 'workers-ai' | 'cf-byo-lora' | 'modal-vllm' | 'cerebras-opt' | 'custom-openai' | 'proxyllm'
   circuit_state   TEXT NOT NULL DEFAULT 'CLOSED',-- 'CLOSED' | 'OPEN' | 'HALF_OPEN'
   ewma_ttft_ms    REAL NOT NULL DEFAULT 500.0,
   consecutive_failures INTEGER NOT NULL DEFAULT 0,
@@ -206,7 +206,13 @@ CREATE TABLE IF NOT EXISTS model_versions (
   status          TEXT NOT NULL DEFAULT 'candidate', -- 'candidate' | 'canary' | 'active' | 'archived'
   created_at      INTEGER NOT NULL
 );
+
+-- 0005_m3_flywheel_registry.sql
+ALTER TABLE model_versions ADD COLUMN abstention_accuracy REAL NOT NULL DEFAULT 0.0;
+ALTER TABLE model_versions ADD COLUMN teacher_field_f1 REAL;
 ```
+
+> **Ghi chú `provider_health`:** Bảng lưu trạng thái Circuit Breaker & quota ngày UTC cho toàn bộ 12 `ProviderId`, bao gồm cả `custom-openai` và `proxyllm` (ngoài nhóm free-tier mặc định).
 
 ---
 
@@ -216,7 +222,7 @@ CREATE TABLE IF NOT EXISTS model_versions (
 - **Embedding Model:** `@cf/qwen/qwen3-embedding-0.6b` trên Cloudflare Workers AI (`1024` dimensions, context tới `32k`, chi phí `~1,075 Neurons / 1M tokens` ≈ `9.3M` tokens/ngày free; fallback `@cf/baai/bge-m3`).
 - **Metric:** `cosine`.
 - **Metadata Indexes (bắt buộc tạo trước khi `upsert`):** `tenant_id` (string), `model_group` (string), `prompt_ref` (string), `schema_hash` (string), `experiment_variant` (string).
-- **Vector ID:** `sc_<tenant_id>_<sha256_prefix_24>` (lưu kèm vào `exact_cache.vector_id` để `POST /admin/cache/purge` có thể gọi `VEC.deleteByIds`).
+- **Vector ID:** `sc_<exact_cache_key_prefix_48>` (48 ký tự hex đầu của `exact_cache_key`, tổng `51` ký tự `<= 64`, lưu kèm vào `exact_cache.vector_id` để `POST /admin/cache/purge` và Cron có thể gọi `VEC.deleteByIds`).
 - **Metadata schema** (nằm gọn dưới giới hạn `10 KiB/vector` của Vectorize):
   ```json
   {
@@ -234,26 +240,24 @@ CREATE TABLE IF NOT EXISTS model_versions (
 
 ---
 
-## 3. Upstash Redis Free Keyspace (Tùy chọn L1 Accelerator)
+## 3. Upstash Redis Free Keyspace (Tùy chọn L1 Cache Accelerator)
 
-Khi biến môi trường `UPSTASH_REDIS_REST_URL` và `UPSTASH_REDIS_REST_TOKEN` được cấu hình:
+Khi biến môi trường `UPSTASH_REDIS_REST_URL` và `UPSTASH_REDIS_REST_TOKEN` được cấu hình, Worker chỉ dùng Upstash làm **bộ tăng tốc L1 Exact Cache** (rate limiting RPM/RPD/TPM luôn chạy nguyên tử trên D1 `rate_limit_windows` để tránh tốn lệnh Upstash):
 
 | Key Pattern | Kiểu dữ liệu | TTL | Mục đích |
 |---|---|---|---|
-| `gw:l1:<sha256>` | JSON string (<= 32 KB) | `3600s` | L1 Exact Cache đọc/ghi qua Upstash REST pipeline |
-| `gw:rl:rpm:<key_id>:<epoch_min>` | Integer (`INCR` + `EXPIRE`) | `90s` | Rate limit RPM không tốn row write của D1 |
-| `gw:rl:rpd:<key_id>:<yyyymmdd>` | Integer (`INCR` + `EXPIRE`) | `90000s` | Rate limit RPD theo ngày UTC |
+| `gw:l1:<sha256>` | JSON string (`<= 32 KB`) | `3600s` | L1 Exact Cache đọc/ghi qua Upstash REST pipeline (`UPSTASH_TIMEOUT_MS = 800 ms`) |
 
-> **Giới hạn an toàn:** Upstash Free giới hạn `500,000` lệnh/tháng (~`16,000` lệnh/ngày). Để không cạn quota sớm, chỉ bật Upstash cho đường L1/Rate-limit khi cần tối ưu tốc độ tối đa, hoặc bật cờ `UPSTASH_CACHE_ONLY=true` (chỉ cache L1, giữ rate limit ở D1 vì D1 cho phép `100,000` writes/ngày).
+> **Giới hạn an toàn:** Upstash Free giới hạn `500,000` lệnh/tháng (~`16,000` lệnh/ngày). Vì rate limit đã chạy trực tiếp trên D1 (`100,000` writes/ngày), Upstash chỉ phục vụ đường đọc/ghi/xóa L1 cache `gw:l1:<sha256>`.
 
 ---
 
 ## 4. Chính sách Dọn dẹp & Giữ dung lượng (6-Hour Cron Retention)
 
-Cron trigger `0 */6 * * *` chạy định kỳ 4 lần/ngày trên Worker nhằm giữ D1 luôn dưới trần `500 MB` và `100k writes/ngày`:
+Bảng `hourly_rollups` được ghi **tức thời (eagerly) trên mỗi request** qua `ctx.waitUntil` (`worker/src/telemetry.ts`), **không** phải đợi Cron tổng hợp. Cron trigger `0 */6 * * *` (`scheduled()` trong `worker/src/index.ts`) chạy định kỳ 4 lần/ngày để dọn dữ liệu quá hạn giữ D1 dưới trần `500 MB` và đồng bộ Vectorize:
 
-1. Xóa `rate_limit_windows` có `expires_at < now`.
-2. Xóa `exact_cache` hết hạn (`expires_at < now`); nếu tổng số dòng > `50,000`, xóa bớt theo LRU (`hit_count ASC, created_at ASC`).
-3. Tổng hợp `request_logs` cũ hơn `7 ngày` vào `hourly_rollups` rồi xóa chi tiết cũ (giữ dữ liệu dashboard dài hạn mà D1 vẫn siêu nhẹ).
-4. Đặt lại `daily_requests = 0, daily_tokens = 0` trong `provider_health` khi sang ngày UTC mới (`quota_day != today`).
-5. Giữ `flywheel_samples` tối đa `20,000` bản ghi chưa xuất (`split = 'unassigned'`); ưu tiên xóa các bản ghi lỗi/điểm thấp cũ hơn `14 ngày`.
+1. Xóa vector hết hạn trên Vectorize (`expires_at < now`, `LIMIT 5000`) và các dòng vượt ngưỡng `50,000` của `exact_cache` theo LRU (`hit_count ASC, created_at ASC`, `LIMIT 5000`) bằng `VEC.deleteByIds` **trước**, rồi xóa các dòng `exact_cache` tương ứng khỏi D1 (tránh Vectorize giữ ID mồ côi).
+2. Xóa `rate_limit_windows` hết hạn (`expires_at < now`, `LIMIT 5000`).
+3. Xóa trực tiếp `request_logs` cũ hơn `7 ngày` (`created_at < now - 7d`, `LIMIT 5000`) mà không cần compaction sang `hourly_rollups` (vì rollup đã được cập nhật theo từng request).
+4. Đặt lại `daily_requests = 0, daily_tokens = 0` trong `provider_health` khi sang ngày UTC mới (`quota_day < todayUtc`).
+5. Dọn `flywheel_samples` chưa xuất (`split = 'unassigned'`): xóa các mẫu lỗi/điểm thấp (`schema_valid = 0 OR judge_score < 0.85`) cũ hơn `14 ngày` (`LIMIT 5000`) và giữ tối đa `20,000` bản ghi `unassigned` cũ nhất.

@@ -7,7 +7,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearHealthCacheForTest } from "../src/circuit-breaker";
 import { GatewayError } from "../src/errors";
 import worker from "../src/index";
-import { buildUpstreamRequest, invokeWorkersAi, validateOutboundUrl } from "../src/providers";
+import {
+  buildUpstreamRequest,
+  invokeWorkersAi,
+  isStrictJsonSchemaCompatible,
+  validateOutboundUrl,
+} from "../src/providers";
 import { MAX_SSE_BUFFER_BYTES, executeWithFailover } from "../src/stream";
 import type { ChatCompletionRequest, Env, ProviderCandidate } from "../src/types";
 
@@ -317,6 +322,161 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
         response_format: { json_schema: { strict: boolean } };
       };
       expect(groqStrictSent.response_format.json_schema.strict).toBe(true);
+    });
+
+    it("[I-1] hardens isStrictJsonSchemaCompatible against boolean subschemas, bad object/required shapes, and unsupported keywords, and downgrades Groq tools[].function.strict without mutating body.tools", () => {
+      // Incompatible schemas rejected
+      expect(isStrictJsonSchemaCompatible(true)).toBe(false);
+      expect(isStrictJsonSchemaCompatible(false)).toBe(false);
+      expect(isStrictJsonSchemaCompatible(null)).toBe(false);
+      expect(isStrictJsonSchemaCompatible({ type: "array", items: false })).toBe(false);
+      expect(
+        isStrictJsonSchemaCompatible({
+          type: "object",
+          properties: { x: true },
+          required: ["x"],
+          additionalProperties: false,
+        }),
+      ).toBe(false);
+      expect(isStrictJsonSchemaCompatible({ type: "object" })).toBe(false);
+      expect(
+        isStrictJsonSchemaCompatible({
+          type: "object",
+          properties: { a: { type: "string" } },
+          required: ["a"],
+          additionalProperties: { type: "string" },
+        }),
+      ).toBe(false);
+      expect(
+        isStrictJsonSchemaCompatible({
+          type: "object",
+          properties: "not-an-object",
+          additionalProperties: false,
+        }),
+      ).toBe(false);
+      expect(
+        isStrictJsonSchemaCompatible({
+          type: "object",
+          properties: { a: { type: "string" } },
+          required: ["a", "missing_in_props"],
+          additionalProperties: false,
+        }),
+      ).toBe(false);
+      expect(
+        isStrictJsonSchemaCompatible({
+          type: "object",
+          properties: { a: { type: "string" } },
+          required: [123],
+          additionalProperties: false,
+        }),
+      ).toBe(false);
+      expect(
+        isStrictJsonSchemaCompatible({
+          type: "object",
+          properties: { a: { type: "string" } },
+          required: ["a"],
+          additionalProperties: false,
+          patternProperties: { "^x-": { type: "string" } },
+        }),
+      ).toBe(false);
+      expect(
+        isStrictJsonSchemaCompatible({
+          type: "object",
+          properties: { a: { type: "string" } },
+          required: ["a"],
+          additionalProperties: false,
+          unevaluatedProperties: false,
+        }),
+      ).toBe(false);
+      expect(
+        isStrictJsonSchemaCompatible({
+          type: "object",
+          properties: { a: { type: "string" } },
+          required: ["a"],
+          additionalProperties: false,
+          $defs: {
+            Sub: {
+              type: "object",
+              properties: { b: { type: "number" } },
+            },
+          },
+        }),
+      ).toBe(false);
+
+      // Cyclic valid schema terminates cleanly via seen Set
+      const cyclic: Record<string, unknown> = {
+        type: "object",
+        additionalProperties: false,
+        required: ["next"],
+      };
+      cyclic.properties = { next: cyclic };
+      expect(isStrictJsonSchemaCompatible(cyclic)).toBe(true);
+
+      // Groq tools[].function.strict downgrade without mutating caller body.tools
+      const toolsBody: ChatCompletionRequest = {
+        model: "auto:fastest",
+        messages: [{ role: "user", content: "call tools" }],
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "search_orders",
+              strict: true,
+              parameters: {
+                type: "object",
+                properties: {
+                  query: { type: "string" },
+                  limit: { type: "integer" },
+                },
+                required: ["query"],
+                additionalProperties: false,
+              },
+            },
+          },
+          {
+            type: "function",
+            function: {
+              name: "ping_health",
+              strict: true,
+              parameters: {
+                type: "object",
+                properties: {
+                  target: { type: "string" },
+                },
+                required: ["target"],
+                additionalProperties: false,
+              },
+            },
+          },
+        ],
+      };
+
+      const groqToolReq = buildUpstreamRequest(
+        { provider: "groq", model: "openai/gpt-oss-20b", score: 0.3 },
+        toolsBody,
+        { ...env, ...TEST_ENV_OVERRIDES },
+      );
+      const groqToolSent = JSON.parse(String(groqToolReq.init.body)) as {
+        tools: Array<{ function: { name: string; strict: boolean } }>;
+      };
+      expect(groqToolSent.tools[0].function.strict).toBe(false);
+      expect(groqToolSent.tools[1].function.strict).toBe(true);
+      // Caller input remains unmutated
+      expect(
+        (toolsBody.tools![0] as { function: { strict: boolean } }).function
+          .strict,
+      ).toBe(true);
+
+      // Non-Groq keeps tools[].function.strict: true untouched
+      const geminiToolReq = buildUpstreamRequest(
+        { provider: "gemini", model: "gemini-2.5-flash", score: 0.4 },
+        toolsBody,
+        { ...env, ...TEST_ENV_OVERRIDES },
+      );
+      const geminiToolSent = JSON.parse(String(geminiToolReq.init.body)) as {
+        tools: Array<{ function: { strict: boolean } }>;
+      };
+      expect(geminiToolSent.tools[0].function.strict).toBe(true);
     });
   });
 

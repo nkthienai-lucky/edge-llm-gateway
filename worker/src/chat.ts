@@ -351,6 +351,7 @@ export async function executeChatPipeline(
         env,
         nowSec,
         true,
+        true,
       )
     ) {
       canaryCandidateSpec = null;
@@ -592,13 +593,14 @@ export async function executeChatPipeline(
     let hasCanaryCandidate = false;
     if (
       canaryCandidate &&
-      (canaryCandidateSpec !== null ||
+      ((canaryCandidateSpec !== null && !pipelineOpts?.canaryOverrideCandidate) ||
         isProviderEligible(
           canaryCandidate.provider,
           routingCtx,
           effectiveHealthMap,
           env,
           nowSec,
+          true,
           true,
         ))
     ) {

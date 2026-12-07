@@ -450,6 +450,13 @@ export function resolveRoutingContext(
   const requiresTools = Boolean(
     Array.isArray(body.tools) && body.tools.length > 0,
   );
+  const rf = body.response_format;
+  const requiresStructured =
+    rf !== undefined &&
+    rf !== null &&
+    (typeof (rf as { type?: unknown }).type === "string"
+      ? (rf as { type: string }).type !== "text"
+      : Boolean(rf));
 
   return {
     routeMode,
@@ -459,7 +466,7 @@ export function resolveRoutingContext(
     privacyMode,
     commercialSafe,
     estInputTokens: estimateInputTokens(body),
-    requiresStructuredOrTools: Boolean(body.response_format || requiresTools),
+    requiresStructuredOrTools: Boolean(requiresStructured || requiresTools),
     requiresTools,
   };
 }
@@ -553,6 +560,7 @@ export function isProviderEligible(
   env: Env,
   nowSec: number,
   hasExplicitModel = false,
+  forCanary = false,
 ): boolean {
   if (!isProviderConfigured(provider, env, hasExplicitModel)) {
     return false;
@@ -563,7 +571,14 @@ export function isProviderEligible(
   if (ctx.commercialSafe && provider === "nvidia-nim") {
     return false;
   }
-  if (!hasExplicitModel && ctx.requiresStructuredOrTools && provider === "workers-ai") {
+  if (
+    (!hasExplicitModel || forCanary) &&
+    ctx.requiresStructuredOrTools &&
+    provider === "workers-ai"
+  ) {
+    return false;
+  }
+  if (forCanary && provider === "cf-byo-lora" && ctx.requiresTools) {
     return false;
   }
   if (

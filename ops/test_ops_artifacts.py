@@ -94,7 +94,7 @@ class TestGrafanaDashboard(unittest.TestCase):
         )
         for metric in (
             "gw_requests_total",
-            "gw_ttft_ms",
+            "gw_ttft_ms_milliseconds",
             "gw_cache_hits_total",
             "gw_provider_failovers_total",
             "gw_rate_limit_429_total",
@@ -210,7 +210,7 @@ class TestGrafanaAlerts(unittest.TestCase):
         all_exprs = "\n".join(exprs)
         for metric in (
             "gw_requests_total",
-            "gw_ttft_ms",
+            "gw_ttft_ms_milliseconds",
             "gw_canary_attempts_total",
             "gw_provider_failovers_total",
             "gw_rate_limit_429_total",
@@ -319,7 +319,7 @@ class TestShellScripts(unittest.TestCase):
         out = proc.stdout
         for expected in (
             "gw-prod-db",
-            "production-placeholder-database-id",
+            "env.production.d1_databases[0].database_id",
             "--location=apac --update-config=false",
             "npx --no-install wrangler d1 migrations apply DB --remote --env production --force",
             "gw-semantic-cache",

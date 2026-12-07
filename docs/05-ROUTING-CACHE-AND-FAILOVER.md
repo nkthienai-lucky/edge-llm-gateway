@@ -64,7 +64,7 @@ Trong đó:
 
 Theo bài học thực tế về SSE (`knowledge-assistant/LESSONS.md`):
 
-1. **Shared First-Byte Timer (`TTFT_TIMEOUT_MS = 8,000 ms` cho Teacher, `15,000 ms` cho Modal vLLM):**
+1. **Shared First-Byte Timer (`TTFT_TIMEOUT_MS = 8,000 ms` cho Teacher; nâng lên tối thiểu `15,000 ms` khi `candidates[0].provider === "modal-vllm"`):**
    - Dùng **1 `AbortController` chung** từ lúc bắt đầu `fetch()` cho đến khi đọc được **token/chunk đầu tiên** (không reset timer giữa bước nhận HTTP header và bước đọc byte đầu tiên, tránh nhân đôi thời gian chờ).
    - Nếu vượt `TTFT_TIMEOUT_MS` hoặc upstream trả HTTP `401`/`402`/`403`/`408`/`429`/`>= 500` **trước khi gửi byte nào về client** → hủy request cũ và **failover ngay lập tức** sang candidate #2 trong cùng request (tối đa `2` lần thử chuyển mạch để bảo toàn trần subrequest).
 2. **Per-Chunk Idle Read Timer (`IDLE_CHUNK_TIMEOUT_MS = 10,000 ms`):**

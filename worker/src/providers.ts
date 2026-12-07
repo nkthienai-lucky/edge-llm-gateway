@@ -262,33 +262,74 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const STRICT_INCOMPATIBLE_KEYWORDS = [
+  "patternProperties",
+  "dependentSchemas",
+  "dependencies",
+  "if",
+  "then",
+  "else",
+  "unevaluatedProperties",
+] as const;
+
 /**
- * OpenAI/Groq `json_schema` strict mode rejects object schemas where
- * `additionalProperties !== false` or any key in `properties` is omitted from
- * `required` (e.g. optional nullable abstention fields).
+ * OpenAI/Groq `json_schema` strict mode rejects non-object schema nodes,
+ * object schemas where `additionalProperties !== false`, object schemas where
+ * `properties` / `required` do not match 1:1, or unsupported dynamic keywords.
  */
 export function isStrictJsonSchemaCompatible(
   node: unknown,
   seen = new Set<unknown>(),
 ): boolean {
   if (!isPlainObject(node)) {
-    return true;
+    return false;
   }
   if (seen.has(node)) {
     return true;
   }
   seen.add(node);
 
-  if (isPlainObject(node.properties)) {
-    if (node.additionalProperties !== false) {
+  for (const badKey of STRICT_INCOMPATIBLE_KEYWORDS) {
+    if (node[badKey] !== undefined) {
       return false;
     }
+  }
+
+  if (node.properties !== undefined && !isPlainObject(node.properties)) {
+    return false;
+  }
+
+  const isObjectSchemaNode =
+    isPlainObject(node.properties) ||
+    node.type === "object" ||
+    (Array.isArray(node.type) && node.type.includes("object")) ||
+    node.additionalProperties !== undefined;
+
+  if (isObjectSchemaNode && node.additionalProperties !== false) {
+    return false;
+  }
+
+  const props = isPlainObject(node.properties) ? node.properties : null;
+  if (node.required !== undefined) {
+    if (!Array.isArray(node.required)) {
+      return false;
+    }
+    for (const item of node.required) {
+      if (
+        typeof item !== "string" ||
+        props === null ||
+        !Object.hasOwn(props, item)
+      ) {
+        return false;
+      }
+    }
+  }
+
+  if (props !== null) {
     const requiredSet = Array.isArray(node.required)
-      ? new Set(
-          node.required.filter((item): item is string => typeof item === "string"),
-        )
+      ? new Set(node.required as string[])
       : new Set<string>();
-    for (const [key, propSchema] of Object.entries(node.properties)) {
+    for (const [key, propSchema] of Object.entries(props)) {
       if (!requiredSet.has(key)) {
         return false;
       }
@@ -298,37 +339,48 @@ export function isStrictJsonSchemaCompatible(
     }
   }
 
-  for (const key of ["items", "additionalProperties", "not"] as const) {
+  for (const key of ["items", "not"] as const) {
     const child = node[key];
+    if (child === undefined) {
+      continue;
+    }
     if (Array.isArray(child)) {
       for (const item of child) {
         if (!isStrictJsonSchemaCompatible(item, seen)) {
           return false;
         }
       }
-    } else if (isPlainObject(child) && !isStrictJsonSchemaCompatible(child, seen)) {
+    } else if (!isStrictJsonSchemaCompatible(child, seen)) {
       return false;
     }
   }
 
   for (const listKey of ["prefixItems", "anyOf", "oneOf", "allOf"] as const) {
     const list = node[listKey];
-    if (Array.isArray(list)) {
-      for (const item of list) {
-        if (!isStrictJsonSchemaCompatible(item, seen)) {
-          return false;
-        }
+    if (list === undefined) {
+      continue;
+    }
+    if (!Array.isArray(list)) {
+      return false;
+    }
+    for (const item of list) {
+      if (!isStrictJsonSchemaCompatible(item, seen)) {
+        return false;
       }
     }
   }
 
   for (const defsKey of ["$defs", "definitions"] as const) {
     const defs = node[defsKey];
-    if (isPlainObject(defs)) {
-      for (const defSchema of Object.values(defs)) {
-        if (!isStrictJsonSchemaCompatible(defSchema, seen)) {
-          return false;
-        }
+    if (defs === undefined) {
+      continue;
+    }
+    if (!isPlainObject(defs)) {
+      return false;
+    }
+    for (const defSchema of Object.values(defs)) {
+      if (!isStrictJsonSchemaCompatible(defSchema, seen)) {
+        return false;
       }
     }
   }
@@ -365,6 +417,32 @@ function sanitizeUpstreamBody(
           },
         };
       }
+    }
+  }
+  if (provider === "groq" && Array.isArray(payload.tools)) {
+    let changed = false;
+    const clonedTools = payload.tools.map((tool) => {
+      if (isPlainObject(tool) && isPlainObject(tool.function)) {
+        const fn = tool.function;
+        if (
+          fn.strict === true &&
+          fn.parameters !== undefined &&
+          !isStrictJsonSchemaCompatible(fn.parameters)
+        ) {
+          changed = true;
+          return {
+            ...tool,
+            function: {
+              ...fn,
+              strict: false,
+            },
+          };
+        }
+      }
+      return tool;
+    });
+    if (changed) {
+      payload.tools = clonedTools;
     }
   }
   if (body.stream === true && body.stream_options === undefined) {

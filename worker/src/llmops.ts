@@ -1,5 +1,5 @@
 import { validateOutboundUrl } from "./providers";
-import { redactPiiText, redactSecrets } from "./redact";
+import { redactPiiJsonValue, redactPiiText, redactSecrets } from "./redact";
 import type { TelemetryRecord } from "./telemetry";
 import type { AuthContext, ChatMessage, Env } from "./types";
 
@@ -28,6 +28,12 @@ function toBasicAuth(user: string, secret: string): string {
     binary += String.fromCharCode(byte);
   }
   return `Basic ${btoa(binary)}`;
+}
+
+function toNonNegativeIntString(value: number, fallback = 0): string {
+  return Number.isFinite(value)
+    ? String(Math.max(0, Math.round(value)))
+    : String(fallback);
 }
 
 export function truncateChars(text: string, maxChars: number): string {
@@ -62,7 +68,7 @@ export function buildMessagesPreview(
     }
     let piece: string;
     try {
-      piece = JSON.stringify(boundedMsg);
+      piece = JSON.stringify(redactPiiJsonValue(boundedMsg));
     } catch {
       continue;
     }
@@ -95,7 +101,10 @@ export function extractResponsePreview(
   }
   if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
     try {
-      return truncateChars(JSON.stringify(message.tool_calls), maxChars);
+      return truncateChars(
+        JSON.stringify(redactPiiJsonValue(message.tool_calls)),
+        maxChars,
+      );
     } catch {
       return null;
     }
@@ -173,13 +182,17 @@ function sanitizeTelemetryIdentifier(
 
 function resolveValidatedUrl(rawUrl: string): string | null {
   try {
-    return validateOutboundUrl(rawUrl).toString();
+    const url = validateOutboundUrl(rawUrl);
+    if (url.search !== "" || url.hash !== "") {
+      return null;
+    }
+    return url.toString();
   } catch {
     return null;
   }
 }
 
-async function postJsonExport(
+export async function postJsonExport(
   validatedUrl: string,
   authHeader: string,
   bodyJson: string,
@@ -191,13 +204,12 @@ async function postJsonExport(
   }, EXPORT_TIMEOUT_MS);
 
   try {
+    const headers = new Headers(extraHeaders);
+    headers.set("Authorization", authHeader);
+    headers.set("Content-Type", "application/json");
     const res = await fetch(validatedUrl, {
       method: "POST",
-      headers: {
-        ...extraHeaders,
-        Authorization: authHeader,
-        "Content-Type": "application/json",
-      },
+      headers,
       body: bodyJson,
       redirect: "error",
       signal: controller.signal,
@@ -267,6 +279,9 @@ function getLangfuseConfig(env: Env): {
   const baseUrl = (
     nonEmptyEnv(env.LANGFUSE_BASE_URL) ?? DEFAULT_LANGFUSE_BASE_URL
   ).replace(/\/+$/, "");
+  if (!resolveValidatedUrl(baseUrl)) {
+    return null;
+  }
   const otelTracesUrl = resolveValidatedUrl(`${baseUrl}/api/public/otel/v1/traces`);
   const scoresUrl = resolveValidatedUrl(`${baseUrl}/api/public/scores`);
   if (!otelTracesUrl || !scoresUrl) {
@@ -277,7 +292,10 @@ function getLangfuseConfig(env: Env): {
     otelTracesUrl,
     scoresUrl,
     authHeader: toBasicAuth(pub, sec),
-    environment: nonEmptyEnv(env.ENVIRONMENT) ?? "production",
+    environment: truncateChars(
+      redactSecrets(nonEmptyEnv(env.ENVIRONMENT) ?? "production"),
+      256,
+    ),
   };
 }
 
@@ -294,7 +312,7 @@ type OtlpAttribute = {
   value: { stringValue: string } | { intValue: string };
 };
 
-function serializeLangfuseOtelWithinLimit(
+export function serializeLangfuseOtelWithinLimit(
   span: Record<string, unknown>,
   attributes: OtlpAttribute[],
 ): string {
@@ -314,7 +332,7 @@ function serializeLangfuseOtelWithinLimit(
     });
 
   const serialized = buildJson(attributes);
-  if (TEXT_ENCODER.encode(serialized).byteLength < MAX_LANGFUSE_BATCH_BYTES) {
+  if (TEXT_ENCODER.encode(serialized).byteLength <= MAX_LANGFUSE_BATCH_BYTES) {
     return serialized;
   }
 
@@ -331,7 +349,19 @@ function serializeLangfuseOtelWithinLimit(
     }
     return attr;
   });
-  return buildJson(trimmedAttrs);
+  const trimmedSerialized = buildJson(trimmedAttrs);
+  if (
+    TEXT_ENCODER.encode(trimmedSerialized).byteLength <= MAX_LANGFUSE_BATCH_BYTES
+  ) {
+    return trimmedSerialized;
+  }
+
+  const withoutPreviewAttrs = trimmedAttrs.filter(
+    (attr) =>
+      attr.key !== "langfuse.observation.input" &&
+      attr.key !== "langfuse.observation.output",
+  );
+  return buildJson(withoutPreviewAttrs);
 }
 
 async function exportLangfuseTelemetry(
@@ -358,6 +388,14 @@ async function exportLangfuseTelemetry(
   const safeModel =
     sanitizeTelemetryIdentifier(record.modelUsed, isStrict) ?? "none";
   const safeSessionId = sanitizeTelemetryIdentifier(record.sessionId, isStrict);
+  const safeTenantId = truncateChars(redactSecrets(auth.tenantId), 256);
+  const safeEnvironment = truncateChars(redactSecrets(cfg.environment), 256);
+  const safeRequestId = truncateChars(redactSecrets(record.requestId), 256);
+  const safeExperimentRef = record.experimentRef
+    ? isStrict
+      ? STRICT_PRIVACY_PLACEHOLDER
+      : truncateChars(redactSecrets(record.experimentRef), 256)
+    : null;
   const sanitizedInput = sanitizePreview(record.inputPreview, isStrict);
   const sanitizedOutput = sanitizePreview(record.outputPreview, isStrict);
 
@@ -370,17 +408,17 @@ async function exportLangfuseTelemetry(
       key: "langfuse.trace.name",
       value: { stringValue: "gateway.chat.completions" },
     },
-    { key: "langfuse.user.id", value: { stringValue: auth.tenantId } },
-    { key: "langfuse.environment", value: { stringValue: cfg.environment } },
+    { key: "langfuse.user.id", value: { stringValue: safeTenantId } },
+    { key: "langfuse.environment", value: { stringValue: safeEnvironment } },
     { key: "langfuse.observation.model.name", value: { stringValue: safeModel } },
     { key: "gen_ai.request.model", value: { stringValue: safeModel } },
     {
       key: "gen_ai.usage.input_tokens",
-      value: { intValue: String(record.promptTokens) },
+      value: { intValue: toNonNegativeIntString(record.promptTokens) },
     },
     {
       key: "gen_ai.usage.output_tokens",
-      value: { intValue: String(record.completionTokens) },
+      value: { intValue: toNonNegativeIntString(record.completionTokens) },
     },
     { key: "langfuse.trace.metadata.route", value: { stringValue: safeRoute } },
     {
@@ -393,7 +431,7 @@ async function exportLangfuseTelemetry(
     },
     {
       key: "langfuse.trace.metadata.request_id",
-      value: { stringValue: record.requestId },
+      value: { stringValue: safeRequestId },
     },
     {
       key: "langfuse.observation.metadata.route",
@@ -418,10 +456,10 @@ async function exportLangfuseTelemetry(
       value: { stringValue: safeSessionId },
     });
   }
-  if (record.experimentRef) {
+  if (safeExperimentRef !== null) {
     attributes.push({
       key: "langfuse.trace.metadata.experiment",
-      value: { stringValue: record.experimentRef },
+      value: { stringValue: safeExperimentRef },
     });
   }
   if (sanitizedInput !== null) {
@@ -470,6 +508,9 @@ export async function exportLangfuseScoreWaitUntil(
     comment?: string | null;
   },
 ): Promise<void> {
+  if (!Number.isFinite(input.score)) {
+    return;
+  }
   const cfg = getLangfuseConfig(env);
   if (!cfg) {
     return;
@@ -520,18 +561,25 @@ function fnv1aHex(input: string, seed: number, length: number): string {
   return /^0+$/.test(hex) ? `1${hex.slice(1)}` : hex;
 }
 
+const STRICT_UUID_OR_HEX32_RE =
+  /^(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
 function toOtlpTraceId(requestId: string): string {
-  const hexOnly = requestId.toLowerCase().replace(/[^0-9a-f]/g, "");
-  if (hexOnly.length >= 32 && !/^0+$/.test(hexOnly.slice(0, 32))) {
-    return hexOnly.slice(0, 32);
+  if (STRICT_UUID_OR_HEX32_RE.test(requestId)) {
+    const hexOnly = requestId.toLowerCase().replace(/-/g, "");
+    if (!/^0+$/.test(hexOnly)) {
+      return hexOnly;
+    }
   }
   return fnv1aHex(requestId, 0x811c9dc5, 32);
 }
 
 function toOtlpSpanId(requestId: string): string {
-  const hexOnly = requestId.toLowerCase().replace(/[^0-9a-f]/g, "");
-  if (hexOnly.length >= 16 && !/^0+$/.test(hexOnly.slice(0, 16))) {
-    return hexOnly.slice(0, 16);
+  if (STRICT_UUID_OR_HEX32_RE.test(requestId)) {
+    const hexOnly = requestId.toLowerCase().replace(/-/g, "").slice(0, 16);
+    if (!/^0+$/.test(hexOnly)) {
+      return hexOnly;
+    }
   }
   return fnv1aHex(requestId, 0x2f6e2b1, 16);
 }
@@ -598,6 +646,14 @@ async function exportGrafanaOtlpTelemetry(
   const safeModel =
     sanitizeTelemetryIdentifier(record.modelUsed, isStrict) ?? "none";
   const safeSessionId = sanitizeTelemetryIdentifier(record.sessionId, isStrict);
+  const safeTenantId = truncateChars(redactSecrets(auth.tenantId), 256);
+  const safeRequestId = truncateChars(redactSecrets(record.requestId), 256);
+  const safeExperimentRef = record.experimentRef
+    ? isStrict
+      ? STRICT_PRIVACY_PLACEHOLDER
+      : truncateChars(redactSecrets(record.experimentRef), 256)
+    : null;
+  const safeStatusCode = toNonNegativeIntString(record.statusCode);
   const sanitizedInput = sanitizePreview(record.inputPreview, isStrict);
   const sanitizedOutput = sanitizePreview(record.outputPreview, isStrict);
 
@@ -608,8 +664,21 @@ async function exportGrafanaOtlpTelemetry(
     { key: "gw.route", value: { stringValue: safeRoute } },
     { key: "gw.provider", value: { stringValue: record.provider } },
     { key: "gw.cache_status", value: { stringValue: record.cacheStatus } },
-    { key: "http.status_code", value: { intValue: String(record.statusCode) } },
+    { key: "http.status_code", value: { intValue: safeStatusCode } },
   ];
+
+  const traceSpanAttributes: OtlpAttribute[] = [
+    { key: "gw.request_id", value: { stringValue: safeRequestId } },
+    { key: "gw.model", value: { stringValue: safeModel } },
+    ...commonAttributes,
+    { key: "gw.ttft_ms", value: { intValue: String(ttftValue) } },
+  ];
+  if (safeExperimentRef !== null) {
+    traceSpanAttributes.push({
+      key: "gw.experiment",
+      value: { stringValue: safeExperimentRef },
+    });
+  }
 
   const tracePayload = JSON.stringify({
     resourceSpans: [
@@ -626,12 +695,7 @@ async function exportGrafanaOtlpTelemetry(
                 kind: 2,
                 startTimeUnixNano: startNano,
                 endTimeUnixNano: endNano,
-                attributes: [
-                  { key: "gw.request_id", value: { stringValue: record.requestId } },
-                  { key: "gw.model", value: { stringValue: safeModel } },
-                  ...commonAttributes,
-                  { key: "gw.ttft_ms", value: { intValue: String(ttftValue) } },
-                ],
+                attributes: traceSpanAttributes,
                 status: {
                   code: record.ok ? 1 : 2,
                 },
@@ -716,7 +780,7 @@ async function exportGrafanaOtlpTelemetry(
           { key: "gw.cache_status", value: { stringValue: record.cacheStatus } },
           {
             key: "http.status_code",
-            value: { intValue: String(record.statusCode) },
+            value: { intValue: safeStatusCode },
           },
         ],
         startTimeUnixNano: startNano,
@@ -826,18 +890,21 @@ async function exportGrafanaOtlpTelemetry(
 
   const failedProviders = record.failedAttempts.map((attempt) => attempt.provider);
   const structuredLog = {
-    request_id: redactSecrets(record.requestId),
-    tenant_id: redactSecrets(auth.tenantId),
+    request_id: safeRequestId,
+    tenant_id: safeTenantId,
     route: safeRoute,
     provider: record.provider,
     model: safeModel,
     cache_status: record.cacheStatus,
-    status_code: record.statusCode,
+    status_code: Number(safeStatusCode),
     error_code: record.errorCode ? redactPiiText(record.errorCode) : null,
-    ttft_ms: record.ttftMs,
+    ttft_ms:
+      record.ttftMs !== null && Number.isFinite(record.ttftMs)
+        ? Math.max(0, Math.round(record.ttftMs))
+        : null,
     total_ms: safeTotalMs,
-    prompt_tokens: record.promptTokens,
-    completion_tokens: record.completionTokens,
+    prompt_tokens: Number(toNonNegativeIntString(record.promptTokens)),
+    completion_tokens: Number(toNonNegativeIntString(record.completionTokens)),
     failover_count: record.failedAttempts.length,
     failed_providers: failedProviders,
     session_id: safeSessionId,

@@ -13,11 +13,14 @@ use unicode_normalization::UnicodeNormalization;
 use crate::burst::join_url;
 use crate::control::{
     CommandOutcome, build_http_client, format_response_outcome, sanitize_url_for_error,
-    scrub_json_strings,
+    scrub_error_text, scrub_json_strings,
 };
 
 const MAX_SCHEMA_DEPTH: usize = 16;
 const MAX_SSE_BUFFER_BYTES: usize = 1024 * 1024;
+const MAX_RETRY_AFTER_SECS: u64 = 65;
+const MAX_RETRY_SLEEP_MS: u64 = 65_000;
+const MAX_ERROR_PREFIX_BYTES: usize = 1024;
 const PROMOTION_MIN_ABSTENTION_ACCURACY: f64 = 0.90;
 const PROMOTION_MAX_P95_TTFT_MS: f64 = 1200.0;
 /// IEEE-754 comparison tolerance matching `worker/src/admin-flywheel.ts`.
@@ -176,6 +179,8 @@ pub struct EvalSummary {
     pub p95_wall_ms: f64,
     pub provider_counts: BTreeMap<String, usize>,
     pub provider_mismatches: usize,
+    #[serde(default)]
+    pub retries: usize,
     pub errors: usize,
     pub passed: bool,
     pub failures: Vec<String>,
@@ -1169,7 +1174,16 @@ fn pop_sse_line(byte_buf: &mut Vec<u8>, eof: bool) -> Option<Vec<u8>> {
     None
 }
 
-fn dispatch_sse_frame(acc: &mut SseAccumulator, started: Instant) -> std::result::Result<(), ()> {
+#[derive(Debug, PartialEq, Eq)]
+enum SseConsumeError {
+    Transport(String),
+    Protocol(String),
+}
+
+fn dispatch_sse_frame(
+    acc: &mut SseAccumulator,
+    started: Instant,
+) -> std::result::Result<(), String> {
     let event_name = acc.event_name.take();
     let data_lines = std::mem::take(&mut acc.data_lines);
     acc.frame_bytes = 0;
@@ -1178,7 +1192,7 @@ fn dispatch_sse_frame(acc: &mut SseAccumulator, started: Instant) -> std::result
         .as_deref()
         .is_some_and(|name| name.eq_ignore_ascii_case("error"))
     {
-        return Err(());
+        return Err("SSE event: error".to_string());
     }
 
     if data_lines.is_empty() {
@@ -1195,9 +1209,10 @@ fn dispatch_sse_frame(acc: &mut SseAccumulator, started: Instant) -> std::result
         return Ok(());
     }
 
-    let event: Value = serde_json::from_str(data).map_err(|_| ())?;
+    let event: Value =
+        serde_json::from_str(data).map_err(|e| format!("invalid SSE JSON chunk: {e}"))?;
     if event.get("error").is_some_and(|v| !v.is_null()) {
-        return Err(());
+        return Err("SSE payload contained error object".to_string());
     }
     let Some(choice) = event
         .get("choices")
@@ -1271,7 +1286,7 @@ fn process_sse_line(
     acc: &mut SseAccumulator,
     line: &str,
     started: Instant,
-) -> std::result::Result<(), ()> {
+) -> std::result::Result<(), String> {
     if line.is_empty() {
         return dispatch_sse_frame(acc, started);
     }
@@ -1282,7 +1297,7 @@ fn process_sse_line(
         let trimmed = raw_event.trim();
         acc.frame_bytes = acc.frame_bytes.saturating_add(trimmed.len());
         if acc.frame_bytes > MAX_SSE_BUFFER_BYTES {
-            return Err(());
+            return Err(format!("SSE event exceeded {MAX_SSE_BUFFER_BYTES} bytes"));
         }
         acc.event_name = Some(trimmed.to_string());
         return Ok(());
@@ -1298,7 +1313,7 @@ fn process_sse_line(
                 .as_deref()
                 .is_some_and(|name| name.eq_ignore_ascii_case("error"))
             {
-                return Err(());
+                return Err("SSE event: error".to_string());
             }
             acc.event_name = None;
             acc.done = true;
@@ -1306,7 +1321,7 @@ fn process_sse_line(
         }
         acc.frame_bytes = acc.frame_bytes.saturating_add(data.len());
         if acc.frame_bytes > MAX_SSE_BUFFER_BYTES {
-            return Err(());
+            return Err(format!("SSE frame exceeded {MAX_SSE_BUFFER_BYTES} bytes"));
         }
         acc.data_lines.push(data.to_string());
     }
@@ -1316,49 +1331,53 @@ fn process_sse_line(
 async fn consume_sse_response(
     mut resp: reqwest::Response,
     started: Instant,
-) -> std::result::Result<(Map<String, Value>, Option<f64>), ()> {
+) -> std::result::Result<(Map<String, Value>, Option<f64>), SseConsumeError> {
     let mut byte_buf = Vec::<u8>::new();
     let mut acc = SseAccumulator::default();
 
     while !acc.done {
-        let Ok(maybe_chunk) = resp.chunk().await else {
-            return Err(());
-        };
+        let maybe_chunk = resp.chunk().await.map_err(|err| {
+            SseConsumeError::Transport(format!("SSE chunk read error: {:#}", err.without_url()))
+        })?;
         let Some(chunk) = maybe_chunk else {
             break;
         };
         byte_buf.extend_from_slice(&chunk);
         while let Some(line_bytes) = pop_sse_line(&mut byte_buf, false) {
-            let Ok(line) = String::from_utf8(line_bytes) else {
-                return Err(());
-            };
-            process_sse_line(&mut acc, &line, started)?;
+            let line = String::from_utf8(line_bytes).map_err(|_| {
+                SseConsumeError::Protocol("invalid UTF-8 in SSE stream".to_string())
+            })?;
+            process_sse_line(&mut acc, &line, started).map_err(SseConsumeError::Protocol)?;
             if acc.done {
                 break;
             }
         }
         if !acc.done && byte_buf.len() > MAX_SSE_BUFFER_BYTES {
-            return Err(());
+            return Err(SseConsumeError::Protocol(format!(
+                "SSE buffer exceeded {MAX_SSE_BUFFER_BYTES} bytes"
+            )));
         }
     }
 
     if !acc.done {
         while let Some(line_bytes) = pop_sse_line(&mut byte_buf, true) {
-            let Ok(line) = String::from_utf8(line_bytes) else {
-                return Err(());
-            };
-            process_sse_line(&mut acc, &line, started)?;
+            let line = String::from_utf8(line_bytes).map_err(|_| {
+                SseConsumeError::Protocol("invalid UTF-8 in SSE stream".to_string())
+            })?;
+            process_sse_line(&mut acc, &line, started).map_err(SseConsumeError::Protocol)?;
             if acc.done {
                 break;
             }
         }
         if !acc.done {
-            dispatch_sse_frame(&mut acc, started)?;
+            dispatch_sse_frame(&mut acc, started).map_err(SseConsumeError::Protocol)?;
         }
     }
 
     if !acc.saw_choice || !acc.done {
-        return Err(());
+        return Err(SseConsumeError::Protocol(
+            "incomplete SSE stream (missing [DONE] or choices)".to_string(),
+        ));
     }
 
     let mut msg = Map::new();
@@ -1402,15 +1421,60 @@ fn is_transient_eval_status(status: reqwest::StatusCode) -> bool {
     matches!(status.as_u16(), 429 | 502 | 503 | 504)
 }
 
+fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())?;
+    let secs = raw.trim().parse::<u64>().ok()?;
+    Some(secs.min(MAX_RETRY_AFTER_SECS).saturating_mul(1000))
+}
+
+fn compute_retry_sleep_ms(attempt: u32, retry_after_ms: Option<u64>) -> u64 {
+    let backoff_ms = 2000_u64.saturating_mul(u64::from(attempt + 1));
+    backoff_ms
+        .max(retry_after_ms.unwrap_or(0))
+        .min(MAX_RETRY_SLEEP_MS)
+}
+
+async fn read_bounded_error_prefix(mut resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::with_capacity(max_bytes.min(MAX_ERROR_PREFIX_BYTES));
+    while buf.len() < max_bytes {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = max_bytes - buf.len();
+                let take = chunk.len().min(remaining);
+                buf.extend_from_slice(&chunk[..take]);
+                if chunk.len() >= remaining {
+                    break;
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf)
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .to_string()
+}
+
+struct EvalAttemptResult {
+    provider: Option<String>,
+    ttft_ms: f64,
+    msg: Option<Map<String, Value>>,
+    retryable: bool,
+    retry_after_ms: Option<u64>,
+    failure_reason: Option<String>,
+}
+
 async fn fetch_eval_row_once(
     client: &Client,
     target: &str,
     api_key: &str,
     payload: &Value,
     stream: bool,
-) -> (Option<String>, f64, f64, Option<Map<String, Value>>, bool) {
+) -> EvalAttemptResult {
     let started = Instant::now();
-    let Ok(resp) = client
+    let resp = match client
         .post(target)
         .bearer_auth(api_key)
         .header("x-gw-cache", "bypass")
@@ -1418,24 +1482,47 @@ async fn fetch_eval_row_once(
         .json(payload)
         .send()
         .await
-    else {
-        let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
-        return (None, wall_ms, wall_ms, None, true);
+    {
+        Ok(r) => r,
+        Err(err) => {
+            let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+            return EvalAttemptResult {
+                provider: None,
+                ttft_ms: wall_ms,
+                msg: None,
+                retryable: true,
+                retry_after_ms: None,
+                failure_reason: Some(format!("request failed: {:#}", err.without_url())),
+            };
+        }
     };
 
     let status = resp.status();
     let provider = extract_provider_header(resp.headers());
     let server_ttft_ms = extract_server_ttft_ms(resp.headers());
+    let retry_after_ms = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        parse_retry_after_ms(resp.headers())
+    } else {
+        None
+    };
 
     if !status.is_success() {
+        let retryable = is_transient_eval_status(status);
+        let prefix = read_bounded_error_prefix(resp, MAX_ERROR_PREFIX_BYTES).await;
         let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
-        return (
-            Some(provider),
-            wall_ms,
-            server_ttft_ms.unwrap_or(wall_ms),
-            None,
-            is_transient_eval_status(status),
-        );
+        let reason = if prefix.is_empty() {
+            format!("HTTP {}", status.as_u16())
+        } else {
+            format!("HTTP {}: {}", status.as_u16(), prefix)
+        };
+        return EvalAttemptResult {
+            provider: Some(provider),
+            ttft_ms: server_ttft_ms.unwrap_or(wall_ms),
+            msg: None,
+            retryable,
+            retry_after_ms,
+            failure_reason: Some(reason),
+        };
     }
 
     if stream {
@@ -1444,33 +1531,63 @@ async fn fetch_eval_row_once(
         return match sse_res {
             Ok((msg, first_delta_ms)) => {
                 let ttft_ms = first_delta_ms.unwrap_or_else(|| server_ttft_ms.unwrap_or(wall_ms));
-                (Some(provider), wall_ms, ttft_ms, Some(msg), false)
+                EvalAttemptResult {
+                    provider: Some(provider),
+                    ttft_ms,
+                    msg: Some(msg),
+                    retryable: false,
+                    retry_after_ms: None,
+                    failure_reason: None,
+                }
             }
-            Err(()) => (
-                Some(provider),
-                wall_ms,
-                server_ttft_ms.unwrap_or(wall_ms),
-                None,
-                false,
-            ),
+            Err(SseConsumeError::Transport(reason)) => EvalAttemptResult {
+                provider: Some(provider),
+                ttft_ms: server_ttft_ms.unwrap_or(wall_ms),
+                msg: None,
+                retryable: true,
+                retry_after_ms: None,
+                failure_reason: Some(reason),
+            },
+            Err(SseConsumeError::Protocol(reason)) => EvalAttemptResult {
+                provider: Some(provider),
+                ttft_ms: server_ttft_ms.unwrap_or(wall_ms),
+                msg: None,
+                retryable: false,
+                retry_after_ms: None,
+                failure_reason: Some(reason),
+            },
         };
     }
 
-    let Ok(body) = resp.text().await else {
-        let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
-        return (
-            Some(provider),
-            wall_ms,
-            server_ttft_ms.unwrap_or(wall_ms),
-            None,
-            false,
-        );
+    let body = match resp.text().await {
+        Ok(b) => b,
+        Err(err) => {
+            let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+            return EvalAttemptResult {
+                provider: Some(provider),
+                ttft_ms: server_ttft_ms.unwrap_or(wall_ms),
+                msg: None,
+                retryable: true,
+                retry_after_ms: None,
+                failure_reason: Some(format!("response body read error: {:#}", err.without_url())),
+            };
+        }
     };
     let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
     let ttft_ms = server_ttft_ms.unwrap_or(wall_ms);
 
-    let Ok(parsed_resp) = serde_json::from_str::<Value>(&body) else {
-        return (Some(provider), wall_ms, ttft_ms, None, false);
+    let parsed_resp = match serde_json::from_str::<Value>(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return EvalAttemptResult {
+                provider: Some(provider),
+                ttft_ms,
+                msg: None,
+                retryable: false,
+                retry_after_ms: None,
+                failure_reason: Some(format!("invalid JSON response: {err}")),
+            };
+        }
     };
     let msg = parsed_resp
         .get("choices")
@@ -1479,27 +1596,62 @@ async fn fetch_eval_row_once(
         .and_then(|c| c.get("message"))
         .and_then(Value::as_object)
         .cloned();
-    (Some(provider), wall_ms, ttft_ms, msg, false)
+    let failure_reason = if msg.is_none() {
+        Some("response missing choices[0].message".to_string())
+    } else {
+        None
+    };
+    EvalAttemptResult {
+        provider: Some(provider),
+        ttft_ms,
+        msg,
+        retryable: false,
+        retry_after_ms: None,
+        failure_reason,
+    }
 }
 
 async fn fetch_eval_row_with_retries(
     client: &Client,
     target: &str,
     api_key: &str,
+    row_id: &str,
     payload: &Value,
     stream: bool,
     max_retries: u32,
-) -> (Option<String>, f64, f64, Option<Map<String, Value>>) {
+) -> (Option<String>, f64, f64, Option<Map<String, Value>>, usize) {
+    let row_started = Instant::now();
     let mut attempt = 0u32;
     loop {
-        let (provider, wall_ms, ttft_ms, msg, retryable) =
-            fetch_eval_row_once(client, target, api_key, payload, stream).await;
-        if !retryable || attempt >= max_retries {
-            return (provider, wall_ms, ttft_ms, msg);
+        let res = fetch_eval_row_once(client, target, api_key, payload, stream).await;
+        if let Some(reason) = res.failure_reason.as_deref() {
+            let scrubbed_reason = scrub_error_text(reason, &[api_key]).replace(['\r', '\n'], " ");
+            let scrubbed_row_id = scrub_error_text(row_id, &[api_key]).replace(['\r', '\n'], " ");
+            if res.retryable && attempt < max_retries {
+                let sleep_ms = compute_retry_sleep_ms(attempt, res.retry_after_ms);
+                eprintln!(
+                    "eval warning: row='{scrubbed_row_id}' attempt={} failed ({scrubbed_reason}); retrying in {sleep_ms}ms ({}/{})",
+                    attempt + 1,
+                    attempt + 1,
+                    max_retries
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+                attempt += 1;
+                continue;
+            }
+            eprintln!(
+                "eval warning: row='{scrubbed_row_id}' attempt={} failed ({scrubbed_reason}); not retrying",
+                attempt + 1
+            );
         }
-        let backoff_ms = 2000_u64.saturating_mul(u64::from(attempt + 1));
-        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
-        attempt += 1;
+        let total_wall_ms = row_started.elapsed().as_secs_f64() * 1000.0;
+        return (
+            res.provider,
+            total_wall_ms,
+            res.ttft_ms,
+            res.msg,
+            attempt as usize,
+        );
     }
 }
 
@@ -1508,6 +1660,9 @@ async fn fetch_eval_row_with_retries(
 pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
     if cfg.limit == Some(0) {
         bail!("--limit must be >= 1");
+    }
+    if cfg.delay_ms > 60_000 {
+        bail!("--delay-ms must be between 0 and 60000");
     }
     if cfg.max_retries > 5 {
         bail!("--max-retries must be between 0 and 5");
@@ -1582,6 +1737,7 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
     let mut abstention_corrects = 0usize;
     let mut tool_total = 0usize;
     let mut tool_matches = 0usize;
+    let mut retries = 0usize;
     let mut errors = 0usize;
 
     for (idx, row) in rows.iter().enumerate() {
@@ -1589,15 +1745,18 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
             tokio::time::sleep(std::time::Duration::from_millis(cfg.delay_ms)).await;
         }
         let payload = build_eval_request_payload(row, &cfg.route, cfg.stream);
-        let (maybe_provider, wall_ms, ttft_ms, maybe_msg) = fetch_eval_row_with_retries(
-            &client,
-            &target,
-            &cfg.api_key,
-            &payload,
-            cfg.stream,
-            cfg.max_retries,
-        )
-        .await;
+        let (maybe_provider, wall_ms, ttft_ms, maybe_msg, row_retries) =
+            fetch_eval_row_with_retries(
+                &client,
+                &target,
+                &cfg.api_key,
+                &row.id,
+                &payload,
+                cfg.stream,
+                cfg.max_retries,
+            )
+            .await;
+        retries += row_retries;
 
         wall_latencies_ms.push(wall_ms);
         ttft_latencies_ms.push(ttft_ms);
@@ -1737,6 +1896,7 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
         p95_wall_ms,
         provider_counts,
         provider_mismatches,
+        retries,
         errors,
         passed,
         failures: failures.clone(),
@@ -1974,7 +2134,10 @@ mod tests {
 
         let client = build_http_client().unwrap();
         let resp = client.get(format!("http://{addr}")).send().await.unwrap();
-        assert!(consume_sse_response(resp, Instant::now()).await.is_err());
+        let err = consume_sse_response(resp, Instant::now())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SseConsumeError::Protocol(_)));
 
         // 2. `tool_calls: [null]` is ignored and `index: 0, 1` with `null` fields reassemble cleanly.
         let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2023,5 +2186,35 @@ mod tests {
         assert_eq!(tcs[1]["id"], "call_1");
         assert_eq!(tcs[1]["function"]["name"], "second_fn");
         assert_eq!(tcs[1]["function"]["arguments"], "{\"b\":2}");
+    }
+
+    #[test]
+    fn retry_after_parsing_and_sleep_bounds() {
+        use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+
+        let mut headers = HeaderMap::new();
+        assert_eq!(parse_retry_after_ms(&headers), None);
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("0"));
+        assert_eq!(parse_retry_after_ms(&headers), Some(0));
+        assert_eq!(compute_retry_sleep_ms(0, Some(0)), 2_000);
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static(" 4 "));
+        assert_eq!(parse_retry_after_ms(&headers), Some(4_000));
+        assert_eq!(compute_retry_sleep_ms(0, Some(4_000)), 4_000);
+        assert_eq!(compute_retry_sleep_ms(2, Some(4_000)), 6_000);
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("120"));
+        assert_eq!(parse_retry_after_ms(&headers), Some(65_000));
+        assert_eq!(compute_retry_sleep_ms(0, Some(120_000)), 65_000);
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("-3"));
+        assert_eq!(parse_retry_after_ms(&headers), None);
+
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        );
+        assert_eq!(parse_retry_after_ms(&headers), None);
     }
 }

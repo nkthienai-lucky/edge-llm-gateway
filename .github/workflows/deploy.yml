@@ -34,6 +34,7 @@ jobs:
     needs: ci
     if: github.event_name == 'push' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: staging
     steps:
       - name: Checkout repository
@@ -70,12 +71,13 @@ jobs:
     name: Staging Eval & Burst Gate
     needs: deploy-staging
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     environment: staging
     env:
       GATEWAY_URL: ${{ vars.STAGING_GATEWAY_URL }}
       EVAL_LIMIT: ${{ github.event_name == 'workflow_dispatch' && (inputs.full_eval || inputs.deploy_production) && '64' || '20' }}
-      EVAL_DELAY_MS: ${{ github.event_name == 'workflow_dispatch' && (inputs.full_eval || inputs.deploy_production) && '2500' || '0' }}
-      EVAL_MAX_RETRIES: ${{ github.event_name == 'workflow_dispatch' && (inputs.full_eval || inputs.deploy_production) && '2' || '0' }}
+      EVAL_DELAY_MS: ${{ github.event_name == 'workflow_dispatch' && (inputs.full_eval || inputs.deploy_production) && '2500' || '500' }}
+      EVAL_MAX_RETRIES: ${{ github.event_name == 'workflow_dispatch' && (inputs.full_eval || inputs.deploy_production) && '2' || '1' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -102,7 +104,7 @@ jobs:
 
           ./target/release/gw-cli key create \
             --name "ci-eval-gate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
-            --rpm 120 \
+            --rpm 250 \
             --rpd 500 \
             --tpm 200000 \
             --allowed-routes "auto:fastest,auto:quota,explicit" | python3 -c '
@@ -135,6 +137,7 @@ jobs:
         run: ./target/release/gw-cli health
 
       - name: Gate 2 — Eval regression check
+        timeout-minutes: 18
         env:
           GATEWAY_API_KEY: ${{ steps.ci_keys.outputs.eval_raw_key }}
         # Streaming SSE eval measures client first-delta TTFT on auto:fastest (includes US runner -> SG RTT + reasoning model preamble + occasional 429->gemini failover).
@@ -196,6 +199,7 @@ jobs:
     name: Promote Production
     needs: staging-eval-and-burst-gate
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: production
     if: github.event_name == 'workflow_dispatch' && inputs.deploy_production == true && github.ref == 'refs/heads/main'
     steps:

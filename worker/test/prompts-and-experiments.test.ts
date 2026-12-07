@@ -2056,4 +2056,167 @@ describe("Task 4: Prompt Registry, A/B & Canary Experiments & Runtime Resolution
     expect(calledUrls.filter((u) => u.includes("api.groq.com"))).toHaveLength(1);
     expect(dedupRes.headers.get("X-GW-Provider")).toBe("mistral");
   });
+
+  it("13. [I-2] prevents model_canary targeting cf-byo-lora or workers-ai from hijacking tools requests or leaking :treatment headers/cache", async () => {
+    const { rawKey } = await createVirtualKey();
+
+    // 13a. Activate cf-byo-lora canary at 100%
+    const loraCanaryRes = await callWorker(
+      new Request("http://gateway.local/admin/experiments", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          name: "LoRA Tools Guard Canary",
+          kind: "model_canary",
+          control_ref: "groq:openai/gpt-oss-20b",
+          treatment_ref: "cf-byo-lora:@cf/mistral/mistral-7b-instruct-v0.2-lora",
+          traffic_pct: 100,
+          status: "active",
+        }),
+      }),
+    );
+    expect(loraCanaryRes.status).toBe(201);
+    const loraCanary = (await loraCanaryRes.json()) as { id: string };
+
+    const aiRunSpy = vi.fn(async () => ({
+      response: "should-not-be-called-for-tools",
+    }));
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (_input, init) => {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+          model?: string;
+        };
+        return makeOpenAiJsonResponse("teacher-tools-ok", parsed.model);
+      });
+
+    const toolsRes = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+          "X-GW-Cache": "bypass",
+        },
+        body: JSON.stringify({
+          model: "auto:fastest",
+          tools: [
+            {
+              type: "function",
+              function: {
+                name: "lookup_order",
+                parameters: {
+                  type: "object",
+                  properties: { id: { type: "string" } },
+                  required: ["id"],
+                  additionalProperties: false,
+                },
+              },
+            },
+          ],
+          messages: [{ role: "user", content: "Look up order ORD-1" }],
+        }),
+      }),
+      { AI: { run: aiRunSpy } as unknown as Ai },
+    );
+
+    expect(toolsRes.status).toBe(200);
+    expect(aiRunSpy).not.toHaveBeenCalled();
+    expect(toolsRes.headers.get("X-GW-Provider")).toBe("groq");
+    expect(toolsRes.headers.get("X-GW-Experiment")).toBeNull();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // 13b. Pause cf-byo-lora canary, activate workers-ai canary at 100%
+    await callWorker(
+      new Request(`http://gateway.local/admin/experiments/${loraCanary.id}`, {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ status: "paused" }),
+      }),
+    );
+
+    const waiCanaryRes = await callWorker(
+      new Request("http://gateway.local/admin/experiments", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.ADMIN_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          name: "Workers AI Structured Guard Canary",
+          kind: "model_canary",
+          control_ref: "groq:openai/gpt-oss-20b",
+          treatment_ref: "workers-ai:@cf/meta/llama-3.1-8b-instruct",
+          traffic_pct: 100,
+          status: "active",
+        }),
+      }),
+    );
+    expect(waiCanaryRes.status).toBe(201);
+    const waiCanary = (await waiCanaryRes.json()) as { id: string };
+
+    // Structured json_schema request skips workers-ai canary
+    fetchSpy.mockClear();
+    const waiJsonRes = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+          "X-GW-Cache": "bypass",
+        },
+        body: JSON.stringify({
+          model: "auto:fastest",
+          response_format: {
+            type: "json_schema",
+            json_schema: {
+              name: "order",
+              strict: true,
+              schema: makeOrderSchema(),
+            },
+          },
+          messages: [{ role: "user", content: "Extract JSON" }],
+        }),
+      }),
+      { AI: { run: aiRunSpy } as unknown as Ai },
+    );
+    expect(waiJsonRes.status).toBe(200);
+    expect(aiRunSpy).not.toHaveBeenCalled();
+    expect(waiJsonRes.headers.get("X-GW-Provider")).toBe("groq");
+    expect(waiJsonRes.headers.get("X-GW-Experiment")).toBeNull();
+
+    // Plain text request with response_format: { type: "text" } DOES route to workers-ai canary
+    const aiTextRun = vi.fn(async () => ({
+      response: "workers-ai-text-ok",
+      usage: { prompt_tokens: 4, completion_tokens: 3, total_tokens: 7 },
+    }));
+    const waiTextRes = await callWorker(
+      new Request("http://gateway.local/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+          "X-GW-Cache": "bypass",
+        },
+        body: JSON.stringify({
+          model: "auto:fastest",
+          response_format: { type: "text" },
+          messages: [{ role: "user", content: "Plain text greeting" }],
+        }),
+      }),
+      { AI: { run: aiTextRun } as unknown as Ai },
+    );
+    expect(waiTextRes.status).toBe(200);
+    expect(aiTextRun).toHaveBeenCalledTimes(1);
+    expect(waiTextRes.headers.get("X-GW-Provider")).toBe("workers-ai");
+    expect(waiTextRes.headers.get("X-GW-Experiment")).toBe(
+      `${waiCanary.id}:treatment`,
+    );
+  });
 });

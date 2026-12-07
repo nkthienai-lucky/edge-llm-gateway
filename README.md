@@ -180,12 +180,12 @@ edge-llm-gateway/
 ### 1. Gọi Gateway Live bằng OpenAI SDK hoặc `curl` (chỉ cần 1 Virtual Key)
 
 ```bash
-export GW_URL="https://edge-llm-gateway.khackho01125.workers.dev"
-export GW_KEY="gw_live_..."   # Tạo bằng gw-cli key create hoặc Admin Console (/)
+export GATEWAY_URL="https://edge-llm-gateway.khackho01125.workers.dev"
+export GATEWAY_API_KEY="gw_live_..."   # Tạo bằng gw-cli key create hoặc Admin Console (/)
 
 # Chat / JSON Extraction / Failover tự động qua Smart Router
-curl -sS "$GW_URL/v1/chat/completions" \
-  -H "Authorization: Bearer $GW_KEY" \
+curl -sS "$GATEWAY_URL/v1/chat/completions" \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" \
   -H "Content-Type: application/json" \
   -H "X-GW-Session: my-app-session-01" \
   -d '{
@@ -195,8 +195,8 @@ curl -sS "$GW_URL/v1/chat/completions" \
   }'
 ```
 
-- Tương thích drop-in với **OpenAI Python/TS SDK**: chỉ cần đổi `base_url="$GW_URL/v1"` và `api_key="$GW_KEY"`, dùng `model="auto:fastest"` (ưu tiên tốc độ), `"auto:smart"` (reasoning/context dài), `"auto:quota"` (chia tải quota), `"auto:distilled"` (Student SLM đã promote), hoặc chỉ định thẳng `"groq:openai/gpt-oss-20b"` / `"modal-vllm:qwen35-4b-bf16-dpo"`.
-- Kết nối **MCP Clients** (Claude Code / Cursor / Antigravity): trỏ Streamable HTTP endpoint tới `POST $GW_URL/mcp` kèm `Authorization: Bearer $GW_KEY`.
+- Tương thích drop-in với **OpenAI Python/TS SDK**: chỉ cần đổi `base_url="$GATEWAY_URL/v1"` (`OPENAI_BASE_URL`) và `api_key="$GATEWAY_API_KEY"` (`OPENAI_API_KEY`), dùng `model="auto:fastest"` (ưu tiên tốc độ), `"auto:smart"` (reasoning/context dài), `"auto:quota"` (chia tải quota), `"auto:distilled"` (Student SLM đã promote), hoặc chỉ định thẳng `"groq:openai/gpt-oss-20b"` / `"modal-vllm:qwen35-4b-bf16-dpo"`.
+- Kết nối **MCP Clients** (Claude Code / Cursor / Antigravity): trỏ Streamable HTTP endpoint tới `POST $GATEWAY_URL/mcp` kèm `Authorization: Bearer $GATEWAY_API_KEY`.
 
 ### 2. Chạy Kiểm Chứng Offline 100% Trên Máy Local (Không Cần Cloud)
 
@@ -213,25 +213,59 @@ REQUIRE_PYYAML=1 python3 -B -m unittest discover -s ops -v
 
 ### 3. Deploy Lên Cloudflare Free + Kết Nối Langfuse Cloud v4 & Grafana Cloud
 
+1. **Build Admin UI, cài dependency cho Worker và biên dịch `gw-cli`** (bắt buộc trước khi `wrangler deploy` vì `[assets]` đọc từ `ui/dist`):
+
 ```bash
-# 1. Cấp phát D1 + Vectorize + apply migration từ .env.example
-./ops/provision-prod.sh --env staging --apply
+(cd ui && npm ci && npm run build)
+(cd worker && npm ci)
+cargo build --release -p gw-cli
+```
 
-# 2. Nạp secrets tối thiểu + LLM free providers + LLMOps (tùy chọn)
+2. **Cấp phát D1 + Vectorize + Apply Migrations:**
+   - **Staging (tạo tài nguyên Staging thủ công):** Tạo D1 `gw-staging-db`, Vectorize `gw-semantic-cache-staging` (`1024` dims, `cosine`) + đủ 5 string metadata index; nếu deploy trên Cloudflare account riêng của bạn, nhớ cập nhật `env.staging.d1_databases[0].database_id` trong `worker/wrangler.jsonc` rồi chạy migration:
+
+```bash
 cd worker
-npx wrangler secret put ADMIN_TOKEN --env staging
-npx wrangler secret put KEY_PEPPER --env staging
-npx wrangler secret put GROQ_API_KEY --env staging
-npx wrangler secret put GEMINI_API_KEY --env staging
-# Optional LLMOps (0 ms overhead qua ctx.waitUntil):
-npx wrangler secret put LANGFUSE_PUBLIC_KEY --env staging
-npx wrangler secret put LANGFUSE_SECRET_KEY --env staging
-npx wrangler secret put GRAFANA_OTLP_ENDPOINT --env staging
-npx wrangler secret put GRAFANA_INSTANCE_ID --env staging
-npx wrangler secret put GRAFANA_API_TOKEN --env staging
+npx --no-install wrangler d1 create gw-staging-db --location=apac --update-config=false
+npx --no-install wrangler vectorize create gw-semantic-cache-staging --dimensions=1024 --metric=cosine --update-config=false
+for field in tenant_id model_group prompt_ref schema_hash experiment_variant; do
+  npx --no-install wrangler vectorize create-metadata-index gw-semantic-cache-staging --propertyName="$field" --type=string
+done
+# Nếu dùng Cloudflare account riêng: cập nhật env.staging.d1_databases[0].database_id trong worker/wrangler.jsonc
+npx --no-install wrangler d1 migrations apply DB --remote --env staging --force
+```
 
-# 3. Deploy Worker + Admin Console SPA & chạy Eval Regression Gate
-npx wrangler deploy --env staging && cd ..
-./target/release/gw-cli health --url "https://<your-worker>.workers.dev"
+   - **Production (dùng script tự động):** `ops/provision-prod.sh` **chỉ phục vụ Production** và **không có cờ `--env`** — xem trước bằng `./ops/provision-prod.sh --dry-run` rồi chạy `./ops/provision-prod.sh --apply` (sau khi cập nhật `env.production.d1_databases[0].database_id` nếu dùng account mới), rồi deploy bằng `--env production`.
+
+3. **Nạp secrets, deploy Staging, tạo Virtual Key & chạy Eval Regression Gate:**
+
+```bash
+# Trong thư mục worker/ — secrets tối thiểu + LLM free providers:
+npx --no-install wrangler secret put ADMIN_TOKEN --env staging
+npx --no-install wrangler secret put KEY_PEPPER --env staging
+npx --no-install wrangler secret put GROQ_API_KEY --env staging
+npx --no-install wrangler secret put GEMINI_API_KEY --env staging
+# Optional LLMOps (0 ms overhead qua ctx.waitUntil):
+npx --no-install wrangler secret put LANGFUSE_PUBLIC_KEY --env staging
+npx --no-install wrangler secret put LANGFUSE_SECRET_KEY --env staging
+npx --no-install wrangler secret put GRAFANA_OTLP_ENDPOINT --env staging
+npx --no-install wrangler secret put GRAFANA_INSTANCE_ID --env staging
+npx --no-install wrangler secret put GRAFANA_API_TOKEN --env staging
+
+# Deploy Worker + Admin Console SPA và quay về repo root
+npx --no-install wrangler deploy --env staging && cd ..
+
+# Khai báo env vars chuẩn cho gw-cli (GATEWAY_URL / GATEWAY_ADMIN_TOKEN / GATEWAY_API_KEY)
+export GATEWAY_URL="https://<your-staging-worker>.workers.dev"
+export GATEWAY_ADMIN_TOKEN="<ADMIN_TOKEN bạn vừa nạp>"
+
+# Tạo Virtual Key & nạp GATEWAY_API_KEY từ JSON trả về
+export GATEWAY_API_KEY="$(
+  ./target/release/gw-cli key create --name quickstart \
+    | python3 -c 'import json, sys; print(json.load(sys.stdin)["raw_key"])'
+)"
+
+# Kiểm tra health & chạy Eval Regression Gate
+./target/release/gw-cli health
 ./target/release/gw-cli eval --dataset eval/dev.jsonl --limit 20 --route auto:fastest --stream --baseline eval/baseline.json --max-p95-multiplier 5.0
 ```

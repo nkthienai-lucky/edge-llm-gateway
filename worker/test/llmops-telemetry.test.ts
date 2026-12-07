@@ -6,7 +6,14 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearHealthCacheForTest } from "../src/circuit-breaker";
 import worker from "../src/index";
-import { exportLangfuseScoreWaitUntil, exportLlmopsTelemetryWaitUntil } from "../src/llmops";
+import {
+  buildMessagesPreview,
+  exportLangfuseScoreWaitUntil,
+  exportLlmopsTelemetryWaitUntil,
+  extractResponsePreview,
+  postJsonExport,
+  serializeLangfuseOtelWithinLimit,
+} from "../src/llmops";
 import { writeTelemetryNow } from "../src/telemetry";
 import type { AuthContext, Env } from "../src/types";
 
@@ -1546,5 +1553,339 @@ describe("Task 2: Edge LLMOps 3-Target Telemetry (Langfuse Cloud + Grafana OTLP)
     for (const r of reqRanges) {
       expect(BigInt(r.start) <= BigInt(r.end)).toBe(true);
     }
+  });
+
+  it("13. [C-1 & I-3..I-6 & embeddings strict] hardens Bearer/JWT JSON redaction, postJsonExport headers, Langfuse 3.5MB cap, int/score guards, non-UUID traceId collision resistance, URL query/fragment rejection, and embeddings X-Data-Privacy: strict", async () => {
+    const { redactSecrets } = await import("../src/redact");
+
+    // [C-1] Backslash-terminated Bearer in JSON.stringify & raw eyJ JWT
+    const doubleStringified = JSON.stringify({
+      msg: JSON.stringify({
+        auth: "Bearer secret_tok_987654",
+        jwt: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig12345678",
+      }),
+    });
+    const scrubbedDouble = redactSecrets(doubleStringified);
+    expect(scrubbedDouble).not.toContain("secret_tok_987654");
+    expect(scrubbedDouble).not.toContain("eyJhbGciOiJIUzI1NiJ9");
+    expect(scrubbedDouble).toContain("Bearer [REDACTED]\\\"");
+    expect(scrubbedDouble).toContain("[REDACTED_JWT]");
+
+    // [C-1] buildMessagesPreview & extractResponsePreview(tool_calls) scrub BEFORE JSON.stringify
+    const msgPreview = buildMessagesPreview([
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          {
+            id: "call_1",
+            type: "function",
+            function: {
+              name: "auth_call",
+              arguments: JSON.stringify({
+                header: "Bearer inner_tok_123456",
+                email: "alice@example.com",
+              }),
+            },
+          },
+        ],
+      },
+    ]);
+    expect(msgPreview).not.toContain("inner_tok_123456");
+    expect(msgPreview).not.toContain("alice@example.com");
+    expect(msgPreview).toContain("Bearer [REDACTED]");
+    expect(msgPreview).toContain("[REDACTED_EMAIL]");
+
+    const respPreview = extractResponsePreview({
+      choices: [
+        {
+          message: {
+            content: null,
+            tool_calls: [
+              {
+                id: "call_2",
+                type: "function",
+                function: {
+                  name: "send",
+                  arguments: JSON.stringify({
+                    token: "Bearer resp_tok_654321",
+                    key: "gsk_leak_12345678",
+                  }),
+                },
+              },
+            ],
+          },
+        },
+      ],
+    });
+    expect(respPreview).not.toContain("resp_tok_654321");
+    expect(respPreview).not.toContain("gsk_leak_12345678");
+    expect(respPreview).toContain("Bearer [REDACTED]");
+    expect(respPreview).toContain("[REDACTED_KEY]");
+
+    // [I-3] postJsonExport enforces Authorization and Content-Type case-insensitively
+    let seenHeaders: Headers | null = null;
+    vi.spyOn(globalThis, "fetch").mockImplementationOnce(async (_url, init) => {
+      seenHeaders = new Headers(init?.headers);
+      return new Response("{}", { status: 200 });
+    });
+    await postJsonExport(
+      "https://cloud.langfuse.com/api/public/scores",
+      "Basic canonical_auth",
+      "{}",
+      {
+        authorization: "Bearer attacker_override",
+        "content-type": "text/plain",
+        "x-langfuse-ingestion-version": "4",
+      },
+    );
+    expect(seenHeaders).not.toBeNull();
+    expect(seenHeaders!.get("authorization")).toBe("Basic canonical_auth");
+    expect(seenHeaders!.get("content-type")).toBe("application/json");
+    expect(seenHeaders!.get("x-langfuse-ingestion-version")).toBe("4");
+
+    // [I-4] serializeLangfuseOtelWithinLimit shrinks input/output to 512 chars when > 3.5 MB,
+    // and drops input/output completely if still > 3.5 MB
+    const bigPreview = "X".repeat(3_600_000);
+    const shrunkJson = serializeLangfuseOtelWithinLimit(
+      { traceId: "0".repeat(31) + "1", spanId: "0".repeat(15) + "1", name: "test" },
+      [
+        { key: "langfuse.observation.input", value: { stringValue: bigPreview } },
+        { key: "langfuse.observation.output", value: { stringValue: bigPreview } },
+      ],
+    );
+    expect(new TextEncoder().encode(shrunkJson).byteLength).toBeLessThanOrEqual(3_500_000);
+    const shrunkParsed = JSON.parse(shrunkJson) as {
+      resourceSpans: Array<{
+        scopeSpans: Array<{
+          spans: Array<{
+            attributes: Array<{ key: string; value: { stringValue?: string } }>;
+          }>;
+        }>;
+      }>;
+    };
+    const shrunkAttrs = shrunkParsed.resourceSpans[0].scopeSpans[0].spans[0].attributes;
+    expect(
+      shrunkAttrs.find((a) => a.key === "langfuse.observation.input")?.value
+        .stringValue?.length,
+    ).toBe(512);
+    expect(
+      shrunkAttrs.find((a) => a.key === "langfuse.observation.output")?.value
+        .stringValue?.length,
+    ).toBe(512);
+
+    const droppedJson = serializeLangfuseOtelWithinLimit(
+      { traceId: "0".repeat(31) + "1", spanId: "0".repeat(15) + "1", name: "test" },
+      [
+        { key: "custom.bloated", value: { stringValue: "B".repeat(3_550_000) } },
+        { key: "langfuse.observation.input", value: { stringValue: "hello" } },
+        { key: "langfuse.observation.output", value: { stringValue: "world" } },
+      ],
+    );
+    const droppedParsed = JSON.parse(droppedJson) as typeof shrunkParsed;
+    const droppedKeys =
+      droppedParsed.resourceSpans[0].scopeSpans[0].spans[0].attributes.map(
+        (a) => a.key,
+      );
+    expect(droppedKeys).not.toContain("langfuse.observation.input");
+    expect(droppedKeys).not.toContain("langfuse.observation.output");
+
+    // [I-5] & [I-6]: non-finite/negative ints, NaN score early return, attribute redaction + 256 cap,
+    // query/fragment URL rejection, and non-UUID traceId parity + collision resistance
+    const captured: CapturedCall[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      const bodyText = typeof init?.body === "string" ? init.body : "";
+      captured.push({
+        url,
+        method: init?.method ?? "GET",
+        headers: {},
+        redirect: init?.redirect,
+        bodyText,
+        bodyJson: bodyText ? JSON.parse(bodyText) : null,
+      });
+      return new Response("{}", { status: 200 });
+    });
+
+    const mergedEnv: Env = {
+      ...(env as unknown as Env),
+      ...LANGFUSE_ENV,
+      ...GRAFANA_ENV,
+      ENVIRONMENT: "prod_" + "e".repeat(300),
+    };
+    const auth: AuthContext = {
+      tenantId: "ten Bearer tok_tenant_secret_123 " + "t".repeat(300),
+      tenantPlan: "free",
+      privacyMode: "standard",
+      dailyBudgetUsd: 0,
+      apiKeyId: "key_1",
+      scopes: ["chat", "embed"],
+      allowedRoutes: ["auto:fastest"],
+      rpmLimit: 100,
+      rpdLimit: 1000,
+      tpmLimit: 100000,
+      isInternal: false,
+    };
+
+    // NaN score -> 0 fetches
+    await exportLangfuseScoreWaitUntil(mergedEnv, {
+      requestId: "prod_0123456789abcdef0123456789abcdef",
+      score: Number.NaN,
+    });
+    expect(captured).toHaveLength(0);
+
+    // Query/fragment in URLs -> 0 fetches
+    await exportLlmopsTelemetryWaitUntil(
+      {
+        ...mergedEnv,
+        LANGFUSE_BASE_URL: "https://cloud.langfuse.com?leak=1",
+        GRAFANA_OTLP_ENDPOINT: "https://otlp-gateway-prod-ap-southeast-1.grafana.net/otlp#frag",
+      },
+      auth,
+      {
+        requestId: "req_bad_url",
+        routeMode: "auto:fastest",
+        provider: "groq",
+        modelUsed: "openai/gpt-oss-20b",
+        promptRef: null,
+        experimentRef: null,
+        cacheStatus: "MISS",
+        statusCode: 200,
+        errorCode: null,
+        ttftMs: 10,
+        totalMs: 20,
+        promptTokens: 5,
+        completionTokens: 5,
+        estimatedCostUsd: 0,
+        ok: true,
+        createdAtSec: 1733270400,
+        failedAttempts: [],
+      },
+    );
+    expect(captured).toHaveLength(0);
+
+    // NaN/negative counts + secret scrubbing + 256 char cap + non-UUID collision resistance
+    await exportLlmopsTelemetryWaitUntil(mergedEnv, auth, {
+      requestId: "prod_0123456789abcdef0123456789abcdef",
+      routeMode: "auto:fastest",
+      provider: "groq",
+      modelUsed: "openai/gpt-oss-20b",
+      promptRef: null,
+      experimentRef: "exp:gsk_secret_exp_999:" + "x".repeat(300),
+      cacheStatus: "MISS",
+      statusCode: Number.NaN,
+      errorCode: null,
+      ttftMs: 10,
+      totalMs: 20,
+      promptTokens: -42,
+      completionTokens: Number.POSITIVE_INFINITY,
+      estimatedCostUsd: 0,
+      ok: true,
+      createdAtSec: 1733270400,
+      failedAttempts: [],
+    });
+
+    await exportLlmopsTelemetryWaitUntil(mergedEnv, auth, {
+      requestId: "stg_0123456789abcdef0123456789abcdef",
+      routeMode: "auto:fastest",
+      provider: "groq",
+      modelUsed: "openai/gpt-oss-20b",
+      promptRef: null,
+      experimentRef: "exp_strict_secret",
+      cacheStatus: "MISS",
+      statusCode: 200,
+      errorCode: null,
+      ttftMs: 10,
+      totalMs: 20,
+      promptTokens: 1,
+      completionTokens: 2,
+      estimatedCostUsd: 0,
+      ok: true,
+      createdAtSec: 1733270400,
+      failedAttempts: [],
+      privacyStrict: true,
+    });
+
+    await exportLangfuseScoreWaitUntil(mergedEnv, {
+      requestId: "prod_0123456789abcdef0123456789abcdef",
+      score: 1,
+    });
+
+    const lfTraces = captured.filter((c) => c.url.endsWith("/otel/v1/traces"));
+    const lfScore = captured.find((c) => c.url.endsWith("/scores"))!;
+    const grafanaTraces = captured.filter((c) => c.url.endsWith("/otlp/v1/traces"));
+    expect(lfTraces).toHaveLength(2);
+    expect(grafanaTraces).toHaveLength(2);
+
+    type SpanShape = {
+      resourceSpans: Array<{
+        scopeSpans: Array<{
+          spans: Array<{
+            traceId: string;
+            spanId: string;
+            attributes: Array<{ key: string; value: { stringValue?: string; intValue?: string } }>;
+          }>;
+        }>;
+      }>;
+    };
+    const spanProd = (lfTraces[0].bodyJson as SpanShape).resourceSpans[0].scopeSpans[0].spans[0];
+    const spanStg = (lfTraces[1].bodyJson as SpanShape).resourceSpans[0].scopeSpans[0].spans[0];
+
+    // Distinct traceId & spanId for prod_ vs stg_ with identical 32-hex suffix
+    expect(spanProd.traceId).not.toBe(spanStg.traceId);
+    expect(spanProd.spanId).not.toBe(spanStg.spanId);
+    // Trace/score parity on non-UUID requestId
+    expect((lfScore.bodyJson as { traceId: string }).traceId).toBe(spanProd.traceId);
+
+    const prodAttrs = new Map(
+      spanProd.attributes.map((a) => [a.key, a.value.stringValue ?? a.value.intValue ?? ""]),
+    );
+    expect(prodAttrs.get("gen_ai.usage.input_tokens")).toBe("0");
+    expect(prodAttrs.get("gen_ai.usage.output_tokens")).toBe("0");
+    expect(prodAttrs.get("langfuse.user.id")).not.toContain("tok_tenant_secret_123");
+    expect(prodAttrs.get("langfuse.user.id")!.length).toBeLessThanOrEqual(256);
+    expect(prodAttrs.get("langfuse.environment")!.length).toBeLessThanOrEqual(256);
+    expect(prodAttrs.get("langfuse.trace.metadata.experiment")).not.toContain("gsk_secret_exp_999");
+    expect(prodAttrs.get("langfuse.trace.metadata.experiment")!.length).toBeLessThanOrEqual(256);
+
+    const stgAttrs = new Map(
+      spanStg.attributes.map((a) => [a.key, a.value.stringValue ?? a.value.intValue ?? ""]),
+    );
+    expect(stgAttrs.get("langfuse.trace.metadata.experiment")).toBe("[REDACTED_STRICT_PRIVACY]");
+
+    const tempoProdAttrs = new Map(
+      (grafanaTraces[0].bodyJson as SpanShape).resourceSpans[0].scopeSpans[0].spans[0].attributes.map(
+        (a) => [a.key, a.value.stringValue ?? a.value.intValue ?? ""],
+      ),
+    );
+    expect(tempoProdAttrs.get("http.status_code")).toBe("0");
+
+    // Minor: POST /v1/embeddings with X-Data-Privacy: strict masks telemetry identifiers
+    const { rawKey } = await createVirtualKey({ name: "embed-strict" });
+    captured.length = 0;
+    const aiRun = vi.fn().mockResolvedValue({ data: [[0.1, 0.2]] });
+    const embedRes = await callWorker(
+      new Request("http://gateway.local/v1/embeddings", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${rawKey}`,
+          "Content-Type": "application/json",
+          "X-Data-Privacy": "strict",
+          "X-GW-Session": "sess_embed_confidential",
+        },
+        body: JSON.stringify({ input: "secret clinical vector text" }),
+      }),
+      {
+        ...LANGFUSE_ENV,
+        ...GRAFANA_ENV,
+        AI: { run: aiRun } as unknown as Ai,
+      },
+    );
+    expect(embedRes.res.status).toBe(200);
+    const embedLf = captured.find((c) => c.url.endsWith("/otel/v1/traces"))!;
+    expect(embedLf).toBeDefined();
+    expect(embedLf.bodyText).not.toContain("sess_embed_confidential");
+    expect(embedLf.bodyText).not.toContain("@cf/qwen/qwen3-embedding-0.6b");
+    expect(embedLf.bodyText).toContain("[REDACTED_STRICT_PRIVACY]");
   });
 });

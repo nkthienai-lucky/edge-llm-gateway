@@ -18,6 +18,8 @@ const MIGRATION_0004: &str =
     include_str!("../../../worker/migrations/0004_flywheel_and_model_registry.sql");
 const MIGRATION_0005: &str =
     include_str!("../../../worker/migrations/0005_m3_flywheel_registry.sql");
+const MIGRATION_0006: &str =
+    include_str!("../../../worker/migrations/0006_m8_modal_warm_until.sql");
 
 const SECONDS_PER_MINUTE: i64 = 60;
 const SECONDS_PER_DAY: i64 = 86_400;
@@ -40,7 +42,7 @@ pub struct LocalDb {
 
 impl LocalDb {
     /// Opens SQLite at `sqlite_path`, enables WAL + foreign keys + busy timeout,
-    /// and applies migrations `0001..0005` idempotently.
+    /// and applies migrations `0001..0006` idempotently.
     pub fn open(sqlite_path: &str) -> Result<Self> {
         let trimmed = sqlite_path.trim();
         let target = if trimmed.is_empty() {
@@ -66,7 +68,13 @@ impl LocalDb {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;",
+             PRAGMA busy_timeout = 5000;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA mmap_size = 268435456;
+             PRAGMA cache_size = -65536;
+             PRAGMA wal_autocheckpoint = 1000;
+             PRAGMA journal_size_limit = 67108864;",
         )
         .context("failed to configure SQLite PRAGMAs")?;
 
@@ -118,9 +126,47 @@ impl LocalDb {
             }
         }
 
+        let has_warm_until = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(provider_health)")
+                .context("failed to inspect provider_health columns")?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .context("failed to query provider_health table_info")?;
+            let mut found = false;
+            for col in cols {
+                if col.context("failed to decode provider_health column name")? == "warm_until" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+
+        if !has_warm_until {
+            conn.execute_batch(MIGRATION_0006)
+                .context("failed to apply migration 0006_m8_modal_warm_until.sql")?;
+        }
+
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    fn run_blocking<T>(&self, f: impl FnOnce(&mut Connection) -> T) -> T {
+        let exec = || {
+            let mut guard = self
+                .conn
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            f(&mut guard)
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(exec)
+            }
+            _ => exec(),
+        }
     }
 
     /// Runs a closure with exclusive access to the SQLite connection.
@@ -128,11 +174,7 @@ impl LocalDb {
     where
         F: FnOnce(&mut Connection) -> rusqlite::Result<T>,
     {
-        let mut guard = self
-            .conn
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        f(&mut guard)
+        self.run_blocking(f)
     }
 
     /// Runs a closure returning `Result<T, GatewayError>` with exclusive DB access.
@@ -140,11 +182,7 @@ impl LocalDb {
     where
         F: FnOnce(&mut Connection) -> Result<T, GatewayError>,
     {
-        let mut guard = self
-            .conn
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        f(&mut guard)
+        self.run_blocking(f)
     }
 }
 
@@ -191,16 +229,20 @@ pub fn utc_bucket_hour(epoch_sec: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{h:02}")
 }
 
-pub fn estimate_input_tokens(serialized_json: &str) -> i64 {
-    if serialized_json.is_empty() {
+pub fn estimate_input_tokens_from_len(byte_len: usize) -> i64 {
+    if byte_len == 0 {
         return 0;
     }
-    let est = (serialized_json.len() as f64 / CHARS_PER_TOKEN_ESTIMATE).ceil();
+    let est = (byte_len as f64 / CHARS_PER_TOKEN_ESTIMATE).ceil();
     if !est.is_finite() || est <= 0.0 {
         0
     } else {
         est.min(i64::MAX as f64) as i64
     }
+}
+
+pub fn estimate_input_tokens(serialized_json: &str) -> i64 {
+    estimate_input_tokens_from_len(serialized_json.len())
 }
 
 /// Atomically checks and increments RPM and RPD counters inside one SQLite
@@ -238,19 +280,24 @@ pub fn check_and_increment_rate_limit(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| GatewayError::internal("Failed to begin rate-limit transaction."))?;
 
-    let rpm_count: Option<i64> = tx
-        .query_row(
-            "INSERT INTO rate_limit_windows (scope_key, window_type, count, expires_at)
-             VALUES (?1, 'rpm', 1, ?2)
-             ON CONFLICT(scope_key, window_type) DO UPDATE SET
-               count = count + 1
-             WHERE rate_limit_windows.count < ?3
-             RETURNING count",
+    let rpm_count: Option<i64> = {
+        let mut stmt = tx
+            .prepare_cached(
+                "INSERT INTO rate_limit_windows (scope_key, window_type, count, expires_at)
+                 VALUES (?1, 'rpm', 1, ?2)
+                 ON CONFLICT(scope_key, window_type) DO UPDATE SET
+                   count = count + 1
+                 WHERE rate_limit_windows.count < ?3
+                 RETURNING count",
+            )
+            .map_err(|_| GatewayError::internal("Failed to prepare RPM rate-limit query."))?;
+        stmt.query_row(
             params![minute_scope_rpm, minute_expires_at, auth.rpm_limit],
             |row| row.get(0),
         )
         .optional()
-        .map_err(|_| GatewayError::internal("Failed to update RPM rate-limit counter."))?;
+        .map_err(|_| GatewayError::internal("Failed to update RPM rate-limit counter."))?
+    };
 
     if rpm_count.is_none() {
         return Err(GatewayError::rate_limited(
@@ -266,19 +313,24 @@ pub fn check_and_increment_rate_limit(
         ));
     }
 
-    let rpd_count: Option<i64> = tx
-        .query_row(
-            "INSERT INTO rate_limit_windows (scope_key, window_type, count, expires_at)
-             VALUES (?1, 'rpd', 1, ?2)
-             ON CONFLICT(scope_key, window_type) DO UPDATE SET
-               count = count + 1
-             WHERE rate_limit_windows.count < ?3
-             RETURNING count",
+    let rpd_count: Option<i64> = {
+        let mut stmt = tx
+            .prepare_cached(
+                "INSERT INTO rate_limit_windows (scope_key, window_type, count, expires_at)
+                 VALUES (?1, 'rpd', 1, ?2)
+                 ON CONFLICT(scope_key, window_type) DO UPDATE SET
+                   count = count + 1
+                 WHERE rate_limit_windows.count < ?3
+                 RETURNING count",
+            )
+            .map_err(|_| GatewayError::internal("Failed to prepare RPD rate-limit query."))?;
+        stmt.query_row(
             params![day_scope_rpd, rpd_expires_at, auth.rpd_limit],
             |row| row.get(0),
         )
         .optional()
-        .map_err(|_| GatewayError::internal("Failed to update RPD rate-limit counter."))?;
+        .map_err(|_| GatewayError::internal("Failed to update RPD rate-limit counter."))?
+    };
 
     if rpd_count.is_none() {
         return Err(GatewayError::rate_limited(
@@ -288,15 +340,17 @@ pub fn check_and_increment_rate_limit(
     }
 
     if auth.tpm_limit > 0 {
-        let current_tpm: i64 = tx
-            .query_row(
-                "SELECT count FROM rate_limit_windows WHERE scope_key = ?1 AND window_type = 'tpm' LIMIT 1",
-                params![minute_scope_tpm],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|_| GatewayError::internal("Failed to read TPM rate-limit counter."))?
-            .unwrap_or(0);
+        let current_tpm: i64 = {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT count FROM rate_limit_windows WHERE scope_key = ?1 AND window_type = 'tpm' LIMIT 1",
+                )
+                .map_err(|_| GatewayError::internal("Failed to prepare TPM rate-limit query."))?;
+            stmt.query_row(params![minute_scope_tpm], |row| row.get(0))
+                .optional()
+                .map_err(|_| GatewayError::internal("Failed to read TPM rate-limit counter."))?
+                .unwrap_or(0)
+        };
         if current_tpm.saturating_add(est_tokens.max(0)) > auth.tpm_limit {
             return Err(GatewayError::rate_limited(
                 format!("Virtual key TPM limit exceeded. Retry after {minute_retry_after_sec}s."),
@@ -306,15 +360,20 @@ pub fn check_and_increment_rate_limit(
     }
 
     if auth.daily_budget_usd > 0.0 {
-        let today_spent: f64 = tx
-            .query_row(
-                "SELECT COALESCE(SUM(estimated_cost_usd), 0.0)
-                 FROM request_logs
-                 WHERE tenant_id = ?1 AND created_at >= ?2 AND created_at < ?3",
+        let today_spent: f64 = {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT COALESCE(SUM(estimated_cost_usd), 0.0)
+                     FROM request_logs
+                     WHERE tenant_id = ?1 AND created_at >= ?2 AND created_at < ?3",
+                )
+                .map_err(|_| GatewayError::internal("Failed to prepare daily budget query."))?;
+            stmt.query_row(
                 params![auth.tenant_id, utc_midnight, next_utc_midnight],
                 |row| row.get(0),
             )
-            .map_err(|_| GatewayError::internal("Failed to read daily budget."))?;
+            .map_err(|_| GatewayError::internal("Failed to read daily budget."))?
+        };
         if today_spent >= auth.daily_budget_usd {
             return Err(GatewayError::new(
                 axum::http::StatusCode::PAYMENT_REQUIRED,
@@ -347,45 +406,104 @@ mod string_type {
     pub type TenantIdAlias = String;
 }
 
+pub fn bump_exact_cache_hit(conn: &Connection, cache_key: &str, tenant_id: &str) {
+    if let Ok(mut stmt) = conn.prepare_cached(
+        "UPDATE exact_cache SET hit_count = hit_count + 1 WHERE cache_key = ?1 AND tenant_id = ?2",
+    ) {
+        let _ = stmt.execute(params![cache_key, tenant_id]);
+    }
+}
+
 pub fn lookup_exact_cache(
     conn: &mut Connection,
     cache_key: &str,
     tenant_id: &str,
     now_sec: i64,
 ) -> Result<Option<CachedCompletion>, GatewayError> {
-    let row = conn
-        .query_row(
-            "SELECT cache_key, tenant_id, vector_id, model_used, provider,
-                    response_json, prompt_tokens, completion_tokens, expires_at
-             FROM exact_cache
-             WHERE cache_key = ?1 AND tenant_id = ?2 AND expires_at > ?3
-             LIMIT 1",
-            params![cache_key, tenant_id, now_sec],
-            |r| {
-                Ok(CachedCompletion {
-                    cache_key: r.get(0)?,
-                    tenant_id: r.get(1)?,
-                    vector_id: r.get(2)?,
-                    model_used: r.get(3)?,
-                    provider: r.get(4)?,
-                    response_json: r.get(5)?,
-                    prompt_tokens: r.get(6)?,
-                    completion_tokens: r.get(7)?,
-                    expires_at: r.get(8)?,
-                })
-            },
-        )
+    let row = {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT cache_key, tenant_id, vector_id, model_used, provider,
+                        response_json, prompt_tokens, completion_tokens, expires_at
+                 FROM exact_cache
+                 WHERE cache_key = ?1 AND tenant_id = ?2 AND expires_at > ?3
+                 LIMIT 1",
+            )
+            .map_err(|_| GatewayError::internal("Failed to prepare exact_cache query."))?;
+        stmt.query_row(params![cache_key, tenant_id, now_sec], |r| {
+            Ok(CachedCompletion {
+                cache_key: r.get(0)?,
+                tenant_id: r.get(1)?,
+                vector_id: r.get(2)?,
+                model_used: r.get(3)?,
+                provider: r.get(4)?,
+                response_json: r.get(5)?,
+                prompt_tokens: r.get(6)?,
+                completion_tokens: r.get(7)?,
+                expires_at: r.get(8)?,
+            })
+        })
         .optional()
-        .map_err(|_| GatewayError::internal("Failed to query exact_cache."))?;
+        .map_err(|_| GatewayError::internal("Failed to query exact_cache."))?
+    };
 
     if row.is_some() {
-        let _ = conn.execute(
-            "UPDATE exact_cache SET hit_count = hit_count + 1 WHERE cache_key = ?1 AND tenant_id = ?2",
-            params![cache_key, tenant_id],
-        );
+        bump_exact_cache_hit(conn, cache_key, tenant_id);
     }
 
     Ok(row)
+}
+
+pub struct StoreExactCacheInput<'a> {
+    pub cache_key: &'a str,
+    pub tenant_id: &'a str,
+    pub model_used: &'a str,
+    pub provider: &'a str,
+    pub response_json: &'a str,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub now_sec: i64,
+    pub ttl_sec: i64,
+}
+
+fn store_exact_cache_inner(
+    conn: &Connection,
+    entry: &StoreExactCacheInput<'_>,
+) -> Result<(), GatewayError> {
+    if entry.response_json.is_empty() || entry.response_json.len() > MAX_CACHE_RESPONSE_BYTES {
+        return Ok(());
+    }
+    let expires_at = entry.now_sec + entry.ttl_sec.max(1);
+    let mut stmt = conn
+        .prepare_cached(
+            "INSERT INTO exact_cache (
+               cache_key, tenant_id, vector_id, model_used, provider,
+               response_json, prompt_tokens, completion_tokens,
+               hit_count, created_at, expires_at
+             ) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)
+             ON CONFLICT(cache_key) DO UPDATE SET
+               tenant_id = excluded.tenant_id,
+               model_used = excluded.model_used,
+               provider = excluded.provider,
+               response_json = excluded.response_json,
+               prompt_tokens = excluded.prompt_tokens,
+               completion_tokens = excluded.completion_tokens,
+               expires_at = excluded.expires_at",
+        )
+        .map_err(|_| GatewayError::internal("Failed to prepare exact_cache insert."))?;
+    stmt.execute(params![
+        entry.cache_key,
+        entry.tenant_id,
+        entry.model_used,
+        entry.provider,
+        entry.response_json,
+        entry.prompt_tokens.max(0),
+        entry.completion_tokens.max(0),
+        entry.now_sec,
+        expires_at,
+    ])
+    .map_err(|_| GatewayError::internal("Failed to persist exact_cache entry."))?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -401,38 +519,20 @@ pub fn store_exact_cache(
     now_sec: i64,
     ttl_sec: i64,
 ) -> Result<(), GatewayError> {
-    if response_json.is_empty() || response_json.len() > MAX_CACHE_RESPONSE_BYTES {
-        return Ok(());
-    }
-    let expires_at = now_sec + ttl_sec.max(1);
-    conn.execute(
-        "INSERT INTO exact_cache (
-           cache_key, tenant_id, vector_id, model_used, provider,
-           response_json, prompt_tokens, completion_tokens,
-           hit_count, created_at, expires_at
-         ) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)
-         ON CONFLICT(cache_key) DO UPDATE SET
-           tenant_id = excluded.tenant_id,
-           model_used = excluded.model_used,
-           provider = excluded.provider,
-           response_json = excluded.response_json,
-           prompt_tokens = excluded.prompt_tokens,
-           completion_tokens = excluded.completion_tokens,
-           expires_at = excluded.expires_at",
-        params![
+    store_exact_cache_inner(
+        conn,
+        &StoreExactCacheInput {
             cache_key,
             tenant_id,
             model_used,
             provider,
             response_json,
-            prompt_tokens.max(0),
-            completion_tokens.max(0),
+            prompt_tokens,
+            completion_tokens,
             now_sec,
-            expires_at,
-        ],
+            ttl_sec,
+        },
     )
-    .map_err(|_| GatewayError::internal("Failed to persist exact_cache entry."))?;
-    Ok(())
 }
 
 pub struct TelemetryInput<'a> {
@@ -454,17 +554,16 @@ pub struct TelemetryInput<'a> {
     pub created_at: i64,
 }
 
-/// Records request telemetry into `request_logs`, `hourly_rollups`, and TPM
-/// counters without ever failing the caller.
-pub fn write_telemetry_best_effort(conn: &mut Connection, t: &TelemetryInput<'_>) {
-    let _ = conn.execute(
+fn write_telemetry_best_effort_inner(conn: &Connection, t: &TelemetryInput<'_>) {
+    if let Ok(mut stmt) = conn.prepare_cached(
         "INSERT OR IGNORE INTO request_logs (
            id, tenant_id, api_key_id, route_mode, provider, model_used,
            prompt_ref, experiment_ref, cache_status, status_code, error_code,
            ttft_ms, total_ms, prompt_tokens, completion_tokens,
            estimated_cost_usd, created_at
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0.0, ?16)",
-        params![
+    ) {
+        let _ = stmt.execute(params![
             t.request_id,
             t.tenant_id,
             t.api_key_id,
@@ -481,8 +580,8 @@ pub fn write_telemetry_best_effort(conn: &mut Connection, t: &TelemetryInput<'_>
             t.prompt_tokens.max(0),
             t.completion_tokens.max(0),
             t.created_at,
-        ],
-    );
+        ]);
+    }
 
     let error_count: i64 = if t.status_code >= 400 || t.error_code.is_some() {
         1
@@ -491,7 +590,7 @@ pub fn write_telemetry_best_effort(conn: &mut Connection, t: &TelemetryInput<'_>
     };
     let total_tokens = (t.prompt_tokens.max(0)).saturating_add(t.completion_tokens.max(0));
 
-    let _ = conn.execute(
+    if let Ok(mut stmt) = conn.prepare_cached(
         "INSERT INTO hourly_rollups (
            bucket_hour, provider, cache_status,
            req_count, error_count, sum_ttft_ms, sum_total_ms, sum_tokens
@@ -502,7 +601,8 @@ pub fn write_telemetry_best_effort(conn: &mut Connection, t: &TelemetryInput<'_>
            sum_ttft_ms = sum_ttft_ms + excluded.sum_ttft_ms,
            sum_total_ms = sum_total_ms + excluded.sum_total_ms,
            sum_tokens = sum_tokens + excluded.sum_tokens",
-        params![
+    ) {
+        let _ = stmt.execute(params![
             utc_bucket_hour(t.created_at),
             t.provider,
             t.cache_status,
@@ -510,20 +610,21 @@ pub fn write_telemetry_best_effort(conn: &mut Connection, t: &TelemetryInput<'_>
             t.ttft_ms.unwrap_or(0).max(0),
             t.total_ms.max(0),
             total_tokens,
-        ],
-    );
+        ]);
+    }
 
     if total_tokens > 0 && t.provider != "cache" && t.provider != "none" {
         let minute_bucket = t.created_at.div_euclid(SECONDS_PER_MINUTE);
         let minute_scope_tpm = format!("tpm:{}:{minute_bucket}", t.api_key_id);
         let minute_expires_at = (minute_bucket + 2) * SECONDS_PER_MINUTE;
-        let _ = conn.execute(
+        if let Ok(mut stmt) = conn.prepare_cached(
             "INSERT INTO rate_limit_windows (scope_key, window_type, count, expires_at)
              VALUES (?1, 'tpm', ?2, ?3)
              ON CONFLICT(scope_key, window_type) DO UPDATE SET
                count = count + excluded.count",
-            params![minute_scope_tpm, total_tokens, minute_expires_at],
-        );
+        ) {
+            let _ = stmt.execute(params![minute_scope_tpm, total_tokens, minute_expires_at]);
+        }
     }
 
     if t.provider != "cache" && t.provider != "none" {
@@ -537,7 +638,7 @@ pub fn write_telemetry_best_effort(conn: &mut Connection, t: &TelemetryInput<'_>
                         + (1.0 - PROVIDER_EWMA_ALPHA) * PROVIDER_DEFAULT_EWMA_TTFT_MS
                 })
                 .unwrap_or(PROVIDER_DEFAULT_EWMA_TTFT_MS);
-            let _ = conn.execute(
+            if let Ok(mut stmt) = conn.prepare_cached(
                 "INSERT INTO provider_health (
                    provider, circuit_state, ewma_ttft_ms, consecutive_failures, cooldown_until,
                    daily_requests, daily_tokens, quota_day, last_error_code, updated_at
@@ -566,7 +667,8 @@ pub fn write_telemetry_best_effort(conn: &mut Connection, t: &TelemetryInput<'_>
                    END,
                    last_error_code = NULL,
                    updated_at = MAX(provider_health.updated_at, ?5)",
-                params![
+            ) {
+                let _ = stmt.execute(params![
                     t.provider,
                     initial_ewma,
                     total_tokens,
@@ -574,18 +676,20 @@ pub fn write_telemetry_best_effort(conn: &mut Connection, t: &TelemetryInput<'_>
                     t.created_at,
                     valid_ttft,
                     PROVIDER_EWMA_ALPHA,
-                ],
-            );
+                ]);
+            }
         } else {
             let existing = conn
-                .query_row(
+                .prepare_cached(
                     "SELECT circuit_state, consecutive_failures, cooldown_until,
                             daily_requests, daily_tokens, quota_day, updated_at
                      FROM provider_health
                      WHERE provider = ?1
                      LIMIT 1",
-                    params![t.provider],
-                    |r| {
+                )
+                .ok()
+                .and_then(|mut stmt| {
+                    stmt.query_row(params![t.provider], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, i64>(1)?,
@@ -595,11 +699,11 @@ pub fn write_telemetry_best_effort(conn: &mut Connection, t: &TelemetryInput<'_>
                             r.get::<_, String>(5)?,
                             r.get::<_, i64>(6)?,
                         ))
-                    },
-                )
-                .optional()
-                .ok()
-                .flatten();
+                    })
+                    .optional()
+                    .ok()
+                    .flatten()
+                });
 
             if let Some((
                 prev_state,
@@ -633,7 +737,7 @@ pub fn write_telemetry_best_effort(conn: &mut Connection, t: &TelemetryInput<'_>
                     };
                 let next_updated_at = prev_updated_at.max(t.created_at);
 
-                let _ = conn.execute(
+                if let Ok(mut stmt) = conn.prepare_cached(
                     "UPDATE provider_health
                      SET circuit_state = ?2,
                          consecutive_failures = ?3,
@@ -644,7 +748,8 @@ pub fn write_telemetry_best_effort(conn: &mut Connection, t: &TelemetryInput<'_>
                          last_error_code = ?8,
                          updated_at = ?9
                      WHERE provider = ?1",
-                    params![
+                ) {
+                    let _ = stmt.execute(params![
                         t.provider,
                         next_state,
                         next_failures,
@@ -654,24 +759,68 @@ pub fn write_telemetry_best_effort(conn: &mut Connection, t: &TelemetryInput<'_>
                         next_quota_day,
                         t.error_code,
                         next_updated_at,
-                    ],
-                );
-            } else {
-                let _ = conn.execute(
-                    "INSERT INTO provider_health (
-                       provider, circuit_state, ewma_ttft_ms, consecutive_failures, cooldown_until,
-                       daily_requests, daily_tokens, quota_day, last_error_code, updated_at
-                     ) VALUES (?1, 'CLOSED', ?2, 1, 0, 0, 0, ?3, ?4, ?5)",
-                    params![
-                        t.provider,
-                        PROVIDER_DEFAULT_EWMA_TTFT_MS,
-                        today,
-                        t.error_code,
-                        t.created_at,
-                    ],
-                );
+                    ]);
+                }
+            } else if let Ok(mut stmt) = conn.prepare_cached(
+                "INSERT INTO provider_health (
+                   provider, circuit_state, ewma_ttft_ms, consecutive_failures, cooldown_until,
+                   daily_requests, daily_tokens, quota_day, last_error_code, updated_at
+                 ) VALUES (?1, 'CLOSED', ?2, 1, 0, 0, 0, ?3, ?4, ?5)",
+            ) {
+                let _ = stmt.execute(params![
+                    t.provider,
+                    PROVIDER_DEFAULT_EWMA_TTFT_MS,
+                    today,
+                    t.error_code,
+                    t.created_at,
+                ]);
             }
         }
+    }
+}
+
+/// Records request telemetry into `request_logs`, `hourly_rollups`, and TPM
+/// counters without ever failing the caller.
+pub fn write_telemetry_best_effort(conn: &mut Connection, t: &TelemetryInput<'_>) {
+    write_telemetry_best_effort_inner(conn, t);
+}
+
+/// Consolidates optional `exact_cache` write + telemetry writes into one
+/// `BEGIN IMMEDIATE ... COMMIT` SQLite transaction.
+pub fn store_exact_cache_and_telemetry(
+    conn: &mut Connection,
+    cache_entry: Option<&StoreExactCacheInput<'_>>,
+    telemetry: &TelemetryInput<'_>,
+) {
+    if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+        if let Some(entry) = cache_entry {
+            let _ = store_exact_cache_inner(&tx, entry);
+        }
+        write_telemetry_best_effort_inner(&tx, telemetry);
+        let _ = tx.commit();
+    } else {
+        if let Some(entry) = cache_entry {
+            let _ = store_exact_cache_inner(conn, entry);
+        }
+        write_telemetry_best_effort_inner(conn, telemetry);
+    }
+}
+
+/// Consolidates `exact_cache.hit_count` bump + cache-hit telemetry into one
+/// `BEGIN IMMEDIATE ... COMMIT` SQLite transaction.
+pub fn bump_exact_cache_hit_and_telemetry(
+    conn: &mut Connection,
+    cache_key: &str,
+    tenant_id: &str,
+    telemetry: &TelemetryInput<'_>,
+) {
+    if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+        bump_exact_cache_hit(&tx, cache_key, tenant_id);
+        write_telemetry_best_effort_inner(&tx, telemetry);
+        let _ = tx.commit();
+    } else {
+        bump_exact_cache_hit(conn, cache_key, tenant_id);
+        write_telemetry_best_effort_inner(conn, telemetry);
     }
 }
 
@@ -696,7 +845,7 @@ pub fn load_provider_health(
 ) -> Result<Vec<ProviderHealthRecord>, GatewayError> {
     let today = utc_yyyy_mm_dd(now_sec);
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT provider, circuit_state, ewma_ttft_ms, consecutive_failures, cooldown_until,
                     daily_requests, daily_tokens, quota_day, last_error_code, updated_at
              FROM provider_health

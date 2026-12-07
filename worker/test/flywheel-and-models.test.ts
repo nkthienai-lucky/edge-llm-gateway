@@ -5,7 +5,9 @@ import {
 } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearHealthCacheForTest } from "../src/circuit-breaker";
+import { clearExperimentsCacheForTest } from "../src/experiments";
 import worker from "../src/index";
+import { clearPromptCacheForTest } from "../src/prompts";
 import * as telemetryModule from "../src/telemetry";
 import type { Env } from "../src/types";
 
@@ -97,6 +99,8 @@ async function seedFlywheelSample(opts: {
 describe("M3 Task 1: Flywheel, Feedback, Model Registry, Prompt Toggle, X-GW-Session & Retention", () => {
   beforeEach(async () => {
     clearHealthCacheForTest();
+    clearExperimentsCacheForTest();
+    clearPromptCacheForTest();
     await env.DB.batch([
       env.DB.prepare("DELETE FROM flywheel_samples"),
       env.DB.prepare("DELETE FROM model_versions"),

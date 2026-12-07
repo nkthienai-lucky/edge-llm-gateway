@@ -594,6 +594,7 @@ async fn eval_passes_on_compliant_mock_server_and_writes_metrics() {
         out_metrics: Some(out_metrics.clone()),
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await
     .expect("run_eval compliant");
@@ -638,6 +639,7 @@ async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_n
         out_metrics: None,
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await
     .unwrap();
@@ -704,6 +706,7 @@ async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_n
         out_metrics: None,
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await
     .unwrap();
@@ -728,6 +731,7 @@ async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_n
         out_metrics: None,
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await
     .unwrap();
@@ -752,6 +756,7 @@ async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_n
         out_metrics: None,
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await
     .unwrap();
@@ -776,6 +781,7 @@ async fn eval_fails_on_schema_pass_below_95_and_baseline_regressions_and_exits_n
         out_metrics: None,
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await
     .unwrap();
@@ -955,6 +961,7 @@ async fn eval_rejects_limit_zero_and_enforces_1200ms_p95_cap_without_baseline() 
         out_metrics: None,
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await;
     assert!(limit_zero.is_err());
@@ -978,6 +985,7 @@ async fn eval_rejects_limit_zero_and_enforces_1200ms_p95_cap_without_baseline() 
         out_metrics: None,
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await
     .unwrap();
@@ -1013,6 +1021,7 @@ async fn eval_rejects_limit_zero_and_enforces_1200ms_p95_cap_without_baseline() 
         out_metrics: None,
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await
     .unwrap();
@@ -1290,6 +1299,7 @@ async fn eval_stream_sse_reassembles_split_chunks_tool_calls_and_measures_first_
         out_metrics: None,
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await
     .expect("run_eval streaming SSE");
@@ -1354,6 +1364,7 @@ async fn eval_require_provider_enforces_header_match_and_rejects_empty() {
         out_metrics: None,
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await;
     assert!(empty_err.is_err());
@@ -1418,6 +1429,7 @@ async fn eval_require_provider_enforces_header_match_and_rejects_empty() {
         out_metrics: None,
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await
     .unwrap();
@@ -1445,6 +1457,7 @@ async fn eval_require_provider_enforces_header_match_and_rejects_empty() {
         out_metrics: None,
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await
     .unwrap();
@@ -1480,6 +1493,7 @@ async fn eval_require_provider_enforces_header_match_and_rejects_empty() {
         out_metrics: None,
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await
     .unwrap();
@@ -1557,6 +1571,7 @@ async fn eval_non_streaming_uses_server_ttft_header_while_preserving_wall_ms() {
         out_metrics: None,
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await
     .unwrap();
@@ -1696,6 +1711,7 @@ async fn eval_stream_sse_error_framing_truncation_ttft_tool_calls_and_transport_
         out_metrics: None,
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await
     .unwrap();
@@ -1754,6 +1770,7 @@ async fn eval_stream_sse_error_framing_truncation_ttft_tool_calls_and_transport_
         out_metrics: None,
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await
     .unwrap();
@@ -1794,6 +1811,7 @@ async fn eval_stream_sse_error_framing_truncation_ttft_tool_calls_and_transport_
         out_metrics: None,
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await
     .unwrap();
@@ -1829,6 +1847,7 @@ async fn eval_stream_sse_error_framing_truncation_ttft_tool_calls_and_transport_
         out_metrics: None,
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await
     .unwrap();
@@ -1877,6 +1896,7 @@ async fn eval_stream_sse_error_framing_truncation_ttft_tool_calls_and_transport_
         out_metrics: None,
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await
     .unwrap();
@@ -1930,6 +1950,7 @@ async fn eval_stream_sse_error_framing_truncation_ttft_tool_calls_and_transport_
         out_metrics: None,
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await
     .unwrap();
@@ -1978,6 +1999,7 @@ async fn eval_stream_sse_error_framing_truncation_ttft_tool_calls_and_transport_
         out_metrics: None,
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await
     .unwrap();
@@ -2057,6 +2079,7 @@ async fn eval_sends_cache_bypass_and_no_store_headers() {
         out_metrics: None,
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await
     .unwrap();
@@ -2138,6 +2161,7 @@ async fn eval_max_p95_ms_flag_and_env_allow_2339ms_with_and_without_baseline() {
         out_metrics: None,
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await
     .unwrap();
@@ -2166,6 +2190,7 @@ async fn eval_max_p95_ms_flag_and_env_allow_2339ms_with_and_without_baseline() {
             out_metrics: None,
             delay_ms: 0,
             max_retries: 0,
+            concurrency: 1,
         })
         .await
         .unwrap();
@@ -2196,6 +2221,7 @@ async fn eval_max_p95_ms_flag_and_env_allow_2339ms_with_and_without_baseline() {
         out_metrics: None,
         delay_ms: 0,
         max_retries: 0,
+        concurrency: 1,
     })
     .await
     .unwrap();
@@ -2330,6 +2356,7 @@ async fn eval_rejects_invalid_max_p95_ms_before_sending_http_requests() {
             out_metrics: None,
             delay_ms: 0,
             max_retries: 0,
+            concurrency: 1,
         })
         .await
         .expect_err("invalid max_p95_ms must fail");
@@ -2483,6 +2510,7 @@ async fn eval_delay_ms_parses_default_zero_and_paces_rows() {
         out_metrics: None,
         delay_ms: 25,
         max_retries: 0,
+        concurrency: 1,
     })
     .await
     .expect("run_eval with delay_ms");
@@ -2531,6 +2559,7 @@ async fn eval_max_retries_retries_transient_502_but_never_400_and_validates_boun
         out_metrics: None,
         delay_ms: 0,
         max_retries: 6,
+        concurrency: 1,
     })
     .await
     .expect_err("max_retries > 5 must fail");
@@ -2578,6 +2607,7 @@ async fn eval_max_retries_retries_transient_502_but_never_400_and_validates_boun
         out_metrics: None,
         delay_ms: 0,
         max_retries: 1,
+        concurrency: 1,
     })
     .await
     .expect("run_eval 502 retry");
@@ -2624,6 +2654,7 @@ async fn eval_max_retries_retries_transient_502_but_never_400_and_validates_boun
         out_metrics: None,
         delay_ms: 0,
         max_retries: 2,
+        concurrency: 1,
     })
     .await
     .expect("run_eval 400 fail-fast");
@@ -2680,6 +2711,7 @@ fn make_eval_cfg(
         out_metrics: None,
         delay_ms,
         max_retries,
+        concurrency: 1,
     }
 }
 
@@ -3355,4 +3387,105 @@ async fn eval_max_retries_5_succeeds_and_exhaustion_runs_max_retries_plus_one_at
     assert_eq!(summary_ex["retries"], 2);
     assert_eq!(summary_ex["errors"], 1);
     assert_eq!(summary_ex["passed"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eval_concurrency_runs_in_parallel_and_validates_bounds_and_delay_conflict() {
+    let ds_path = temp_path("eval_concurrency", "jsonl");
+    let mut lines = Vec::new();
+    for idx in 0..8 {
+        lines.push(
+            json!({
+                "id": format!("conc-{idx}"),
+                "task_type": "json_extract",
+                "messages": [{"role": "user", "content": format!("item {idx}")}],
+                "json_schema": {
+                    "type": "object",
+                    "properties": {"ok": {"type": "boolean"}},
+                    "required": ["ok"],
+                    "additionalProperties": false
+                },
+                "expected_json": {"ok": true},
+                "should_abstain": false
+            })
+            .to_string(),
+        );
+    }
+    std::fs::write(&ds_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let in_flight_srv = Arc::clone(&in_flight);
+    let max_srv = Arc::clone(&max_in_flight);
+    let hits_srv = Arc::clone(&hits);
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let cur = Arc::clone(&in_flight_srv);
+            let max_seen = Arc::clone(&max_srv);
+            let cnt = Arc::clone(&hits_srv);
+            async move {
+                let active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                max_seen.fetch_max(active, Ordering::SeqCst);
+                cnt.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+                cur.fetch_sub(1, Ordering::SeqCst);
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "choices": [{"message": {"role": "assistant", "content": "{\"ok\":true}"}}]
+                    })),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base_url = format!("http://{addr}");
+
+    // 1. Validation rejects concurrency 0, 33, and concurrency > 1 with delay_ms > 0 with zero HTTP hits
+    for bad_cfg in [
+        EvalConfig {
+            concurrency: 0,
+            ..make_eval_cfg(ds_path.clone(), base_url.clone(), false, None, 0, 0)
+        },
+        EvalConfig {
+            concurrency: 33,
+            ..make_eval_cfg(ds_path.clone(), base_url.clone(), false, None, 0, 0)
+        },
+        EvalConfig {
+            concurrency: 2,
+            ..make_eval_cfg(ds_path.clone(), base_url.clone(), false, None, 10, 0)
+        },
+    ] {
+        assert!(run_eval(&bad_cfg).await.is_err());
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // 2. concurrency = 4 runs all 8 rows in parallel (max_in_flight > 1) and passes
+    let mut conc_cfg = make_eval_cfg(ds_path.clone(), base_url, false, None, 0, 0);
+    conc_cfg.limit = None;
+    conc_cfg.concurrency = 4;
+    let outcome = run_eval(&conc_cfg).await.expect("concurrent eval succeeds");
+    let _ = std::fs::remove_file(&ds_path);
+
+    assert!(
+        outcome.success,
+        "concurrent eval failed: {}",
+        outcome.stderr
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 8);
+    assert!(
+        max_in_flight.load(Ordering::SeqCst) >= 2,
+        "expected parallel in-flight requests >= 2, got {}",
+        max_in_flight.load(Ordering::SeqCst)
+    );
+    let summary: Value = serde_json::from_str(&outcome.stdout).unwrap();
+    assert_eq!(summary["sample_count"], 8);
+    assert_eq!(summary["schema_pass_rate"], 1.0);
+    assert_eq!(summary["field_f1"], 1.0);
+    assert_eq!(summary["errors"], 0);
 }

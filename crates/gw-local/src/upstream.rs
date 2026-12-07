@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -7,8 +8,11 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 use futures_util::StreamExt;
-use gw_core::scrub_pii;
+use gw_core::scrub_pii_cow;
+use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use unicode_normalization::UnicodeNormalization;
@@ -16,9 +20,10 @@ use url::Url;
 
 use crate::AppState;
 use crate::auth::{AuthContext, GatewayError};
+use crate::cache::CachedCompletionEntry;
 use crate::db::{
-    CachedCompletion, DEFAULT_EXACT_CACHE_TTL_SEC, MAX_CACHE_RESPONSE_BYTES, TelemetryInput,
-    store_exact_cache, unix_now_sec, write_telemetry_best_effort,
+    CachedCompletion, DEFAULT_EXACT_CACHE_TTL_SEC, MAX_CACHE_RESPONSE_BYTES, StoreExactCacheInput,
+    TelemetryInput, store_exact_cache_and_telemetry, unix_now_sec, write_telemetry_best_effort,
 };
 
 const MAX_SCHEMA_DEPTH: usize = 16;
@@ -223,6 +228,29 @@ pub fn sanitize_openai_payload(body: &Value, model: &str) -> Value {
         }
     }
     Value::Object(out)
+}
+
+struct SanitizedOpenAiPayloadRef<'a> {
+    model: &'a str,
+    obj: Option<&'a Map<String, Value>>,
+}
+
+impl serde::Serialize for SanitizedOpenAiPayloadRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("model", self.model)?;
+        if let Some(obj) = self.obj {
+            for &field in OPENAI_CHAT_FIELDS {
+                if let Some(val) = obj.get(field)
+                    && !val.is_null()
+                {
+                    map.serialize_entry(field, val)?;
+                }
+            }
+        }
+        map.end()
+    }
 }
 
 pub fn extract_json_schema_from_response_format(rf: Option<&Value>) -> Option<&Map<String, Value>> {
@@ -454,8 +482,14 @@ fn validate_completion_against_response_format(
     validate_json_against_schema(&parsed, schema, 0).is_ok()
 }
 
-fn extract_usage(val: &Value) -> (i64, i64) {
-    let Some(usage) = val.get("usage").and_then(Value::as_object) else {
+#[derive(Deserialize)]
+struct UsageOnlyResponse {
+    #[serde(default)]
+    usage: Option<Value>,
+}
+
+fn extract_usage_from_opt(usage_val: Option<&Value>) -> (i64, i64) {
+    let Some(usage) = usage_val.and_then(Value::as_object) else {
         return (0, 0);
     };
     let p = usage
@@ -469,6 +503,10 @@ fn extract_usage(val: &Value) -> (i64, i64) {
         .unwrap_or(0)
         .max(0);
     (p, c)
+}
+
+fn extract_usage(val: &Value) -> (i64, i64) {
+    extract_usage_from_opt(val.get("usage"))
 }
 
 fn apply_gw_headers(
@@ -498,32 +536,16 @@ fn apply_gw_headers(
     }
 }
 
-/// Builds a `200` JSON or synthesized OpenAI SSE response from an L1 `exact_cache` hit.
-pub fn build_cache_hit_response(
-    cached: &CachedCompletion,
-    is_stream: bool,
+fn synthesize_sse_bytes(
+    response_json: &[u8],
+    model_used: &str,
+    prompt_tokens: i64,
+    completion_tokens: i64,
     request_id: &str,
-    ttft_ms: i64,
-    prompt_ref: Option<&str>,
-) -> Response {
-    if !is_stream {
-        let mut res = Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "application/json; charset=utf-8")
-            .body(Body::from(cached.response_json.clone()))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-        apply_gw_headers(
-            res.headers_mut(),
-            "cache",
-            &cached.model_used,
-            "HIT-L1",
-            ttft_ms,
-            prompt_ref,
-        );
-        return res;
-    }
-
-    let parsed: Value = serde_json::from_str(&cached.response_json).unwrap_or(json!({}));
+) -> (String, bool) {
+    let parsed: Value = serde_json::from_slice(response_json).unwrap_or(json!({}));
+    let has_id = parsed.get("id").and_then(Value::as_str).is_some();
+    let has_created = parsed.get("created").and_then(Value::as_i64).is_some();
     let completion_id = parsed
         .get("id")
         .and_then(Value::as_str)
@@ -586,14 +608,14 @@ pub fn build_cache_hit_response(
         "id": completion_id,
         "object": "chat.completion.chunk",
         "created": created_sec,
-        "model": cached.model_used,
+        "model": model_used,
         "choices": [{ "index": 0, "delta": delta, "finish_reason": null }]
     });
     let chunk2 = json!({
         "id": completion_id,
         "object": "chat.completion.chunk",
         "created": created_sec,
-        "model": cached.model_used,
+        "model": model_used,
         "choices": [{ "index": 0, "delta": {}, "finish_reason": finish_reason }]
     });
 
@@ -603,27 +625,123 @@ pub fn build_cache_hit_response(
             "id": completion_id,
             "object": "chat.completion.chunk",
             "created": created_sec,
-            "model": cached.model_used,
+            "model": model_used,
             "choices": [],
             "usage": usage
         });
         sse.push_str(&format!("data: {chunk3}\n\n"));
-    } else if cached.prompt_tokens > 0 || cached.completion_tokens > 0 {
+    } else if prompt_tokens > 0 || completion_tokens > 0 {
         let chunk3 = json!({
             "id": completion_id,
             "object": "chat.completion.chunk",
             "created": created_sec,
-            "model": cached.model_used,
+            "model": model_used,
             "choices": [],
             "usage": {
-                "prompt_tokens": cached.prompt_tokens,
-                "completion_tokens": cached.completion_tokens,
-                "total_tokens": cached.prompt_tokens + cached.completion_tokens
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens
             }
         });
         sse.push_str(&format!("data: {chunk3}\n\n"));
     }
     sse.push_str("data: [DONE]\n\n");
+    (sse, has_id && has_created)
+}
+
+/// Builds a `200` JSON or synthesized OpenAI SSE response from an in-memory L1
+/// `CachedCompletionEntry` using zero-copy `Bytes` refcount cloning.
+pub fn build_memory_cache_hit_response(
+    cached: &CachedCompletionEntry,
+    is_stream: bool,
+    request_id: &str,
+    ttft_ms: i64,
+    prompt_ref: Option<&str>,
+) -> Response {
+    if !is_stream {
+        let mut res = Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json; charset=utf-8")
+            .body(Body::from(cached.response_json.clone()))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        apply_gw_headers(
+            res.headers_mut(),
+            "cache",
+            &cached.model_used,
+            "HIT-L1",
+            ttft_ms,
+            prompt_ref,
+        );
+        return res;
+    }
+
+    let body = if let Some(sse) = cached.sse_bytes.get() {
+        Body::from(sse.clone())
+    } else {
+        let (sse, cacheable_sse) = synthesize_sse_bytes(
+            &cached.response_json,
+            &cached.model_used,
+            cached.prompt_tokens,
+            cached.completion_tokens,
+            request_id,
+        );
+        if cacheable_sse {
+            let bytes = cached.sse_bytes.get_or_init(|| Bytes::from(sse));
+            Body::from(bytes.clone())
+        } else {
+            Body::from(sse)
+        }
+    };
+
+    let mut res = Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream; charset=utf-8")
+        .header("cache-control", "no-cache")
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    apply_gw_headers(
+        res.headers_mut(),
+        "cache",
+        &cached.model_used,
+        "HIT-L1",
+        ttft_ms,
+        prompt_ref,
+    );
+    res
+}
+
+/// Builds a `200` JSON or synthesized OpenAI SSE response from an L1 `exact_cache` hit.
+pub fn build_cache_hit_response(
+    cached: &CachedCompletion,
+    is_stream: bool,
+    request_id: &str,
+    ttft_ms: i64,
+    prompt_ref: Option<&str>,
+) -> Response {
+    if !is_stream {
+        let mut res = Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json; charset=utf-8")
+            .body(Body::from(cached.response_json.clone()))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        apply_gw_headers(
+            res.headers_mut(),
+            "cache",
+            &cached.model_used,
+            "HIT-L1",
+            ttft_ms,
+            prompt_ref,
+        );
+        return res;
+    }
+
+    let (sse, _) = synthesize_sse_bytes(
+        cached.response_json.as_bytes(),
+        &cached.model_used,
+        cached.prompt_tokens,
+        cached.completion_tokens,
+        request_id,
+    );
 
     let mut res = Response::builder()
         .status(StatusCode::OK)
@@ -752,25 +870,24 @@ pub async fn call_upstream_and_respond(
         let total_ms = start.elapsed().as_millis() as i64;
         let valid_schema =
             validate_completion_against_response_format(&completion, body.get("response_format"));
+        let should_cache =
+            allow_cache_write && valid_schema && response_json.len() <= MAX_CACHE_RESPONSE_BYTES;
+        let cache_entry = should_cache.then(|| StoreExactCacheInput {
+            cache_key,
+            tenant_id: &auth.tenant_id,
+            model_used,
+            provider: "local-mock",
+            response_json: &response_json,
+            prompt_tokens,
+            completion_tokens,
+            now_sec,
+            ttl_sec: DEFAULT_EXACT_CACHE_TTL_SEC,
+        });
 
         let _ = state.db.with_conn_gw(|conn| {
-            if allow_cache_write && valid_schema && response_json.len() <= MAX_CACHE_RESPONSE_BYTES
-            {
-                let _ = store_exact_cache(
-                    conn,
-                    cache_key,
-                    &auth.tenant_id,
-                    model_used,
-                    "local-mock",
-                    &response_json,
-                    prompt_tokens,
-                    completion_tokens,
-                    now_sec,
-                    DEFAULT_EXACT_CACHE_TTL_SEC,
-                );
-            }
-            write_telemetry_best_effort(
+            store_exact_cache_and_telemetry(
                 conn,
+                cache_entry.as_ref(),
                 &TelemetryInput {
                     request_id,
                     tenant_id: &auth.tenant_id,
@@ -793,11 +910,28 @@ pub async fn call_upstream_and_respond(
             Ok(())
         });
 
+        let resp_bytes = Bytes::from(response_json);
+        if should_cache {
+            state.response_cache.insert(
+                cache_key,
+                &auth.tenant_id,
+                Arc::new(CachedCompletionEntry {
+                    model_used: Arc::from(model_used),
+                    provider: Arc::from("local-mock"),
+                    response_json: resp_bytes.clone(),
+                    prompt_tokens,
+                    completion_tokens,
+                    expires_at: now_sec + DEFAULT_EXACT_CACHE_TTL_SEC,
+                    sse_bytes: std::sync::OnceLock::new(),
+                }),
+            );
+        }
+
         if !is_stream {
             let mut res = Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", "application/json; charset=utf-8")
-                .body(Body::from(response_json))
+                .body(Body::from(resp_bytes))
                 .map_err(|_| GatewayError::internal("Failed to build response."))?;
             apply_gw_headers(
                 res.headers_mut(),
@@ -856,7 +990,10 @@ pub async fn call_upstream_and_respond(
 
     // Live local LLM proxy (e.g. llama-server / Ollama)
     let endpoint = resolve_chat_endpoint(&state.config.llm_base_url)?;
-    let sanitized_payload = sanitize_openai_payload(body, model_used);
+    let sanitized_payload = SanitizedOpenAiPayloadRef {
+        model: model_used,
+        obj: body.as_object(),
+    };
     state.upstream_hits.fetch_add(1, Ordering::SeqCst);
 
     let ttft_timeout = Duration::from_millis(state.config.ttft_timeout_ms.max(1));
@@ -879,7 +1016,7 @@ pub async fn call_upstream_and_respond(
                 .send()
                 .await
                 .map_err(|err| {
-                    let safe_msg = scrub_pii(&err.to_string());
+                    let safe_msg = scrub_pii_cow(&err.to_string()).into_owned();
                     let (status, status_code, code) = if err.is_timeout() {
                         (StatusCode::GATEWAY_TIMEOUT, 504, "upstream_timeout")
                     } else {
@@ -994,48 +1131,76 @@ pub async fn call_upstream_and_respond(
                 "Local upstream returned invalid UTF-8.",
             )
         })?;
-        let parsed: Value = serde_json::from_str(text).map_err(|_| {
-            record_upstream_error(
-                &state,
-                auth,
-                request_id,
-                route_mode,
-                model_used,
-                prompt_ref,
-                cache_status,
-                502,
-                "upstream_error",
-                start,
-                now_sec,
-            );
-            GatewayError::new(
-                StatusCode::BAD_GATEWAY,
-                "upstream_error",
-                "Local upstream returned malformed JSON.",
-            )
-        })?;
-        let (prompt_tokens, completion_tokens) = extract_usage(&parsed);
+        let needs_schema_check =
+            extract_json_schema_from_response_format(body.get("response_format")).is_some();
+        let (prompt_tokens, completion_tokens, valid_schema) = if needs_schema_check {
+            let parsed: Value = serde_json::from_str(text).map_err(|_| {
+                record_upstream_error(
+                    &state,
+                    auth,
+                    request_id,
+                    route_mode,
+                    model_used,
+                    prompt_ref,
+                    cache_status,
+                    502,
+                    "upstream_error",
+                    start,
+                    now_sec,
+                );
+                GatewayError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream_error",
+                    "Local upstream returned malformed JSON.",
+                )
+            })?;
+            let (pt, ct) = extract_usage(&parsed);
+            let valid =
+                validate_completion_against_response_format(&parsed, body.get("response_format"));
+            (pt, ct, valid)
+        } else {
+            let parsed: UsageOnlyResponse = serde_json::from_str(text).map_err(|_| {
+                record_upstream_error(
+                    &state,
+                    auth,
+                    request_id,
+                    route_mode,
+                    model_used,
+                    prompt_ref,
+                    cache_status,
+                    502,
+                    "upstream_error",
+                    start,
+                    now_sec,
+                );
+                GatewayError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream_error",
+                    "Local upstream returned malformed JSON.",
+                )
+            })?;
+            let (pt, ct) = extract_usage_from_opt(parsed.usage.as_ref());
+            (pt, ct, true)
+        };
         let total_ms = start.elapsed().as_millis() as i64;
-        let valid_schema =
-            validate_completion_against_response_format(&parsed, body.get("response_format"));
+        let should_cache =
+            allow_cache_write && valid_schema && bytes.len() <= MAX_CACHE_RESPONSE_BYTES;
+        let cache_entry = should_cache.then(|| StoreExactCacheInput {
+            cache_key,
+            tenant_id: &auth.tenant_id,
+            model_used,
+            provider: "local-llm",
+            response_json: text,
+            prompt_tokens,
+            completion_tokens,
+            now_sec,
+            ttl_sec: DEFAULT_EXACT_CACHE_TTL_SEC,
+        });
 
         let _ = state.db.with_conn_gw(|conn| {
-            if allow_cache_write && valid_schema && bytes.len() <= MAX_CACHE_RESPONSE_BYTES {
-                let _ = store_exact_cache(
-                    conn,
-                    cache_key,
-                    &auth.tenant_id,
-                    model_used,
-                    "local-llm",
-                    text,
-                    prompt_tokens,
-                    completion_tokens,
-                    now_sec,
-                    DEFAULT_EXACT_CACHE_TTL_SEC,
-                );
-            }
-            write_telemetry_best_effort(
+            store_exact_cache_and_telemetry(
                 conn,
+                cache_entry.as_ref(),
                 &TelemetryInput {
                     request_id,
                     tenant_id: &auth.tenant_id,
@@ -1058,10 +1223,27 @@ pub async fn call_upstream_and_respond(
             Ok(())
         });
 
+        let resp_bytes = Bytes::from(bytes);
+        if should_cache {
+            state.response_cache.insert(
+                cache_key,
+                &auth.tenant_id,
+                Arc::new(CachedCompletionEntry {
+                    model_used: Arc::from(model_used),
+                    provider: Arc::from("local-llm"),
+                    response_json: resp_bytes.clone(),
+                    prompt_tokens,
+                    completion_tokens,
+                    expires_at: now_sec + DEFAULT_EXACT_CACHE_TTL_SEC,
+                    sse_bytes: std::sync::OnceLock::new(),
+                }),
+            );
+        }
+
         let mut res = Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "application/json; charset=utf-8")
-            .body(Body::from(bytes))
+            .body(Body::from(resp_bytes))
             .map_err(|_| GatewayError::internal("Failed to build response."))?;
         apply_gw_headers(
             res.headers_mut(),
@@ -1086,7 +1268,7 @@ pub async fn call_upstream_and_respond(
             .send()
             .await
             .map_err(|err| {
-                let safe_msg = scrub_pii(&err.to_string());
+                let safe_msg = scrub_pii_cow(&err.to_string()).into_owned();
                 let (status, status_code, code) = if err.is_timeout() {
                     (StatusCode::GATEWAY_TIMEOUT, 504, "upstream_timeout")
                 } else {
@@ -1147,7 +1329,7 @@ pub async fn call_upstream_and_respond(
                     }
                 }
                 Err(err) => {
-                    let safe_msg = scrub_pii(&err.to_string());
+                    let safe_msg = scrub_pii_cow(&err.to_string()).into_owned();
                     record_upstream_error(
                         state_ref,
                         auth,
@@ -1233,21 +1415,27 @@ pub async fn call_upstream_and_respond(
         let mut capture = SseCacheCollector::new(allow_cache_write, model_used_owned.clone());
         let mut stream_error_code: Option<&'static str> = None;
 
-        capture.push_bytes(&first_chunk);
+        let first_for_capture = first_chunk.clone();
         let mut client_open = tx.send(Ok(first_chunk)).await.is_ok();
+        if client_open {
+            capture.push_bytes(&first_for_capture);
+        }
 
         while client_open {
             match tokio::time::timeout(idle_chunk_timeout, stream.next()).await {
                 Ok(Some(Ok(chunk))) => {
-                    capture.push_bytes(&chunk);
+                    let chunk_for_capture = chunk.clone();
                     if tx.send(Ok(chunk)).await.is_err() {
                         client_open = false;
+                    } else {
+                        capture.push_bytes(&chunk_for_capture);
                     }
                 }
                 Ok(Some(Err(err))) => {
                     stream_error_code = Some("upstream_stream_error");
                     capture.disable_all();
-                    let msg = scrub_pii(&err.to_string());
+                    let err_str = err.to_string();
+                    let msg = scrub_pii_cow(&err_str);
                     let err_event = json!({
                         "error": {
                             "code": "upstream_stream_error",
@@ -1309,32 +1497,36 @@ pub async fn call_upstream_and_respond(
             (0, 0)
         };
 
-        let _ = state_bg.db.with_conn_gw(|conn| {
-            if ok
-                && let Some(completion_val) = collected.completion.take()
-                && validate_completion_against_response_format(
-                    &completion_val,
-                    response_format_owned.as_ref(),
-                )
-                && let Ok(json_str) = serde_json::to_string(&completion_val)
-                && json_str.len() <= MAX_CACHE_RESPONSE_BYTES
-            {
-                let _ = store_exact_cache(
-                    conn,
-                    &cache_key_owned,
-                    &tenant_id,
-                    &model_used_owned,
-                    "local-llm",
-                    &json_str,
-                    prompt_tokens,
-                    completion_tokens,
-                    now_sec,
-                    DEFAULT_EXACT_CACHE_TTL_SEC,
-                );
-            }
+        let cached_json = if ok
+            && let Some(completion_val) = collected.completion.take()
+            && validate_completion_against_response_format(
+                &completion_val,
+                response_format_owned.as_ref(),
+            )
+            && let Ok(json_str) = serde_json::to_string(&completion_val)
+            && json_str.len() <= MAX_CACHE_RESPONSE_BYTES
+        {
+            Some(json_str)
+        } else {
+            None
+        };
 
-            write_telemetry_best_effort(
+        let _ = state_bg.db.with_conn_gw(|conn| {
+            let cache_entry = cached_json.as_deref().map(|json_str| StoreExactCacheInput {
+                cache_key: &cache_key_owned,
+                tenant_id: &tenant_id,
+                model_used: &model_used_owned,
+                provider: "local-llm",
+                response_json: json_str,
+                prompt_tokens,
+                completion_tokens,
+                now_sec,
+                ttl_sec: DEFAULT_EXACT_CACHE_TTL_SEC,
+            });
+
+            store_exact_cache_and_telemetry(
                 conn,
+                cache_entry.as_ref(),
                 &TelemetryInput {
                     request_id: &request_id_owned,
                     tenant_id: &tenant_id,
@@ -1356,6 +1548,22 @@ pub async fn call_upstream_and_respond(
             );
             Ok(())
         });
+
+        if let Some(json_str) = cached_json {
+            state_bg.response_cache.insert(
+                &cache_key_owned,
+                &tenant_id,
+                Arc::new(CachedCompletionEntry {
+                    model_used: Arc::from(model_used_owned.as_str()),
+                    provider: Arc::from("local-llm"),
+                    response_json: Bytes::from(json_str),
+                    prompt_tokens,
+                    completion_tokens,
+                    expires_at: now_sec + DEFAULT_EXACT_CACHE_TTL_SEC,
+                    sse_bytes: std::sync::OnceLock::new(),
+                }),
+            );
+        }
     });
 
     let body_stream = tokio_stream_from_mpsc(rx);
@@ -1395,7 +1603,7 @@ async fn read_bounded_error_preview(resp: reqwest::Response) -> String {
         }
     }
     let preview = String::from_utf8_lossy(&buf);
-    scrub_pii(&preview)
+    scrub_pii_cow(&preview).into_owned()
 }
 
 fn tokio_stream_from_mpsc(
@@ -1407,8 +1615,13 @@ fn tokio_stream_from_mpsc(
 }
 
 async fn read_bounded_upstream_bytes(resp: reqwest::Response) -> Result<Vec<u8>, GatewayError> {
+    let initial_cap = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map(|n| n.min(MAX_UPSTREAM_RESPONSE_BYTES))
+        .unwrap_or(0);
     let mut stream = resp.bytes_stream();
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(initial_cap);
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res.map_err(|err| {
             GatewayError::new(
@@ -1416,7 +1629,7 @@ async fn read_bounded_upstream_bytes(resp: reqwest::Response) -> Result<Vec<u8>,
                 "upstream_error",
                 format!(
                     "Failed reading upstream response: {}",
-                    scrub_pii(&err.to_string())
+                    scrub_pii_cow(&err.to_string())
                 ),
             )
         })?;
@@ -1489,11 +1702,138 @@ struct SseCollectorResult {
     saw_stream_error: bool,
 }
 
-struct SseCacheCollector {
+#[derive(Deserialize)]
+struct SseUsageBorrowed {
+    #[serde(default)]
+    prompt_tokens: Option<i64>,
+    #[serde(default)]
+    completion_tokens: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct SseFunctionBorrowed<'a> {
+    #[serde(borrow, default)]
+    name: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    arguments: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct SseToolCallBorrowed<'a> {
+    #[serde(default)]
+    index: Option<u64>,
+    #[serde(borrow, default)]
+    id: Option<Cow<'a, str>>,
+    #[serde(borrow, default, rename = "type")]
+    call_type: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    function: Option<SseFunctionBorrowed<'a>>,
+}
+
+#[derive(Deserialize)]
+struct SseDeltaBorrowed<'a> {
+    #[serde(borrow, default)]
+    role: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    content: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    tool_calls: Option<Vec<Option<SseToolCallBorrowed<'a>>>>,
+}
+
+#[derive(Deserialize)]
+struct SseChoiceBorrowed<'a> {
+    #[serde(borrow, default)]
+    finish_reason: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    delta: Option<SseDeltaBorrowed<'a>>,
+}
+
+#[derive(Deserialize)]
+struct SseChunkBorrowed<'a> {
+    #[serde(default)]
+    error: Option<IgnoredAny>,
+    #[serde(borrow, default)]
+    id: Option<Cow<'a, str>>,
+    #[serde(default)]
+    created: Option<i64>,
+    #[serde(default)]
+    usage: Option<SseUsageBorrowed>,
+    #[serde(borrow, default)]
+    choices: Option<Vec<Option<SseChoiceBorrowed<'a>>>>,
+}
+
+#[derive(Default)]
+struct SseLineBuffer {
+    buf: Vec<u8>,
+    cursor: usize,
+    frame_data: String,
+    has_data_line: bool,
+}
+
+impl SseLineBuffer {
+    fn unconsumed_len(&self) -> usize {
+        self.buf.len().saturating_sub(self.cursor)
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        if self.cursor >= self.buf.len() {
+            self.buf.clear();
+            self.cursor = 0;
+        } else if self.cursor >= 4096 && self.cursor.saturating_mul(2) >= self.buf.len() {
+            self.buf.copy_within(self.cursor.., 0);
+            self.buf.truncate(self.buf.len() - self.cursor);
+            self.cursor = 0;
+        }
+    }
+
+    fn pop_range(&mut self, eof: bool) -> Option<(usize, usize)> {
+        let slice = &self.buf[self.cursor..];
+        if let Some(rel_pos) = memchr::memchr2(b'\n', b'\r', slice) {
+            let start = self.cursor;
+            let line_end = start + rel_pos;
+            if slice[rel_pos] == b'\n' {
+                self.cursor = line_end + 1;
+                return Some((start, line_end));
+            }
+            if rel_pos + 1 < slice.len() {
+                let consume = if slice[rel_pos + 1] == b'\n' {
+                    rel_pos + 2
+                } else {
+                    rel_pos + 1
+                };
+                self.cursor = start + consume;
+                return Some((start, line_end));
+            }
+            if eof {
+                self.cursor = line_end + 1;
+                return Some((start, line_end));
+            }
+            return None;
+        }
+
+        if eof && self.cursor < self.buf.len() {
+            let start = self.cursor;
+            let end = self.buf.len();
+            self.cursor = end;
+            return Some((start, end));
+        }
+        None
+    }
+
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.cursor = 0;
+        self.frame_data.clear();
+        self.has_data_line = false;
+    }
+}
+
+struct SseCollectorState {
     cache_enabled: bool,
     parse_enabled: bool,
-    pending_utf8: Vec<u8>,
-    buffer: String,
     model_used: String,
     completion_id: Option<String>,
     created: Option<i64>,
@@ -1509,29 +1849,7 @@ struct SseCacheCollector {
     completion_tokens: i64,
 }
 
-impl SseCacheCollector {
-    fn new(allow_cache_write: bool, model_used: String) -> Self {
-        Self {
-            cache_enabled: allow_cache_write,
-            parse_enabled: true,
-            pending_utf8: Vec::new(),
-            buffer: String::new(),
-            model_used,
-            completion_id: None,
-            created: None,
-            role: "assistant".to_string(),
-            content: String::new(),
-            tool_calls: BTreeMap::new(),
-            finish_reason: None,
-            captured_bytes: 0,
-            output_chars: 0,
-            saw_done: false,
-            saw_stream_error: false,
-            prompt_tokens: 0,
-            completion_tokens: 0,
-        }
-    }
-
+impl SseCollectorState {
     fn disable_cache(&mut self) {
         self.cache_enabled = false;
         self.content.clear();
@@ -1542,8 +1860,6 @@ impl SseCacheCollector {
     fn disable_all(&mut self) {
         self.disable_cache();
         self.parse_enabled = false;
-        self.pending_utf8.clear();
-        self.buffer.clear();
     }
 
     fn track_captured_bytes(&mut self, len: usize) -> bool {
@@ -1558,117 +1874,8 @@ impl SseCacheCollector {
         true
     }
 
-    fn push_bytes(&mut self, bytes: &[u8]) {
-        if !self.parse_enabled || bytes.is_empty() {
-            return;
-        }
-        if self.pending_utf8.len().saturating_add(bytes.len()) > MAX_CACHE_RESPONSE_BYTES * 4 {
-            self.disable_all();
-            return;
-        }
-
-        let owned_buf;
-        let slice: &[u8] = if self.pending_utf8.is_empty() {
-            bytes
-        } else {
-            let mut combined = std::mem::take(&mut self.pending_utf8);
-            combined.extend_from_slice(bytes);
-            owned_buf = combined;
-            &owned_buf
-        };
-
-        match std::str::from_utf8(slice) {
-            Ok(text) => self.push_text(text),
-            Err(err) => {
-                if err.error_len().is_some() {
-                    self.disable_all();
-                    return;
-                }
-                let valid_up_to = err.valid_up_to();
-                let trailing = &slice[valid_up_to..];
-                if trailing.len() > MAX_CACHE_RESPONSE_BYTES * 4 {
-                    self.disable_all();
-                    return;
-                }
-                self.pending_utf8.extend_from_slice(trailing);
-                if valid_up_to > 0 {
-                    let Ok(valid_str) = std::str::from_utf8(&slice[..valid_up_to]) else {
-                        self.disable_all();
-                        return;
-                    };
-                    self.push_text(valid_str);
-                }
-            }
-        }
-    }
-
-    fn push_text(&mut self, text: &str) {
-        if !self.parse_enabled || text.is_empty() {
-            return;
-        }
-        if self.buffer.len().saturating_add(text.len()) > MAX_CACHE_RESPONSE_BYTES * 4 {
-            self.disable_all();
-            return;
-        }
-        self.buffer.push_str(text);
-        let frames = self.take_sse_frames(false);
-        for frame in frames {
-            self.process_frame(&frame);
-            if !self.parse_enabled {
-                return;
-            }
-        }
-    }
-
-    /// Normalizes `\r\n` and `\r` to `\n` while holding a trailing `\r` across chunks
-    /// when not flushing, matching `extractSseFrames` in `worker/src/stream.ts`.
-    fn take_sse_frames(&mut self, flush: bool) -> Vec<String> {
-        let has_trailing_cr = !flush && self.buffer.ends_with('\r');
-        let head = if has_trailing_cr {
-            &self.buffer[..self.buffer.len() - 1]
-        } else {
-            self.buffer.as_str()
-        };
-        let mut normalized = head.replace("\r\n", "\n").replace('\r', "\n");
-        if has_trailing_cr {
-            normalized.push('\r');
-        }
-
-        if flush {
-            self.buffer.clear();
-            return normalized
-                .split("\n\n")
-                .filter(|f| !f.is_empty())
-                .map(ToOwned::to_owned)
-                .collect();
-        }
-
-        let mut frames = Vec::new();
-        let mut start = 0;
-        while let Some(rel_idx) = normalized[start..].find("\n\n") {
-            let end = start + rel_idx;
-            if end > start {
-                frames.push(normalized[start..end].to_string());
-            }
-            start = end + 2;
-        }
-        self.buffer = normalized[start..].to_string();
-        frames
-    }
-
-    fn process_frame(&mut self, frame: &str) {
-        let mut data_lines = Vec::new();
-        for line in frame.lines() {
-            if let Some(rest) = line.strip_prefix("data:") {
-                data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
-            }
-        }
-        if data_lines.is_empty() {
-            return;
-        }
-
-        let joined = data_lines.join("\n");
-        let payload = joined.trim();
+    fn dispatch_payload(&mut self, raw_payload: &str) {
+        let payload = raw_payload.trim();
         if payload.is_empty() {
             return;
         }
@@ -1677,74 +1884,56 @@ impl SseCacheCollector {
             return;
         }
 
-        let Ok(val) = serde_json::from_str::<Value>(payload) else {
+        let Ok(chunk) = serde_json::from_str::<SseChunkBorrowed<'_>>(payload) else {
             self.disable_cache();
             return;
         };
-        let Some(obj) = val.as_object() else {
-            self.disable_cache();
-            return;
-        };
-        if obj.get("error").is_some_and(|v| !v.is_null()) {
+        if chunk.error.is_some() {
             self.saw_stream_error = true;
             self.disable_cache();
             return;
         }
 
-        if let Some(usage) = obj.get("usage").and_then(Value::as_object) {
-            if let Some(p) = usage
-                .get("prompt_tokens")
-                .and_then(Value::as_i64)
-                .filter(|&v| v > 0)
-            {
+        if let Some(usage) = chunk.usage {
+            if let Some(p) = usage.prompt_tokens.filter(|&v| v > 0) {
                 self.prompt_tokens = p;
             }
-            if let Some(c) = usage
-                .get("completion_tokens")
-                .and_then(Value::as_i64)
-                .filter(|&v| v > 0)
-            {
+            if let Some(c) = usage.completion_tokens.filter(|&v| v > 0) {
                 self.completion_tokens = c;
             }
         }
 
         if self.cache_enabled
             && self.completion_id.is_none()
-            && let Some(id) = obj
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
+            && let Some(id) = chunk.id.as_deref().filter(|s| !s.is_empty())
         {
             self.completion_id = Some(id.to_string());
         }
         if self.cache_enabled
             && self.created.is_none()
-            && let Some(created) = obj.get("created").and_then(Value::as_i64)
+            && let Some(created) = chunk.created
         {
             self.created = Some(created);
         }
 
-        if let Some(choice) = obj
-            .get("choices")
-            .and_then(Value::as_array)
+        if let Some(choice) = chunk
+            .choices
+            .as_ref()
             .and_then(|c| c.first())
-            .and_then(Value::as_object)
+            .and_then(Option::as_ref)
         {
             if self.cache_enabled
-                && let Some(fr) = choice.get("finish_reason").and_then(Value::as_str)
+                && let Some(fr) = choice.finish_reason.as_deref()
             {
                 self.finish_reason = Some(fr.to_string());
             }
-            if let Some(delta) = choice.get("delta").and_then(Value::as_object) {
+            if let Some(delta) = choice.delta.as_ref() {
                 if self.cache_enabled
-                    && let Some(role) = delta
-                        .get("role")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
+                    && let Some(role) = delta.role.as_deref().filter(|s| !s.is_empty())
                 {
                     self.role = role.to_string();
                 }
-                if let Some(delta_content) = delta.get("content").and_then(Value::as_str)
+                if let Some(delta_content) = delta.content.as_deref()
                     && !delta_content.is_empty()
                 {
                     self.output_chars = self
@@ -1754,28 +1943,23 @@ impl SseCacheCollector {
                         self.content.push_str(delta_content);
                     }
                 }
-                if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                if let Some(tool_calls) = delta.tool_calls.as_ref() {
                     for raw_tc in tool_calls {
-                        let Some(tc) = raw_tc.as_object() else {
+                        let Some(tc) = raw_tc.as_ref() else {
                             continue;
                         };
-                        let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                        let id = tc
-                            .get("id")
-                            .and_then(Value::as_str)
+                        let idx = tc.index.unwrap_or(0) as usize;
+                        let id = tc.id.as_deref().filter(|s| !s.is_empty());
+                        let call_type = tc.call_type.as_deref().filter(|s| !s.is_empty());
+                        let fn_name = tc
+                            .function
+                            .as_ref()
+                            .and_then(|f| f.name.as_deref())
                             .filter(|s| !s.is_empty());
-                        let call_type = tc
-                            .get("type")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty());
-                        let fn_obj = tc.get("function").and_then(Value::as_object);
-                        let fn_name = fn_obj
-                            .and_then(|f| f.get("name"))
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty());
-                        let fn_args = fn_obj
-                            .and_then(|f| f.get("arguments"))
-                            .and_then(Value::as_str)
+                        let fn_args = tc
+                            .function
+                            .as_ref()
+                            .and_then(|f| f.arguments.as_deref())
                             .filter(|s| !s.is_empty());
 
                         if let Some(name_str) = fn_name {
@@ -1817,36 +2001,125 @@ impl SseCacheCollector {
             }
         }
     }
+}
+
+struct SseCacheCollector {
+    line_buf: SseLineBuffer,
+    state: SseCollectorState,
+}
+
+impl SseCacheCollector {
+    fn new(allow_cache_write: bool, model_used: String) -> Self {
+        Self {
+            line_buf: SseLineBuffer::default(),
+            state: SseCollectorState {
+                cache_enabled: allow_cache_write,
+                parse_enabled: true,
+                model_used,
+                completion_id: None,
+                created: None,
+                role: "assistant".to_string(),
+                content: String::new(),
+                tool_calls: BTreeMap::new(),
+                finish_reason: None,
+                captured_bytes: 0,
+                output_chars: 0,
+                saw_done: false,
+                saw_stream_error: false,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+            },
+        }
+    }
+
+    fn disable_all(&mut self) {
+        self.line_buf.clear();
+        self.state.disable_all();
+    }
+
+    fn process_line(&mut self, start: usize, end: usize) {
+        let Ok(line) = std::str::from_utf8(&self.line_buf.buf[start..end]) else {
+            self.disable_all();
+            return;
+        };
+        if line.is_empty() {
+            if self.line_buf.has_data_line {
+                self.line_buf.has_data_line = false;
+                self.state.dispatch_payload(&self.line_buf.frame_data);
+                self.line_buf.frame_data.clear();
+            }
+            return;
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            let data = rest.strip_prefix(' ').unwrap_or(rest);
+            if self.line_buf.frame_data.len().saturating_add(data.len())
+                > MAX_CACHE_RESPONSE_BYTES * 4
+            {
+                self.disable_all();
+                return;
+            }
+            if self.line_buf.has_data_line {
+                self.line_buf.frame_data.push('\n');
+            }
+            self.line_buf.frame_data.push_str(data);
+            self.line_buf.has_data_line = true;
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        if !self.state.parse_enabled || bytes.is_empty() {
+            return;
+        }
+        self.line_buf.compact_if_needed();
+        if self.line_buf.unconsumed_len().saturating_add(bytes.len()) > MAX_CACHE_RESPONSE_BYTES * 4
+        {
+            self.disable_all();
+            return;
+        }
+        self.line_buf.buf.extend_from_slice(bytes);
+
+        while let Some((start, end)) = self.line_buf.pop_range(false) {
+            self.process_line(start, end);
+            if !self.state.parse_enabled {
+                self.disable_all();
+                return;
+            }
+        }
+    }
 
     fn finish(mut self) -> SseCollectorResult {
-        if !self.pending_utf8.is_empty() {
-            self.disable_all();
-        } else if self.parse_enabled && !self.buffer.is_empty() {
-            let frames = self.take_sse_frames(true);
-            for frame in frames {
-                self.process_frame(&frame);
-                if !self.parse_enabled {
+        if self.state.parse_enabled && self.line_buf.unconsumed_len() > 0 {
+            while let Some((start, end)) = self.line_buf.pop_range(true) {
+                self.process_line(start, end);
+                if !self.state.parse_enabled {
+                    self.disable_all();
                     break;
                 }
             }
         }
+        if self.state.parse_enabled && self.line_buf.has_data_line {
+            self.line_buf.has_data_line = false;
+            self.state.dispatch_payload(&self.line_buf.frame_data);
+            self.line_buf.frame_data.clear();
+        }
 
-        let completion = if self.cache_enabled
-            && self.parse_enabled
-            && self.saw_done
-            && !self.saw_stream_error
-            && (!self.content.is_empty() || !self.tool_calls.is_empty())
+        let state = self.state;
+        let completion = if state.cache_enabled
+            && state.parse_enabled
+            && state.saw_done
+            && !state.saw_stream_error
+            && (!state.content.is_empty() || !state.tool_calls.is_empty())
         {
             let mut message = Map::new();
-            message.insert("role".to_string(), Value::String(self.role));
-            if !self.tool_calls.is_empty() {
-                let content_val = if self.content.is_empty() {
+            message.insert("role".to_string(), Value::String(state.role));
+            if !state.tool_calls.is_empty() {
+                let content_val = if state.content.is_empty() {
                     Value::Null
                 } else {
-                    Value::String(self.content)
+                    Value::String(state.content)
                 };
                 message.insert("content".to_string(), content_val);
-                let tool_calls_arr: Vec<Value> = self
+                let tool_calls_arr: Vec<Value> = state
                     .tool_calls
                     .into_iter()
                     .map(|(idx, tc)| {
@@ -1862,10 +2135,10 @@ impl SseCacheCollector {
                     .collect();
                 message.insert("tool_calls".to_string(), Value::Array(tool_calls_arr));
             } else {
-                message.insert("content".to_string(), Value::String(self.content));
+                message.insert("content".to_string(), Value::String(state.content));
             }
 
-            let finish_reason = self.finish_reason.unwrap_or_else(|| {
+            let finish_reason = state.finish_reason.unwrap_or_else(|| {
                 if message.contains_key("tool_calls") {
                     "tool_calls".to_string()
                 } else {
@@ -1874,19 +2147,19 @@ impl SseCacheCollector {
             });
 
             Some(json!({
-                "id": self.completion_id.unwrap_or_else(|| "chatcmpl-local-stream".to_string()),
+                "id": state.completion_id.unwrap_or_else(|| "chatcmpl-local-stream".to_string()),
                 "object": "chat.completion",
-                "created": self.created.unwrap_or_else(unix_now_sec),
-                "model": self.model_used,
+                "created": state.created.unwrap_or_else(unix_now_sec),
+                "model": state.model_used,
                 "choices": [{
                     "index": 0,
                     "message": Value::Object(message),
                     "finish_reason": finish_reason
                 }],
                 "usage": {
-                    "prompt_tokens": self.prompt_tokens,
-                    "completion_tokens": self.completion_tokens,
-                    "total_tokens": self.prompt_tokens + self.completion_tokens
+                    "prompt_tokens": state.prompt_tokens,
+                    "completion_tokens": state.completion_tokens,
+                    "total_tokens": state.prompt_tokens + state.completion_tokens
                 }
             }))
         } else {
@@ -1895,10 +2168,10 @@ impl SseCacheCollector {
 
         SseCollectorResult {
             completion,
-            prompt_tokens: self.prompt_tokens,
-            completion_tokens: self.completion_tokens,
-            output_chars: self.output_chars,
-            saw_stream_error: self.saw_stream_error,
+            prompt_tokens: state.prompt_tokens,
+            completion_tokens: state.completion_tokens,
+            output_chars: state.output_chars,
+            saw_stream_error: state.saw_stream_error,
         }
     }
 }

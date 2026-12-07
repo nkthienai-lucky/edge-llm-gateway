@@ -6,6 +6,7 @@ export const MAX_COOLDOWN_SEC = 300;
 export const FAILURE_THRESHOLD = 3;
 export const EWMA_ALPHA = 0.25;
 export const DEFAULT_EWMA_TTFT_MS = 500;
+export const MODAL_WARM_TTL_SEC = 90;
 
 export const ALL_PROVIDER_IDS: readonly ProviderId[] = [
   "groq",
@@ -63,6 +64,7 @@ function defaultHealthRow(
     quota_day: today,
     last_error_code: null,
     updated_at: nowSec,
+    warm_until: 0,
   };
 }
 
@@ -133,7 +135,7 @@ export async function loadProviderHealth(
     .prepare(
       `SELECT provider, circuit_state, ewma_ttft_ms, consecutive_failures,
               cooldown_until, daily_requests, daily_tokens, quota_day,
-              last_error_code, updated_at
+              last_error_code, updated_at, warm_until
        FROM provider_health`,
     )
     .all<ProviderHealthRow>();
@@ -182,6 +184,88 @@ function computeNextCooldownSec(
   return Math.max(BASE_COOLDOWN_SEC, retryFloor);
 }
 
+export function updateHealthCacheFromRow(
+  db: D1Database,
+  provider: ProviderId,
+  row: ProviderHealthRow | null | undefined,
+): void {
+  if (row && healthCache !== null && healthCacheDb === db) {
+    healthCache.set(provider, { ...row });
+  }
+}
+
+/**
+ * Builds a single-round-trip D1 `UPSERT ... RETURNING *` statement for a
+ * successful provider invocation (no pre-SELECT needed). Also bumps
+ * `warm_until` to `MAX(warm_until, nowSec + 90)` for `modal-vllm`.
+ */
+export function buildProviderOutcomeSuccessStatement(
+  db: D1Database,
+  provider: ProviderId,
+  ttftMs: number | null,
+  nowSec: number,
+  tokensDelta = 0,
+): D1PreparedStatement {
+  const ts = normalizeNowSec(nowSec);
+  const today = utcDateYYYYMMDD(ts);
+  const safeTokensDelta =
+    Number.isFinite(tokensDelta) && tokensDelta > 0
+      ? Math.floor(tokensDelta)
+      : 0;
+  const validTtft =
+    ttftMs !== null && Number.isFinite(ttftMs) && ttftMs >= 0 ? ttftMs : null;
+  const initialEwma =
+    validTtft !== null
+      ? EWMA_ALPHA * validTtft + (1 - EWMA_ALPHA) * DEFAULT_EWMA_TTFT_MS
+      : DEFAULT_EWMA_TTFT_MS;
+  const warmUntilTarget = provider === "modal-vllm" ? ts + MODAL_WARM_TTL_SEC : 0;
+
+  return db
+    .prepare(
+      `INSERT INTO provider_health (
+         provider, circuit_state, ewma_ttft_ms, consecutive_failures,
+         cooldown_until, daily_requests, daily_tokens, quota_day,
+         last_error_code, updated_at, warm_until
+       ) VALUES (?1, 'CLOSED', ?2, 0, 0, 1, ?3, ?4, NULL, ?5, ?8)
+       ON CONFLICT(provider) DO UPDATE SET
+         circuit_state = 'CLOSED',
+         ewma_ttft_ms = CASE
+           WHEN ?6 IS NOT NULL THEN (?7 * ?6 + (1.0 - ?7) * provider_health.ewma_ttft_ms)
+           ELSE provider_health.ewma_ttft_ms
+         END,
+         consecutive_failures = 0,
+         cooldown_until = 0,
+         daily_requests = CASE
+           WHEN provider_health.quota_day < excluded.quota_day THEN 1
+           WHEN provider_health.quota_day = excluded.quota_day THEN provider_health.daily_requests + 1
+           ELSE provider_health.daily_requests
+         END,
+         daily_tokens = CASE
+           WHEN provider_health.quota_day < excluded.quota_day THEN ?3
+           WHEN provider_health.quota_day = excluded.quota_day THEN provider_health.daily_tokens + ?3
+           ELSE provider_health.daily_tokens
+         END,
+         quota_day = CASE
+           WHEN provider_health.quota_day < excluded.quota_day THEN excluded.quota_day
+           ELSE provider_health.quota_day
+         END,
+         last_error_code = NULL,
+         updated_at = MAX(provider_health.updated_at, excluded.updated_at),
+         warm_until = MAX(provider_health.warm_until, excluded.warm_until)
+       RETURNING *`,
+    )
+    .bind(
+      provider,
+      initialEwma,
+      safeTokensDelta,
+      today,
+      ts,
+      validTtft,
+      EWMA_ALPHA,
+      warmUntilTarget,
+    );
+}
+
 /**
  * Records an upstream provider outcome, transitions the circuit breaker
  * state machine in D1, and updates the isolate cache immediately.
@@ -198,78 +282,39 @@ export async function recordProviderOutcome(
 ): Promise<void> {
   const ts = normalizeNowSec(nowSec);
   const today = utcDateYYYYMMDD(ts);
-  const safeTokensDelta =
-    Number.isFinite(tokensDelta) && tokensDelta > 0
-      ? Math.floor(tokensDelta)
-      : 0;
-
-  const existing = await db
-    .prepare(
-      `SELECT provider, circuit_state, ewma_ttft_ms, consecutive_failures,
-              cooldown_until, daily_requests, daily_tokens, quota_day,
-              last_error_code, updated_at
-       FROM provider_health
-       WHERE provider = ?1
-       LIMIT 1`,
-    )
-    .bind(provider)
-    .first<ProviderHealthRow>();
-
-  const prev = existing
-    ? normalizeRowForToday(existing, today)
-    : defaultHealthRow(provider, today, ts);
-
-  const effectiveState: CircuitState =
-    prev.circuit_state === "OPEN" && ts >= prev.cooldown_until
-      ? "HALF_OPEN"
-      : prev.circuit_state;
 
   let returnedRow: ProviderHealthRow | null = null;
 
   if (ok) {
-    const validTtft =
-      ttftMs !== null && Number.isFinite(ttftMs) && ttftMs >= 0 ? ttftMs : null;
-    const initialEwma =
-      validTtft !== null
-        ? EWMA_ALPHA * validTtft + (1 - EWMA_ALPHA) * prev.ewma_ttft_ms
-        : prev.ewma_ttft_ms;
-
-    returnedRow = await db
-      .prepare(
-        `INSERT INTO provider_health (
-           provider, circuit_state, ewma_ttft_ms, consecutive_failures,
-           cooldown_until, daily_requests, daily_tokens, quota_day,
-           last_error_code, updated_at
-         ) VALUES (?1, 'CLOSED', ?2, 0, 0, 1, ?3, ?4, NULL, ?5)
-         ON CONFLICT(provider) DO UPDATE SET
-           circuit_state = 'CLOSED',
-           ewma_ttft_ms = CASE
-             WHEN ?6 IS NOT NULL THEN (?7 * ?6 + (1.0 - ?7) * provider_health.ewma_ttft_ms)
-             ELSE provider_health.ewma_ttft_ms
-           END,
-           consecutive_failures = 0,
-           cooldown_until = 0,
-           daily_requests = CASE
-             WHEN provider_health.quota_day < excluded.quota_day THEN 1
-             WHEN provider_health.quota_day = excluded.quota_day THEN provider_health.daily_requests + 1
-             ELSE provider_health.daily_requests
-           END,
-           daily_tokens = CASE
-             WHEN provider_health.quota_day < excluded.quota_day THEN ?3
-             WHEN provider_health.quota_day = excluded.quota_day THEN provider_health.daily_tokens + ?3
-             ELSE provider_health.daily_tokens
-           END,
-           quota_day = CASE
-             WHEN provider_health.quota_day < excluded.quota_day THEN excluded.quota_day
-             ELSE provider_health.quota_day
-           END,
-           last_error_code = NULL,
-           updated_at = MAX(provider_health.updated_at, excluded.updated_at)
-         RETURNING *`,
-      )
-      .bind(provider, initialEwma, safeTokensDelta, today, ts, validTtft, EWMA_ALPHA)
-      .first<ProviderHealthRow>();
+    returnedRow = await buildProviderOutcomeSuccessStatement(
+      db,
+      provider,
+      ttftMs,
+      ts,
+      tokensDelta,
+    ).first<ProviderHealthRow>();
   } else {
+    const existing = await db
+      .prepare(
+        `SELECT provider, circuit_state, ewma_ttft_ms, consecutive_failures,
+                cooldown_until, daily_requests, daily_tokens, quota_day,
+                last_error_code, updated_at, warm_until
+         FROM provider_health
+         WHERE provider = ?1
+         LIMIT 1`,
+      )
+      .bind(provider)
+      .first<ProviderHealthRow>();
+
+    const prev = existing
+      ? normalizeRowForToday(existing, today)
+      : defaultHealthRow(provider, today, ts);
+
+    const effectiveState: CircuitState =
+      prev.circuit_state === "OPEN" && ts >= prev.cooldown_until
+        ? "HALF_OPEN"
+        : prev.circuit_state;
+
     const nextFailures = prev.consecutive_failures + 1;
     const shouldOpen =
       effectiveState === "HALF_OPEN" ||
@@ -297,8 +342,8 @@ export async function recordProviderOutcome(
         `INSERT INTO provider_health (
            provider, circuit_state, ewma_ttft_ms, consecutive_failures,
            cooldown_until, daily_requests, daily_tokens, quota_day,
-           last_error_code, updated_at
-         ) VALUES (?1, ?2, ?3, 1, ?4, 0, 0, ?5, ?6, ?7)
+           last_error_code, updated_at, warm_until
+         ) VALUES (?1, ?2, ?3, 1, ?4, 0, 0, ?5, ?6, ?7, 0)
          ON CONFLICT(provider) DO UPDATE SET
            circuit_state = CASE
              WHEN provider_health.circuit_state = 'OPEN'
@@ -354,7 +399,5 @@ export async function recordProviderOutcome(
 
   // Synchronously update isolate cache if active so same-isolate calls observe
   // transitions immediately without waiting for TTL expiry or extra D1 reads.
-  if (returnedRow && healthCache !== null && healthCacheDb === db) {
-    healthCache.set(provider, { ...returnedRow });
-  }
+  updateHealthCacheFromRow(db, provider, returnedRow);
 }

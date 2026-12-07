@@ -96,7 +96,8 @@ CREATE TABLE IF NOT EXISTS provider_health (
   daily_tokens    INTEGER NOT NULL DEFAULT 0,
   quota_day       TEXT NOT NULL,                 -- 'YYYY-MM-DD' UTC
   last_error_code TEXT,
-  updated_at      INTEGER NOT NULL
+  updated_at      INTEGER NOT NULL,
+  warm_until      INTEGER NOT NULL DEFAULT 0     -- 0006_m8_modal_warm_until.sql
 );
 ```
 
@@ -210,6 +211,9 @@ CREATE TABLE IF NOT EXISTS model_versions (
 -- 0005_m3_flywheel_registry.sql
 ALTER TABLE model_versions ADD COLUMN abstention_accuracy REAL NOT NULL DEFAULT 0.0;
 ALTER TABLE model_versions ADD COLUMN teacher_field_f1 REAL;
+
+-- 0006_m8_modal_warm_until.sql
+ALTER TABLE provider_health ADD COLUMN warm_until INTEGER NOT NULL DEFAULT 0;
 ```
 
 > **Ghi chú `provider_health`:** Bảng lưu trạng thái Circuit Breaker & quota ngày UTC cho toàn bộ 12 `ProviderId`, bao gồm cả `custom-openai` và `proxyllm` (ngoài nhóm free-tier mặc định).

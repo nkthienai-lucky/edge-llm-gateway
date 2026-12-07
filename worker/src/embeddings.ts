@@ -10,6 +10,7 @@ import {
   checkAndIncrementRateLimit,
   estimateInputTokens,
   estimateRequestCostUsd,
+  type RateLimitSnapshot,
 } from "./ratelimit";
 import { writeTelemetryWaitUntil } from "./telemetry";
 import type { AuthContext, Env } from "./types";
@@ -176,6 +177,7 @@ export async function handleEmbeddings(
   ctx: ExecutionContext,
   auth: AuthContext,
   requestId: string,
+  rateLimitSnapshot?: RateLimitSnapshot,
 ): Promise<Response> {
   if (!auth.scopes.includes("embed")) {
     throw new GatewayError(
@@ -200,7 +202,13 @@ export async function handleEmbeddings(
     req.headers.get("x-data-privacy")?.trim().toLowerCase() === "strict" ||
     auth.privacyMode === "strict";
   try {
-    await checkAndIncrementRateLimit(env.DB, auth, estTokens, nowSec);
+    await checkAndIncrementRateLimit(
+      env.DB,
+      auth,
+      estTokens,
+      nowSec,
+      rateLimitSnapshot,
+    );
   } catch (err) {
     if (err instanceof GatewayError && err.status === 429) {
       emitRateLimit429TelemetryWaitUntil(ctx, env, auth, {

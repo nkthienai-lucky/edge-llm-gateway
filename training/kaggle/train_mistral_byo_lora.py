@@ -351,9 +351,29 @@ def validate_cf_adapter_dir(adapter_dir: Path | str) -> dict[str, Any]:
     }
 
 
-def _build_sft_config(sft_config_cls: Any, *, max_seq_length: int, **kwargs: Any) -> Any:
+def _filter_supported_kwargs(fn_or_cls: Any, kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    if not kwargs:
+        return {}
+    try:
+        params = inspect.signature(fn_or_cls).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(kwargs)
+    return {k: v for k, v in kwargs.items() if k in params}
+
+
+def _build_sft_config(
+    sft_config_cls: Any,
+    *,
+    max_seq_length: int,
+    optional_kwargs: Mapping[str, Any] | None = None,
+    **kwargs: Any,
+) -> Any:
     params = inspect.signature(sft_config_cls).parameters
     cfg_kwargs = dict(kwargs)
+    if optional_kwargs:
+        cfg_kwargs.update(_filter_supported_kwargs(sft_config_cls, optional_kwargs))
     if "max_length" in params:
         cfg_kwargs["max_length"] = max_seq_length
     elif "max_seq_length" in params:
@@ -420,15 +440,30 @@ def _run_kaggle_qlora_training(
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
 
+        model_extra_kwargs = _filter_supported_kwargs(
+            AutoModelForCausalLM.from_pretrained,
+            {"attn_implementation": "sdpa"},
+        )
         model = AutoModelForCausalLM.from_pretrained(
             cfg.base_model,
             quantization_config=bnb_config,
             torch_dtype=torch.float16,
             device_map="auto",
             trust_remote_code=False,
+            **model_extra_kwargs,
         )
         model.config.use_cache = False
-        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=cfg.gradient_checkpointing)
+        kbit_extra_kwargs = _filter_supported_kwargs(
+            prepare_model_for_kbit_training,
+            {"gradient_checkpointing_kwargs": {"use_reentrant": False}}
+            if cfg.gradient_checkpointing
+            else {},
+        )
+        model = prepare_model_for_kbit_training(
+            model,
+            use_gradient_checkpointing=cfg.gradient_checkpointing,
+            **kbit_extra_kwargs,
+        )
 
         lora_cfg = LoraConfig(
             r=cfg.lora_r,
@@ -451,9 +486,18 @@ def _run_kaggle_qlora_training(
         ]
         dataset = Dataset.from_list(texts)
 
+        optional_sft_kwargs: dict[str, Any] = {
+            "packing": True,
+            "dataloader_num_workers": 2,
+            "dataloader_pin_memory": True,
+        }
+        if cfg.gradient_checkpointing:
+            optional_sft_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
+
         sft_args = _build_sft_config(
             SFTConfig,
             max_seq_length=cfg.max_seq_length,
+            optional_kwargs=optional_sft_kwargs,
             output_dir=str(checkpoint_dir),
             per_device_train_batch_size=cfg.per_device_train_batch_size,
             gradient_accumulation_steps=cfg.gradient_accumulation_steps,

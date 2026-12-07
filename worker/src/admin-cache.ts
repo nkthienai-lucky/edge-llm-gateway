@@ -1,6 +1,7 @@
 import { deleteUpstashCacheKeys } from "./cache";
 import { clearHealthCache } from "./circuit-breaker";
 import { GatewayError } from "./errors";
+import { UTF8_DECODER_FATAL, combineChunks } from "./utils";
 import type { Env } from "./types";
 
 const DEFAULT_MAX_REQUEST_BYTES = 65536;
@@ -77,18 +78,11 @@ async function parseOptionalJsonBody(
     return {};
   }
 
-  const combined = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
+  const combined = combineChunks(chunks, totalBytes);
 
   let text: string;
   try {
-    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(
-      combined,
-    );
+    text = UTF8_DECODER_FATAL.decode(combined);
   } catch {
     throw new GatewayError(
       400,

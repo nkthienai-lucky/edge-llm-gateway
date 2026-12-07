@@ -1,3 +1,5 @@
+import { UTF8_DECODER_FATAL, combineChunks } from "./utils";
+
 /**
  * Unified gateway error that intentionally excludes raw upstream bodies,
  * headers, or causes so secrets never leak into responses or logs.
@@ -55,10 +57,10 @@ export function errorResponse(err: unknown, requestId: string): Response {
  * Reads and parses a JSON request body while strictly enforcing `maxBytes`
  * via both Content-Length pre-check and bounded UTF-8 stream reading.
  */
-export async function parseJsonBody<T>(
+export async function parseJsonBodyWithLength<T>(
   req: Request,
   maxBytes: number,
-): Promise<T> {
+): Promise<{ data: T; rawChars: number }> {
   if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
     throw new GatewayError(
       500,
@@ -115,18 +117,11 @@ export async function parseJsonBody<T>(
     reader.releaseLock();
   }
 
-  const combined = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
+  const combined = combineChunks(chunks, totalBytes);
 
   let text: string;
   try {
-    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(
-      combined,
-    );
+    text = UTF8_DECODER_FATAL.decode(combined);
   } catch {
     throw new GatewayError(
       400,
@@ -140,7 +135,10 @@ export async function parseJsonBody<T>(
   }
 
   try {
-    return JSON.parse(text) as T;
+    return {
+      data: JSON.parse(text) as T,
+      rawChars: text.length,
+    };
   } catch {
     throw new GatewayError(
       400,
@@ -148,4 +146,12 @@ export async function parseJsonBody<T>(
       "Malformed JSON request body.",
     );
   }
+}
+
+export async function parseJsonBody<T>(
+  req: Request,
+  maxBytes: number,
+): Promise<T> {
+  const { data } = await parseJsonBodyWithLength<T>(req, maxBytes);
+  return data;
 }

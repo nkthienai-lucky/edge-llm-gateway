@@ -6,11 +6,16 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearHealthCacheForTest } from "../src/circuit-breaker";
 import {
+  clearExperimentsCacheForTest,
   deterministicBucket,
   runShadowExperimentWaitUntil,
 } from "../src/experiments";
 import worker from "../src/index";
-import { applyPromptToBody, loadPromptBySpec } from "../src/prompts";
+import {
+  applyPromptToBody,
+  clearPromptCacheForTest,
+  loadPromptBySpec,
+} from "../src/prompts";
 import type { ChatCompletionRequest, Env, ResolvedPrompt } from "../src/types";
 
 const BASE_TEST_ENV: Partial<Env> = {
@@ -127,6 +132,8 @@ function makeOpenAiJsonResponse(
 describe("Task 4: Prompt Registry, A/B & Canary Experiments & Runtime Resolution", () => {
   beforeEach(async () => {
     clearHealthCacheForTest();
+    clearExperimentsCacheForTest();
+    clearPromptCacheForTest();
     await env.DB.batch([
       env.DB.prepare("DELETE FROM flywheel_samples"),
       env.DB.prepare("DELETE FROM experiments"),
@@ -1973,6 +1980,7 @@ describe("Task 4: Prompt Registry, A/B & Canary Experiments & Runtime Resolution
     )
       .bind("exp_legacy_shadow_proxy", "Legacy Proxy Shadow", nowSec)
       .run();
+    clearExperimentsCacheForTest();
 
     const fetchSpy = vi
       .spyOn(globalThis, "fetch")

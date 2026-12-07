@@ -1,4 +1,5 @@
 import { GatewayError } from "./errors";
+import { setBoundedMapEntry } from "./utils";
 import type {
   ChatCompletionRequest,
   Env,
@@ -40,6 +41,8 @@ const PROVIDER_ENDPOINTS: Partial<Record<ProviderId, string>> = {
   openrouter: "https://openrouter.ai/api/v1/chat/completions",
   "cerebras-opt": "https://api.cerebras.ai/v1/chat/completions",
 };
+
+const validatedDynamicEndpointCache = new Map<string, string>();
 
 function ssrfError(reason: string): GatewayError {
   return new GatewayError(400, "invalid_request", reason);
@@ -528,27 +531,39 @@ export function buildUpstreamRequest(
     }
   }
 
-  const rawUrl =
-    candidate.provider === "modal-vllm"
-      ? resolveOpenAiCompatibleEndpoint(env.MODAL_VLLM_BASE_URL, "Modal vLLM")
-      : candidate.provider === "custom-openai"
-        ? resolveOpenAiCompatibleEndpoint(
-            env.CUSTOM_OPENAI_BASE_URL,
-            "Custom OpenAI",
-          )
-        : candidate.provider === "proxyllm"
-          ? resolveOpenAiCompatibleEndpoint(env.PROXYLLM_BASE_URL, "ProxyLLM")
-          : PROVIDER_ENDPOINTS[candidate.provider];
+  const staticEndpoint = PROVIDER_ENDPOINTS[candidate.provider];
+  let validatedUrl: string;
+  if (staticEndpoint) {
+    validatedUrl = staticEndpoint;
+  } else {
+    const rawUrl =
+      candidate.provider === "modal-vllm"
+        ? resolveOpenAiCompatibleEndpoint(env.MODAL_VLLM_BASE_URL, "Modal vLLM")
+        : candidate.provider === "custom-openai"
+          ? resolveOpenAiCompatibleEndpoint(
+              env.CUSTOM_OPENAI_BASE_URL,
+              "Custom OpenAI",
+            )
+          : candidate.provider === "proxyllm"
+            ? resolveOpenAiCompatibleEndpoint(env.PROXYLLM_BASE_URL, "ProxyLLM")
+            : undefined;
 
-  if (!rawUrl) {
-    throw new GatewayError(
-      502,
-      "provider_unconfigured",
-      `No endpoint configured for provider '${candidate.provider}'.`,
-    );
+    if (!rawUrl) {
+      throw new GatewayError(
+        502,
+        "provider_unconfigured",
+        `No endpoint configured for provider '${candidate.provider}'.`,
+      );
+    }
+
+    const cached = validatedDynamicEndpointCache.get(rawUrl);
+    if (cached !== undefined) {
+      validatedUrl = cached;
+    } else {
+      validatedUrl = validateOutboundUrl(rawUrl).toString();
+      setBoundedMapEntry(validatedDynamicEndpointCache, rawUrl, validatedUrl);
+    }
   }
-
-  const validatedUrl = validateOutboundUrl(rawUrl).toString();
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     Accept: body.stream ? "text/event-stream" : "application/json",

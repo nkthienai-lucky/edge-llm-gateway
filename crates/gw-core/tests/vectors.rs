@@ -1,8 +1,10 @@
 use gw_core::{
-    CanonicalCacheInput, CoreError, MAX_CANONICAL_DEPTH, canonical_cache_key, canonical_json,
-    scrub_pii,
+    CanonicalCacheInput, CanonicalCacheInputView, CoreError, MAX_CANONICAL_DEPTH,
+    canonical_cache_key, canonical_cache_key_ref, canonical_json, scrub_pii, scrub_pii_cow,
+    write_canonical_json,
 };
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 #[derive(Debug, Deserialize)]
@@ -279,4 +281,86 @@ fn canonical_rejects_nesting_beyond_max_depth_and_handles_2_pow_53() {
     };
     let json = canonical_json(&two_pow_53).expect("2^53 canonical_json");
     assert!(json.contains("\"limit\":9007199254740992"));
+}
+
+#[test]
+fn streaming_canonical_view_matches_owned_canonical_and_handles_non_ascii_keys() {
+    let raw = include_str!("../../../test-vectors/canonical-cache-vectors.json");
+    let parsed: VectorFile = serde_json::from_str(raw).expect("vector JSON should deserialize");
+
+    for vec in &parsed.vectors {
+        let view = vec.input.as_view();
+        let mut streamed = Vec::new();
+        write_canonical_json(&mut streamed, &view).expect("write_canonical_json");
+        let streamed_str = String::from_utf8(streamed).expect("valid utf8");
+        assert_eq!(streamed_str, vec.expected_canonical_json, "{}", vec.id);
+
+        let streamed_hash = canonical_cache_key_ref(&view).expect("canonical_cache_key_ref");
+        assert_eq!(streamed_hash, vec.expected_sha256, "{}", vec.id);
+    }
+
+    // Non-ASCII NFD object keys normalize and sort identically between owned and borrowed views.
+    let nfd_key = "Tie\u{0302}\u{0301}ng";
+    let nfc_key = "Tiếng";
+    let obj_nfd = serde_json::json!({
+        "z": 1,
+        nfd_key: -0.0,
+        "a": "Vie\u{0323}\u{0302}t"
+    });
+    let obj_nfc = serde_json::json!({
+        "a": "Việt",
+        nfc_key: 0,
+        "z": 1
+    });
+
+    let owned_nfd = CanonicalCacheInput {
+        route_mode: Some("auto:smart".into()),
+        model_group: Some("auto:smart".into()),
+        tenant_scope: Some("t1".into()),
+        response_format: Some(obj_nfd),
+        ..Default::default()
+    };
+    let view_nfc = CanonicalCacheInputView {
+        route_mode: Some("auto:smart"),
+        model_group: Some("auto:smart"),
+        tenant_scope: Some("t1"),
+        response_format: Some(&obj_nfc),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        canonical_cache_key(&owned_nfd).unwrap(),
+        canonical_cache_key_ref(&view_nfc).unwrap()
+    );
+}
+
+#[test]
+fn scrub_pii_cow_borrows_clean_text_and_preserves_regexset_precedence() {
+    let clean = "Xin chào Việt Nam! Mã đơn #12345678 giá 250.000 VND, phiên bản v1.2.3.";
+    let cow_clean = scrub_pii_cow(clean);
+    assert!(
+        matches!(cow_clean, Cow::Borrowed(s) if std::ptr::eq(s, clean)),
+        "clean text must return Cow::Borrowed without allocation"
+    );
+    assert_eq!(scrub_pii(clean), clean);
+
+    // Precedence: Bearer token eats an embedded API key; 16-digit card precedes 12-digit CCCD / 9-16 digit NUM.
+    let mixed = concat!(
+        "Auth: Bearer sk-embeddedSecret123456 ",
+        "standalone=gw_live_token987654 ",
+        "email=user@example.com ip=10.20.30.40 ",
+        "card=4111-1111-1111-1111 phone=+84 912 345 678 ",
+        "cccd=079095012345 cmnd=123456789"
+    );
+    let cow_mixed = scrub_pii_cow(mixed);
+    assert!(matches!(cow_mixed, Cow::Owned(_)));
+    assert_eq!(cow_mixed.as_ref(), scrub_pii(mixed));
+    assert!(cow_mixed.contains("Auth: Bearer [REDACTED_TOKEN]"));
+    assert!(cow_mixed.contains("standalone=[REDACTED_API_KEY]"));
+    assert!(cow_mixed.contains("email=[REDACTED_EMAIL]"));
+    assert!(cow_mixed.contains("ip=[REDACTED_IP]"));
+    assert!(cow_mixed.contains("card=[REDACTED_CARD]"));
+    assert!(cow_mixed.contains("phone=[REDACTED_PHONE]"));
+    assert!(cow_mixed.contains("cccd=[REDACTED_CCCD]"));
+    assert!(cow_mixed.contains("cmnd=[REDACTED_NUM]"));
 }

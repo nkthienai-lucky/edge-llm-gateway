@@ -1,10 +1,23 @@
-import { recordProviderOutcome } from "./circuit-breaker";
-import { exportLlmopsTelemetryWaitUntil } from "./llmops";
-import { recordActualTokens, recordShadowCost } from "./ratelimit";
+import {
+  buildProviderOutcomeSuccessStatement,
+  recordProviderOutcome,
+  updateHealthCacheFromRow,
+} from "./circuit-breaker";
+import {
+  STRICT_PRIVACY_PLACEHOLDER,
+  exportLlmopsTelemetryWaitUntil,
+  isLlmopsConfigured,
+} from "./llmops";
+import {
+  buildRecordActualTokensStatement,
+  buildRecordShadowCostStatement,
+} from "./ratelimit";
+import { markModalWarmInIsolate } from "./router";
 import type {
   AuthContext,
   CacheStatus,
   Env,
+  ProviderHealthRow,
   ProviderId,
   RouteMode,
 } from "./types";
@@ -37,6 +50,12 @@ export interface TelemetryRecord {
   privacyStrict?: boolean;
   inputPreview?: string | null;
   outputPreview?: string | null;
+  buildInputPreview?: () => string | null;
+  buildOutputPreview?: () => string | null;
+  preScrubbed?: boolean;
+  inputPreviewPreScrubbed?: boolean;
+  outputPreviewPreScrubbed?: boolean;
+  semanticTopScore?: number | null;
 }
 
 function parseSampleRate(raw: string | undefined, fallback: number): number {
@@ -59,18 +78,20 @@ function utcBucketHour(createdAtSec: number): string {
 
 /**
  * Persists request telemetry (`request_logs`, `hourly_rollups`, circuit-breaker
- * outcomes, and actual TPM counters) without ever throwing to callers.
+ * outcomes, and actual TPM/cost counters) in a batched D1 round-trip without
+ * ever throwing to callers.
  */
 export async function writeTelemetryNow(
   env: Env,
   auth: AuthContext,
   record: TelemetryRecord,
 ): Promise<void> {
+  const dbStatements: D1PreparedStatement[] = [];
   const tasks: Promise<unknown>[] = [];
 
   const detailRate = parseSampleRate(env.DETAIL_LOG_SAMPLE_RATE, 1.0);
   if (detailRate >= 1 || Math.random() < detailRate) {
-    tasks.push(
+    dbStatements.push(
       env.DB.prepare(
         `INSERT OR IGNORE INTO request_logs (
            id, tenant_id, api_key_id, route_mode, provider, model_used,
@@ -78,27 +99,25 @@ export async function writeTelemetryNow(
            ttft_ms, total_ms, prompt_tokens, completion_tokens,
            estimated_cost_usd, created_at
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)`,
-      )
-        .bind(
-          record.requestId,
-          auth.tenantId,
-          auth.apiKeyId,
-          record.routeMode,
-          record.provider,
-          record.modelUsed,
-          record.promptRef,
-          record.experimentRef,
-          record.cacheStatus,
-          record.statusCode,
-          record.errorCode,
-          record.ttftMs,
-          record.totalMs,
-          record.promptTokens,
-          record.completionTokens,
-          record.estimatedCostUsd,
-          record.createdAtSec,
-        )
-        .run(),
+      ).bind(
+        record.requestId,
+        auth.tenantId,
+        auth.apiKeyId,
+        record.routeMode,
+        record.provider,
+        record.modelUsed,
+        record.promptRef,
+        record.experimentRef,
+        record.cacheStatus,
+        record.statusCode,
+        record.errorCode,
+        record.ttftMs,
+        record.totalMs,
+        record.promptTokens,
+        record.completionTokens,
+        record.estimatedCostUsd,
+        record.createdAtSec,
+      ),
     );
   }
 
@@ -113,7 +132,7 @@ export async function writeTelemetryNow(
       record.promptTokens + record.completionTokens,
     );
 
-    tasks.push(
+    dbStatements.push(
       env.DB.prepare(
         `INSERT INTO hourly_rollups (
            bucket_hour, provider, cache_status,
@@ -125,17 +144,15 @@ export async function writeTelemetryNow(
            sum_ttft_ms = sum_ttft_ms + excluded.sum_ttft_ms,
            sum_total_ms = sum_total_ms + excluded.sum_total_ms,
            sum_tokens = sum_tokens + excluded.sum_tokens`,
-      )
-        .bind(
-          utcBucketHour(record.createdAtSec),
-          record.provider,
-          record.cacheStatus,
-          errorCount,
-          record.ttftMs ?? 0,
-          record.totalMs,
-          totalTokens,
-        )
-        .run(),
+      ).bind(
+        utcBucketHour(record.createdAtSec),
+        record.provider,
+        record.cacheStatus,
+        errorCount,
+        record.ttftMs ?? 0,
+        record.totalMs,
+        totalTokens,
+      ),
     );
   }
 
@@ -157,20 +174,24 @@ export async function writeTelemetryNow(
   }
 
   const totalTokens = Math.max(0, record.promptTokens + record.completionTokens);
+  let successOutcomeStmtIdx = -1;
+  let successProvider: ProviderId | null = null;
 
   if (record.ok && record.provider !== "none" && record.provider !== "cache") {
-    tasks.push(
-      recordProviderOutcome(
+    successOutcomeStmtIdx = dbStatements.length;
+    successProvider = record.provider;
+    dbStatements.push(
+      buildProviderOutcomeSuccessStatement(
         env.DB,
         record.provider,
-        true,
         record.ttftMs,
-        null,
-        null,
         record.createdAtSec,
         totalTokens,
       ),
     );
+    if (record.provider === "modal-vllm") {
+      markModalWarmInIsolate(env);
+    }
   }
 
   if (
@@ -179,15 +200,15 @@ export async function writeTelemetryNow(
     record.provider !== "cache" &&
     record.provider !== "none"
   ) {
-    tasks.push(
-      recordActualTokens(
-        env.DB,
-        auth,
-        totalTokens,
-        record.estimatedCostUsd,
-        record.createdAtSec,
-      ),
+    const tpmStmt = buildRecordActualTokensStatement(
+      env.DB,
+      auth,
+      totalTokens,
+      record.createdAtSec,
     );
+    if (tpmStmt) {
+      dbStatements.push(tpmStmt);
+    }
   }
 
   if (
@@ -196,17 +217,54 @@ export async function writeTelemetryNow(
     record.provider !== "cache" &&
     record.provider !== "none"
   ) {
+    const costStmt = buildRecordShadowCostStatement(
+      env.DB,
+      auth.tenantId,
+      record.estimatedCostUsd,
+      record.createdAtSec,
+    );
+    if (costStmt) {
+      dbStatements.push(costStmt);
+    }
+  }
+
+  if (dbStatements.length > 0) {
     tasks.push(
-      recordShadowCost(
-        env.DB,
-        auth.tenantId,
-        record.estimatedCostUsd,
-        record.createdAtSec,
-      ),
+      env.DB.batch(dbStatements).then((results) => {
+        if (successOutcomeStmtIdx !== -1 && successProvider !== null) {
+          const row = results[successOutcomeStmtIdx]?.results?.[0] as
+            | ProviderHealthRow
+            | undefined;
+          updateHealthCacheFromRow(env.DB, successProvider, row);
+        }
+      }),
     );
   }
 
-  tasks.push(exportLlmopsTelemetryWaitUntil(env, auth, record));
+  const llmopsActive = isLlmopsConfigured(env);
+  if (llmopsActive) {
+    const isStrict =
+      Boolean(record.privacyStrict) || auth.privacyMode === "strict";
+    let exportRecord = record;
+    if (
+      (record.inputPreview === undefined && record.buildInputPreview) ||
+      (record.outputPreview === undefined && record.buildOutputPreview)
+    ) {
+      exportRecord = { ...record };
+      if (exportRecord.inputPreview === undefined && exportRecord.buildInputPreview) {
+        exportRecord.inputPreview = isStrict
+          ? STRICT_PRIVACY_PLACEHOLDER
+          : exportRecord.buildInputPreview();
+        exportRecord.inputPreviewPreScrubbed = true;
+      }
+      if (exportRecord.outputPreview === undefined && exportRecord.buildOutputPreview) {
+        exportRecord.outputPreview = isStrict
+          ? STRICT_PRIVACY_PLACEHOLDER
+          : exportRecord.buildOutputPreview();
+      }
+    }
+    tasks.push(exportLlmopsTelemetryWaitUntil(env, auth, exportRecord));
+  }
 
   await Promise.allSettled(tasks);
 }

@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import gc
 import hashlib
+import importlib.util
 import inspect
 import json
 import logging
@@ -33,6 +34,7 @@ from gw_train.common import (
     apply_chat_template_no_thinking,
     build_sft_config,
     extract_sft_messages,
+    filter_supported_kwargs,
     filter_training_leakage,
     load_jsonl,
     sha256_file,
@@ -403,7 +405,18 @@ def _train_bf16_sft_and_dpo_remote(
     from transformers import AutoModelForCausalLM, AutoTokenizer
     from trl import DPOConfig, DPOTrainer, SFTConfig, SFTTrainer
 
+    if hasattr(torch, "cuda") and torch.cuda.is_available():
+        cuda_backends = getattr(getattr(torch, "backends", None), "cuda", None)
+        matmul_backend = getattr(cuda_backends, "matmul", None)
+        if matmul_backend is not None and hasattr(matmul_backend, "allow_tf32"):
+            matmul_backend.allow_tf32 = True
+        cudnn_backend = getattr(getattr(torch, "backends", None), "cudnn", None)
+        if cudnn_backend is not None and hasattr(cudnn_backend, "allow_tf32"):
+            cudnn_backend.allow_tf32 = True
+
+    use_liger = importlib.util.find_spec("liger_kernel") is not None
     base_model = cfg_dict["base_model"]
+    sft_grad_ckpt = not (use_liger and "4b" in str(base_model).lower())
     track = cfg_dict["track"]
     effective_sft_rows = (
         [r for r in sft_rows if r.get("task_type") in (None, "json_extract")]
@@ -430,12 +443,17 @@ def _train_bf16_sft_and_dpo_remote(
 
     model: Any = None
     sft_trainer: Any = None
+    model_extra_kwargs = filter_supported_kwargs(
+        AutoModelForCausalLM.from_pretrained,
+        {"attn_implementation": "sdpa"},
+    )
     if not sft_ready:
         model = AutoModelForCausalLM.from_pretrained(
             base_model,
             torch_dtype=torch.bfloat16,
             device_map="auto",
             trust_remote_code=False,
+            **model_extra_kwargs,
         )
         model.config.use_cache = False
 
@@ -473,16 +491,29 @@ def _train_bf16_sft_and_dpo_remote(
             for row in effective_sft_rows
         ]
         sft_ds = Dataset.from_list(sft_texts)
+        optional_sft_kwargs: dict[str, Any] = {
+            "tf32": True,
+            "packing": True,
+            "optim": "adamw_torch_fused",
+            "dataloader_num_workers": 2,
+            "dataloader_pin_memory": True,
+        }
+        if sft_grad_ckpt:
+            optional_sft_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
+        if use_liger:
+            optional_sft_kwargs["use_liger_kernel"] = True
+
         sft_args = build_sft_config(
             SFTConfig,
             max_seq_length=int(cfg_dict["max_seq_length"]),
+            optional_kwargs=optional_sft_kwargs,
             output_dir=str(sft_dir),
             per_device_train_batch_size=1,
             gradient_accumulation_steps=8,
             learning_rate=float(cfg_dict["learning_rate"]),
             num_train_epochs=int(cfg_dict["num_sft_epochs"]),
             bf16=True,
-            gradient_checkpointing=True,
+            gradient_checkpointing=sft_grad_ckpt,
             save_strategy="no",
             report_to="none",
         )
@@ -527,6 +558,17 @@ def _train_bf16_sft_and_dpo_remote(
         if supports_adapter_names:
             dpo_kwargs["model_adapter_name"] = "default"
             dpo_kwargs["ref_adapter_name"] = "sft_ref"
+        optional_dpo_kwargs: dict[str, Any] = {
+            "tf32": True,
+            "optim": "adamw_torch_fused",
+            "gradient_checkpointing_kwargs": {"use_reentrant": False},
+            "precompute_ref_log_probs": True,
+            "dataloader_num_workers": 2,
+            "dataloader_pin_memory": True,
+        }
+        if use_liger:
+            optional_dpo_kwargs["use_liger_kernel"] = True
+        dpo_kwargs.update(filter_supported_kwargs(DPOConfig, optional_dpo_kwargs))
         dpo_args = DPOConfig(**dpo_kwargs)
 
         # Free SFT model memory before loading the fresh unadapted base model for DPO.
@@ -543,6 +585,7 @@ def _train_bf16_sft_and_dpo_remote(
             torch_dtype=torch.bfloat16,
             device_map="auto",
             trust_remote_code=False,
+            **model_extra_kwargs,
         )
         dpo_base_model.config.use_cache = False
         policy_model = PeftModel.from_pretrained(
@@ -755,8 +798,18 @@ if _modal is not None:
         "trl>=0.15.0",
         "datasets>=3.2.0",
         "accelerate>=1.3.0",
-        "bitsandbytes>=0.45.0",
+        "bitsandbytes>=0.45.3",
+        "liger-kernel>=0.5.0",
+        "flash-linear-attention>=0.1.0",
+        "causal-conv1d>=1.4.0",
     )
+    if hasattr(image, "env"):
+        image = image.env(
+            {
+                "TORCHINDUCTOR_CACHE_DIR": "/root/.cache/huggingface/torchinductor_cache",
+                "TORCHINDUCTOR_FX_GRAPH_CACHE": "1",
+            }
+        )
     if hasattr(image, "add_local_python_source"):
         image = image.add_local_python_source("gw_train")
 

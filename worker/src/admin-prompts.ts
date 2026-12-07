@@ -1,9 +1,15 @@
 import { GatewayError, parseJsonBody } from "./errors";
 import {
+  clearExperimentsCache,
   parseProviderModelRef,
   type ExperimentRow,
 } from "./experiments";
-import { listPromptRecords, parsePromptSpec, type PromptRow } from "./prompts";
+import {
+  clearPromptCache,
+  listPromptRecords,
+  parsePromptSpec,
+  type PromptRow,
+} from "./prompts";
 import {
   getPinnedProviderModel,
   isPinnedProviderModelAllowed,
@@ -296,6 +302,7 @@ export async function handleAdminPrompts(
         createdAt,
       )
       .run();
+    clearExperimentsCache();
   } catch (err) {
     const msg = err instanceof Error ? err.message : "";
     if (msg.includes("UNIQUE")) {
@@ -307,6 +314,7 @@ export async function handleAdminPrompts(
     }
     throw err;
   }
+  clearPromptCache();
 
   return jsonResponse(
     {
@@ -396,6 +404,7 @@ export async function handlePatchAdminPrompt(
   await env.DB.prepare("UPDATE prompts SET is_active = ?1 WHERE id = ?2")
     .bind(rawBody.is_active ? 1 : 0, promptId)
     .run();
+  clearPromptCache();
 
   const version = Number(existing.version);
   return jsonResponse(
@@ -626,6 +635,7 @@ export async function handleAdminExperiments(
         nowSec,
       )
       .run();
+    clearExperimentsCache();
 
     return jsonResponse(
       {
@@ -715,6 +725,7 @@ export async function handleAdminExperiments(
         Number(existing.updated_at),
       )
       .run();
+    clearExperimentsCache();
 
     if (Number(updateRes.meta?.changes ?? 0) === 0) {
       throw new GatewayError(
@@ -723,6 +734,7 @@ export async function handleAdminExperiments(
         "Experiment was modified concurrently; retry.",
       );
     }
+    clearExperimentsCache();
 
     return jsonResponse(
       formatExperimentRow({

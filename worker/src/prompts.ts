@@ -1,4 +1,5 @@
 import { GatewayError } from "./errors";
+import { setBoundedMapEntry } from "./utils";
 import type {
   ChatCompletionRequest,
   ChatMessage,
@@ -8,6 +9,21 @@ import type {
 
 const SLUG_PATTERN = /^[a-zA-Z0-9._-]+$/;
 const VERSION_PART_PATTERN = /^v([1-9]\d*)$/;
+const PROMPT_CACHE_TTL_MS = 15_000;
+const immutablePromptCache = new Map<
+  string,
+  { value: ResolvedPrompt; expiresAt: number }
+>();
+let immutablePromptCacheDb: D1Database | null = null;
+
+export function clearPromptCache(): void {
+  immutablePromptCache.clear();
+  immutablePromptCacheDb = null;
+}
+
+export function clearPromptCacheForTest(): void {
+  clearPromptCache();
+}
 
 const VALID_PROMPT_ROUTES = new Set<RouteMode>([
   "auto:fastest",
@@ -154,27 +170,59 @@ export async function loadPromptBySpec(
 ): Promise<ResolvedPrompt> {
   const parsed = parsePromptSpec(spec);
 
-  const row =
-    parsed.version !== null
-      ? await db
-          .prepare(
-            `SELECT id, slug, version, system_template, json_schema, default_route, is_active, created_at
-             FROM prompts
-             WHERE slug = ?1 AND version = ?2 AND is_active = 1
-             LIMIT 1`,
-          )
-          .bind(parsed.slug, parsed.version)
-          .first<PromptRow>()
-      : await db
-          .prepare(
-            `SELECT id, slug, version, system_template, json_schema, default_route, is_active, created_at
-             FROM prompts
-             WHERE slug = ?1 AND is_active = 1
-             ORDER BY version DESC
-             LIMIT 1`,
-          )
-          .bind(parsed.slug)
-          .first<PromptRow>();
+  if (parsed.version !== null) {
+    if (immutablePromptCacheDb !== db) {
+      immutablePromptCache.clear();
+      immutablePromptCacheDb = db;
+    }
+    const cacheKey = `${parsed.slug}@v${parsed.version}`;
+    const nowMs = Date.now();
+    const cached = immutablePromptCache.get(cacheKey);
+    if (cached && nowMs < cached.expiresAt) {
+      return cached.value;
+    }
+    if (cached) {
+      immutablePromptCache.delete(cacheKey);
+    }
+
+    const row = await db
+      .prepare(
+        `SELECT id, slug, version, system_template, json_schema, default_route, is_active, created_at
+         FROM prompts
+         WHERE slug = ?1 AND version = ?2 AND is_active = 1
+         LIMIT 1`,
+      )
+      .bind(parsed.slug, parsed.version)
+      .first<PromptRow>();
+
+    if (!row) {
+      throw new GatewayError(
+        404,
+        "not_found",
+        `Active prompt '${spec.trim()}' was not found.`,
+      );
+    }
+
+    const resolved = toResolvedPrompt(rowToPromptRecord(row));
+    setBoundedMapEntry(
+      immutablePromptCache,
+      cacheKey,
+      { value: resolved, expiresAt: nowMs + PROMPT_CACHE_TTL_MS },
+      256,
+    );
+    return resolved;
+  }
+
+  const row = await db
+    .prepare(
+      `SELECT id, slug, version, system_template, json_schema, default_route, is_active, created_at
+       FROM prompts
+       WHERE slug = ?1 AND is_active = 1
+       ORDER BY version DESC
+       LIMIT 1`,
+    )
+    .bind(parsed.slug)
+    .first<PromptRow>();
 
   if (!row) {
     throw new GatewayError(

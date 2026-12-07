@@ -30,6 +30,7 @@ import os
 import re
 import struct
 import sys
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -424,8 +425,25 @@ def upload_cf_byo_lora(
         "description": manifest["description"],
     }
 
+    timeout_cfg: Any = (
+        httpx.Timeout(connect=10.0, read=60.0, write=300.0, pool=10.0)
+        if hasattr(httpx, "Timeout")
+        else 300.0
+    )
+    transport_excs: tuple[type[BaseException], ...] = tuple(
+        exc_cls
+        for exc_cls in (
+            getattr(httpx, "TransportError", None),
+            getattr(httpx, "TimeoutException", None),
+            OSError,
+            TimeoutError,
+        )
+        if isinstance(exc_cls, type) and issubclass(exc_cls, BaseException)
+    )
+    max_step2_retries = 2
+
     try:
-        with httpx.Client(timeout=120.0, follow_redirects=False) as client:
+        with httpx.Client(timeout=timeout_cfg, follow_redirects=False) as client:
             create_resp = client.post(create_endpoint, headers=headers, json=create_payload)
             create_resp.raise_for_status()
             create_body = create_resp.json()
@@ -450,13 +468,41 @@ def upload_cf_byo_lora(
                 ("adapter_config.json", config_path, "application/json"),
                 ("adapter_model.safetensors", weights_path, "application/octet-stream"),
             ):
-                with file_path.open("rb") as fp:
-                    asset_resp = client.post(
-                        assets_endpoint,
-                        headers=headers,
-                        data={"file_name": filename},
-                        files={"file": (filename, fp, content_type)},
-                    )
+                asset_resp: Any = None
+                for attempt in range(max_step2_retries + 1):
+                    try:
+                        with file_path.open("rb") as fp:
+                            asset_resp = client.post(
+                                assets_endpoint,
+                                headers=headers,
+                                data={"file_name": filename},
+                                files={"file": (filename, fp, content_type)},
+                            )
+                    except transport_excs:
+                        if attempt < max_step2_retries:
+                            time.sleep(min(0.5 * (2**attempt), 5.0))
+                            continue
+                        raise
+
+                    status_code = getattr(asset_resp, "status_code", 200)
+                    if (status_code == 429 or 500 <= status_code < 600) and attempt < max_step2_retries:
+                        retry_after = 0.0
+                        resp_headers = getattr(asset_resp, "headers", None)
+                        if resp_headers:
+                            raw_ra = resp_headers.get("Retry-After")
+                            if isinstance(raw_ra, str) and raw_ra.strip():
+                                try:
+                                    parsed_ra = float(raw_ra.strip())
+                                    if math.isfinite(parsed_ra) and parsed_ra >= 0.0:
+                                        retry_after = min(parsed_ra, 10.0)
+                                except ValueError:
+                                    retry_after = 0.0
+                        delay_s = retry_after if retry_after > 0.0 else min(0.5 * (2**attempt), 5.0)
+                        time.sleep(delay_s)
+                        continue
+                    break
+
+                assert asset_resp is not None
                 asset_resp.raise_for_status()
                 asset_body = asset_resp.json()
                 if not isinstance(asset_body, Mapping) or asset_body.get("success") is not True:

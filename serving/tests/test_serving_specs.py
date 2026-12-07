@@ -366,9 +366,23 @@ class ServingSpecTests(unittest.TestCase):
                 self.assertEqual(reloaded.VllmStudentServer.__qualname__, "VllmStudentServer")
                 self.assertNotIn("<locals>", reloaded.VllmStudentServer.__qualname__)
 
-                self.assertIn("vllm>=0.12.0", captured_image["pkgs"])
+                self.assertIn("vllm>=0.17.0", captured_image["pkgs"])
                 self.assertIn("transformers>=5.2.0", captured_image["pkgs"])
+                self.assertIn("orjson>=3.10.0", captured_image["pkgs"])
+                self.assertIn("uvloop>=0.21.0", captured_image["pkgs"])
+                self.assertIn("httptools>=0.6.4", captured_image["pkgs"])
                 self.assertEqual(captured_image["env"]["TORCHINDUCTOR_COMPILE_THREADS"], "1")
+                self.assertEqual(captured_image["env"]["TORCHINDUCTOR_FX_GRAPH_CACHE"], "1")
+                self.assertEqual(
+                    captured_image["env"]["TRITON_CACHE_DIR"],
+                    "/root/.cache/huggingface/triton",
+                )
+                self.assertEqual(
+                    captured_image["env"]["FLASHINFER_WORKSPACE_DIR"],
+                    "/root/.cache/huggingface/flashinfer",
+                )
+                self.assertEqual(captured_image["env"]["VLLM_HTTP_TIMEOUT_KEEP_ALIVE"], "120")
+                self.assertEqual(captured_image["env"]["HF_XET_HIGH_PERFORMANCE"], "1")
                 self.assertEqual(captured_cls_kwargs["gpu"], "L4")
                 self.assertEqual(captured_cls_kwargs["max_containers"], 1)
                 self.assertEqual(captured_cls_kwargs["scaledown_window"], 120)
@@ -761,7 +775,7 @@ class ServingSpecTests(unittest.TestCase):
                     return FakeResponse({"success": True, "result": {"id": "ft_cf_lora_001"}})
                 if fail_step == "asset_false" and len(recorded_calls) == 2:
                     return FakeResponse({"success": False, "errors": ["asset failed"]})
-                if fail_step == "asset_http" and len(recorded_calls) == 3:
+                if fail_step == "asset_http" and len(recorded_calls) >= 3:
                     return FakeResponse({"success": False}, status_code=500)
                 return FakeResponse({"success": True, "result": {"uploaded": True}})
 
@@ -1109,7 +1123,7 @@ class ServingSpecTests(unittest.TestCase):
                 self.assertEqual(
                     client_state["limits"],
                     {
-                        "keepalive_expiry": 4.0,
+                        "keepalive_expiry": 60.0,
                         "max_connections": 100,
                         "max_keepalive_connections": 20,
                     },
@@ -1347,11 +1361,13 @@ class ServingSpecTests(unittest.TestCase):
                 return None
 
             def stream(self, method: str, url: str, **kwargs: Any):
-                forwarded_payloads.append(kwargs["json"])
+                raw_content = kwargs["content"]
+                forwarded_payloads.append(json.loads(raw_content.decode("utf-8")))
                 return FakeStreamCtx()
 
             async def post(self, url: str, **kwargs: Any):
-                forwarded_payloads.append(kwargs["json"])
+                raw_content = kwargs["content"]
+                forwarded_payloads.append(json.loads(raw_content.decode("utf-8")))
                 return FakeUpstreamResp()
 
         fake_httpx = types.ModuleType("httpx")
@@ -1535,6 +1551,385 @@ class ServingSpecTests(unittest.TestCase):
                     f"qwen35-4b-bf16-dpo={root / 'qwen35-4b-bf16-dpo' / 'final'}",
                 ],
             )
+
+    def test_vllm_v1_flags_and_never_calculate_kv_scales_guard(self) -> None:
+        import modal_vllm
+
+        for quant in ("fp8", "awq", "none"):
+            cmd = modal_vllm.build_vllm_command(model="Qwen/Qwen3.5-4B", quantization=quant)
+            self.assertNotIn("--calculate-kv-scales", cmd)
+            kv_idx = cmd.index("--kv-cache-dtype")
+            self.assertEqual(cmd[kv_idx + 1], "auto")
+            self.assertEqual(cmd[cmd.index("--max-num-seqs") + 1], "32")
+            self.assertEqual(cmd[cmd.index("--max-num-batched-tokens") + 1], "4096")
+            self.assertEqual(cmd[cmd.index("--gpu-memory-utilization") + 1], "0.85")
+            self.assertEqual(cmd[cmd.index("--max-lora-rank") + 1], "16")
+            self.assertEqual(cmd[cmd.index("--lora-dtype") + 1], "bfloat16")
+            self.assertIn("--async-scheduling", cmd)
+            tmpl_raw = cmd[cmd.index("--default-chat-template-kwargs") + 1]
+            self.assertEqual(json.loads(tmpl_raw), {"enable_thinking": False})
+            comp_raw = cmd[cmd.index("--compilation-config") + 1]
+            self.assertEqual(
+                json.loads(comp_raw),
+                {
+                    "cudagraph_mode": "FULL_AND_PIECEWISE",
+                    "cudagraph_capture_sizes": [1, 2, 4, 8, 16],
+                },
+            )
+
+            spec = modal_vllm.get_serving_spec(model="Qwen/Qwen3.5-4B", quantization=quant)
+            self.assertEqual(spec["kv_cache_dtype"], "auto")
+            self.assertNotIn("--calculate-kv-scales", spec["vllm_cmd"])
+
+        cmd_fp8_kv = modal_vllm.build_vllm_command(
+            model="Qwen/Qwen3.5-4B", quantization="fp8", kv_cache_dtype="fp8"
+        )
+        self.assertEqual(cmd_fp8_kv[cmd_fp8_kv.index("--kv-cache-dtype") + 1], "fp8")
+        self.assertNotIn("--calculate-kv-scales", cmd_fp8_kv)
+
+    def test_runtime_max_loras_cap_snap_enter_warmup_and_commit(self) -> None:
+        import modal_vllm
+
+        committed = {"calls": 0, "raise": False}
+        popen_cmds: list[list[str]] = []
+        http_calls: list[tuple[str, str, dict[str, Any] | None]] = []
+
+        class FakeVol:
+            @staticmethod
+            def from_name(name: str, create_if_missing: bool = False) -> FakeVol:
+                return FakeVol()
+
+            def commit(self) -> None:
+                committed["calls"] += 1
+                if committed["raise"]:
+                    raise RuntimeError("transient commit fail")
+
+        fake_modal = types.ModuleType("modal")
+        fake_modal.App = lambda name: types.SimpleNamespace(cls=lambda **kw: (lambda c: c))  # type: ignore[attr-defined]
+        fake_modal.Volume = FakeVol  # type: ignore[attr-defined]
+        fake_modal.Image = types.SimpleNamespace(  # type: ignore[attr-defined]
+            debian_slim=lambda **kw: types.SimpleNamespace(
+                pip_install=lambda *a: types.SimpleNamespace(env=lambda e: None)
+            )
+        )
+        fake_modal.concurrent = lambda **kw: (lambda c: c)  # type: ignore[attr-defined]
+        fake_modal.enter = lambda **kw: (lambda f: f)  # type: ignore[attr-defined]
+        fake_modal.exit = lambda: (lambda f: f)  # type: ignore[attr-defined]
+        fake_modal.asgi_app = lambda: (lambda f: f)  # type: ignore[attr-defined]
+
+        fake_proc = types.SimpleNamespace(
+            returncode=None,
+            poll=lambda: fake_proc.returncode,
+            terminate=lambda: setattr(fake_proc, "returncode", 0),
+            wait=lambda timeout=None: 0,
+            kill=lambda: None,
+        )
+
+        prev_modal = sys.modules.get("modal")
+        sys.modules["modal"] = fake_modal
+        try:
+            reloaded = importlib.reload(modal_vllm)
+            srv = reloaded.VllmStudentServer()
+
+            def fake_popen(cmd: list[str], **kw: Any) -> Any:
+                popen_cmds.append(cmd)
+                return fake_proc
+
+            with (
+                patch.object(reloaded.subprocess, "Popen", side_effect=fake_popen),
+                patch.object(reloaded, "_wait_for_vllm_ready", return_value=None),
+            ):
+                # 0 LoRAs -> capped to 1
+                cfg = reloaded.resolve_serving_config(max_loras=4)
+                srv._start_vllm_and_wait(cfg, [])
+                self.assertEqual(popen_cmds[-1][popen_cmds[-1].index("--max-loras") + 1], "1")
+
+                # 2 LoRAs -> capped to 2
+                srv._start_vllm_and_wait(cfg, ["lora_a=/a", "lora_b=/b"])
+                self.assertEqual(popen_cmds[-1][popen_cmds[-1].index("--max-loras") + 1], "2")
+
+                # snap_enter warms up base model AND loaded_loras[0] with structured response_format
+                def fake_local_http(method: str, path: str, payload: dict[str, Any] | None = None, **kw: Any):
+                    http_calls.append((method, path, payload))
+                    return 200, b"{}"
+
+                with (
+                    patch.object(
+                        reloaded,
+                        "_discover_lora_modules",
+                        return_value=["lora_a=/artifacts/lora_a/final", "lora_b=/artifacts/lora_b/final"],
+                    ),
+                    patch.object(reloaded, "_local_http_request", side_effect=fake_local_http),
+                ):
+                    committed["raise"] = True  # verify commit exception does not crash snap_enter
+                    srv.snap_enter()
+
+            self.assertEqual(committed["calls"], 1)
+            chat_calls = [c for c in http_calls if c[1] == "/v1/chat/completions"]
+            self.assertEqual(len(chat_calls), 2)
+            self.assertEqual(chat_calls[0][2]["model"], "Qwen/Qwen3.5-4B")
+            self.assertEqual(chat_calls[1][2]["model"], "lora_a")
+            for _, _, body in chat_calls:
+                self.assertEqual(body["response_format"]["type"], "json_schema")
+                self.assertTrue(body["response_format"]["json_schema"]["strict"])
+            self.assertEqual(http_calls[-1][1], "/sleep?level=1")
+        finally:
+            if prev_modal is None:
+                sys.modules.pop("modal", None)
+            else:
+                sys.modules["modal"] = prev_modal
+            importlib.reload(modal_vllm)
+
+    def test_proxy_zero_copy_raw_bytes_and_pooled_health_client(self) -> None:
+        import modal_vllm
+
+        routes: dict[str, Any] = {}
+        client_events: dict[str, Any] = {
+            "inits": 0,
+            "get_urls": [],
+            "post_calls": [],
+            "stream_calls": [],
+            "orjson_loads": 0,
+            "orjson_dumps": 0,
+        }
+
+        fake_orjson = types.ModuleType("orjson")
+
+        def _fake_orjson_loads(raw: bytes) -> Any:
+            client_events["orjson_loads"] += 1
+            return json.loads(raw.decode("utf-8"))
+
+        def _fake_orjson_dumps(obj: Any) -> bytes:
+            client_events["orjson_dumps"] += 1
+            return json.dumps(obj, separators=(",", ":")).encode("utf-8")
+
+        fake_orjson.loads = _fake_orjson_loads  # type: ignore[attr-defined]
+        fake_orjson.dumps = _fake_orjson_dumps  # type: ignore[attr-defined]
+
+        fake_fastapi_mod = types.ModuleType("fastapi")
+        fake_fastapi_resp = types.ModuleType("fastapi.responses")
+
+        class FakeFastAPI:
+            def __init__(self, **kw: Any) -> None:
+                pass
+
+            def get(self, path: str):
+                return lambda fn: routes.setdefault(f"GET {path}", fn)
+
+            def post(self, path: str):
+                return lambda fn: routes.setdefault(f"POST {path}", fn)
+
+        class FakeRespBase:
+            def __init__(self, *, content: Any = None, status_code: int = 200, media_type: str = "application/json") -> None:
+                self.content = content
+                self.status_code = status_code
+                self.media_type = media_type
+
+        fake_fastapi_mod.FastAPI = FakeFastAPI  # type: ignore[attr-defined]
+        fake_fastapi_mod.Request = object  # type: ignore[attr-defined]
+        fake_fastapi_resp.JSONResponse = FakeRespBase  # type: ignore[attr-defined]
+        fake_fastapi_resp.Response = FakeRespBase  # type: ignore[attr-defined]
+        fake_fastapi_resp.StreamingResponse = lambda it, **kw: FakeRespBase(content=it, **kw)  # type: ignore[attr-defined]
+
+        class FakeHTTPError(Exception):
+            pass
+
+        class FakeTimeoutException(FakeHTTPError):
+            pass
+
+        class FakeUpstreamResp:
+            status_code = 200
+            content = b'{"ok":true}'
+            headers = {"content-type": "application/json"}
+
+            async def aiter_raw(self):
+                yield b"data: {}\n\n"
+
+        class FakeStreamCtx:
+            async def __aenter__(self):
+                return FakeUpstreamResp()
+
+            async def __aexit__(self, *args: Any) -> None:
+                return None
+
+        class FakeAsyncClient:
+            def __init__(self, **kw: Any) -> None:
+                client_events["inits"] += 1
+
+            async def get(self, url: str, **kwargs: Any) -> FakeUpstreamResp:
+                client_events["get_urls"].append((url, kwargs.get("timeout")))
+                return FakeUpstreamResp()
+
+            def stream(self, method: str, url: str, **kwargs: Any):
+                client_events["stream_calls"].append(kwargs)
+                return FakeStreamCtx()
+
+            async def post(self, url: str, **kwargs: Any):
+                client_events["post_calls"].append(kwargs)
+                return FakeUpstreamResp()
+
+            async def aclose(self) -> None:
+                return None
+
+        fake_httpx = types.ModuleType("httpx")
+        fake_httpx.AsyncClient = FakeAsyncClient  # type: ignore[attr-defined]
+        fake_httpx.Timeout = lambda *a, **kw: kw  # type: ignore[attr-defined]
+        fake_httpx.Limits = lambda *a, **kw: kw  # type: ignore[attr-defined]
+        fake_httpx.HTTPError = FakeHTTPError  # type: ignore[attr-defined]
+        fake_httpx.TimeoutException = FakeTimeoutException  # type: ignore[attr-defined]
+
+        with patch.dict(
+            sys.modules,
+            {
+                "fastapi": fake_fastapi_mod,
+                "fastapi.responses": fake_fastapi_resp,
+                "httpx": fake_httpx,
+                "orjson": fake_orjson,
+            },
+        ):
+            modal_vllm.create_fastapi_app(
+                "Qwen/Qwen3.5-4B",
+                is_vllm_alive=lambda: True,
+            )
+            health_fn = routes["GET /health"]
+            chat_fn = routes["POST /v1/chat/completions"]
+
+            # Multiple /health calls reuse the single pooled_client (inits stays 1)
+            h1 = asyncio.run(health_fn())
+            h2 = asyncio.run(health_fn())
+            self.assertEqual(h1.status_code, 200)
+            self.assertEqual(h2.status_code, 200)
+            self.assertEqual(client_events["inits"], 1)
+            self.assertEqual(len(client_events["get_urls"]), 2)
+            self.assertEqual(client_events["get_urls"][0][1], modal_vllm.LOCAL_HEALTH_PROBE_TIMEOUT_SEC)
+
+            def make_raw_req(raw: bytes):
+                async def _stream():
+                    yield raw
+
+                return types.SimpleNamespace(headers={"authorization": "Bearer tok-ok"}, stream=_stream)
+
+            with patch.dict(os.environ, {"MODAL_VLLM_AUTH_TOKEN": "tok-ok"}, clear=False):
+                os.environ.pop("MODAL_VLLM_DEFAULT_LORA", None)
+                os.environ.pop("MODAL_VLLM_DISABLE_THINKING", None)
+
+                # Unmodified payload (explicit model + explicit chat_template_kwargs):
+                # exact raw_body bytes object passed through without orjson.dumps re-serialization
+                raw_unmodified = b'{  "model" : "Qwen/Qwen3.5-4B", "chat_template_kwargs": {"enable_thinking": false}, "messages": [] }'
+                asyncio.run(chat_fn(make_raw_req(raw_unmodified)))
+                self.assertEqual(client_events["post_calls"][-1]["content"], raw_unmodified)
+                self.assertEqual(
+                    client_events["post_calls"][-1]["headers"],
+                    {"content-type": "application/json"},
+                )
+                self.assertEqual(client_events["orjson_loads"], 1)
+                self.assertEqual(client_events["orjson_dumps"], 0)
+
+                # Also zero-copy on streaming requests when unmodified
+                raw_stream_unmodified = b'{ "model" : "Qwen/Qwen3.5-4B", "chat_template_kwargs": {"enable_thinking": false}, "stream": true, "messages": [] }'
+                asyncio.run(chat_fn(make_raw_req(raw_stream_unmodified)))
+                self.assertEqual(client_events["stream_calls"][-1]["content"], raw_stream_unmodified)
+                self.assertEqual(client_events["orjson_dumps"], 0)
+
+                # Modified payload (missing model -> rewritten) uses orjson.dumps
+                asyncio.run(chat_fn(make_raw_req(b'{"messages":[]}')))
+                self.assertEqual(client_events["orjson_dumps"], 1)
+                rewritten = json.loads(client_events["post_calls"][-1]["content"].decode("utf-8"))
+                self.assertEqual(rewritten["model"], "Qwen/Qwen3.5-4B")
+                self.assertEqual(rewritten["chat_template_kwargs"], {"enable_thinking": False})
+
+    def test_cf_byo_lora_timeout_and_step2_transient_retries(self) -> None:
+        import cf_byo_lora_upload
+
+        captured_timeouts: list[Any] = []
+        attempts: list[str] = []
+
+        class FakeTransportError(Exception):
+            pass
+
+        class FakeResponse:
+            def __init__(self, payload: dict[str, Any], status_code: int = 200, headers: dict[str, str] | None = None) -> None:
+                self._payload = payload
+                self.status_code = status_code
+                self.headers = headers or {}
+
+            def raise_for_status(self) -> None:
+                if self.status_code >= 400:
+                    raise RuntimeError(f"HTTP {self.status_code}")
+
+            def json(self) -> dict[str, Any]:
+                return self._payload
+
+        mode = {"kind": "recover"}
+
+        class FakeClient:
+            def __init__(self, timeout: Any = None, follow_redirects: bool = True) -> None:
+                captured_timeouts.append(timeout)
+
+            def __enter__(self) -> FakeClient:
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+            def post(self, url: str, **kwargs: Any) -> FakeResponse:
+                if url.endswith("/ai/finetunes"):
+                    attempts.append("create")
+                    return FakeResponse({"success": True, "result": {"id": "ft_retry_001"}})
+                fname = kwargs["data"]["file_name"]
+                attempts.append(fname)
+                if fname == "adapter_model.safetensors":
+                    n_weights_calls = sum(1 for a in attempts if a == "adapter_model.safetensors")
+                    if mode["kind"] == "recover":
+                        if n_weights_calls == 1:
+                            return FakeResponse({"success": False}, status_code=429, headers={"Retry-After": "0"})
+                        if n_weights_calls == 2:
+                            raise FakeTransportError("socket reset")
+                    elif mode["kind"] == "exhaust":
+                        return FakeResponse({"success": False}, status_code=503)
+                return FakeResponse({"success": True})
+
+        fake_httpx = types.ModuleType("httpx")
+        fake_httpx.Client = FakeClient  # type: ignore[attr-defined]
+        fake_httpx.Timeout = lambda **kw: ("Timeout", kw)  # type: ignore[attr-defined]
+        fake_httpx.TransportError = FakeTransportError  # type: ignore[attr-defined]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter_dir = _write_adapter_dir(
+                Path(tmp) / "mistral-retry",
+                {"model_type": "mistral", "r": 16, "lora_alpha": 32, "quantization": "none"},
+                _build_minimal_safetensors(),
+            )
+
+            with (
+                patch.dict(sys.modules, {"httpx": fake_httpx}),
+                patch.object(cf_byo_lora_upload.time, "sleep", return_value=None),
+            ):
+                res = cf_byo_lora_upload.upload_cf_byo_lora(
+                    adapter_dir=adapter_dir,
+                    base_model="@cf/mistral/mistral-7b-instruct-v0.2-lora",
+                    name="gw-retry",
+                    account_id="acct_xyz",
+                    api_token="cf_tok_123",
+                )
+                self.assertEqual(res["finetune_id"], "ft_retry_001")
+                self.assertEqual(
+                    captured_timeouts[-1],
+                    ("Timeout", {"connect": 10.0, "read": 60.0, "write": 300.0, "pool": 10.0}),
+                )
+                self.assertEqual(attempts.count("adapter_model.safetensors"), 3)
+
+                attempts.clear()
+                mode["kind"] = "exhaust"
+                with self.assertRaises(RuntimeError):
+                    cf_byo_lora_upload.upload_cf_byo_lora(
+                        adapter_dir=adapter_dir,
+                        base_model="@cf/mistral/mistral-7b-instruct-v0.2-lora",
+                        name="gw-retry",
+                        account_id="acct_xyz",
+                        api_token="cf_tok_123",
+                    )
+                self.assertEqual(attempts.count("adapter_model.safetensors"), 3)
 
 
 if __name__ == "__main__":

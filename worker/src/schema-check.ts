@@ -1,8 +1,10 @@
 import { GatewayError } from "./errors";
+import { TEXT_ENCODER, bytesToHex, maybeNormalizeNfc } from "./utils";
 
 const MAX_SCHEMA_DEPTH = 16;
 const MAX_SCHEMA_NORMALIZATION_DEPTH = 32;
-const TEXT_ENCODER = new TextEncoder();
+export const NONE_SCHEMA_HASH =
+  "140bedbf9c3f6d56a9846d2ba7088798683f4da0c248231336e6a05679e4fdfe";
 
 export interface SchemaValidationResult {
   valid: boolean;
@@ -90,7 +92,7 @@ function serializeDeterministicJson(value: unknown, depth = 0): string {
     return "null";
   }
   if (typeof value === "string") {
-    return JSON.stringify(value.normalize("NFC"));
+    return JSON.stringify(maybeNormalizeNfc(value));
   }
   if (typeof value === "number") {
     if (!Number.isFinite(value)) {
@@ -114,7 +116,7 @@ function serializeDeterministicJson(value: unknown, depth = 0): string {
       if (rawVal === undefined) {
         continue;
       }
-      normalized.set(rawKey.normalize("NFC"), rawVal);
+      normalized.set(maybeNormalizeNfc(rawKey), rawVal);
     }
     const keys = Array.from(normalized.keys()).sort(compareAscii);
     const entries = keys.map(
@@ -282,29 +284,29 @@ export function extractJsonSchemaFromResponseFormat(
 export async function computeSchemaHash(
   schema: Record<string, unknown> | null,
 ): Promise<string> {
-  const canonical =
-    schema === null ? "none" : serializeDeterministicJson(schema);
+  if (schema === null) {
+    return NONE_SCHEMA_HASH;
+  }
+  const canonical = serializeDeterministicJson(schema);
   const digest = await crypto.subtle.digest(
     "SHA-256",
     TEXT_ENCODER.encode(canonical),
   );
-  const bytes = new Uint8Array(digest);
-  let hex = "";
-  for (let i = 0; i < bytes.length; i += 1) {
-    hex += bytes[i].toString(16).padStart(2, "0");
-  }
-  return hex;
+  return bytesToHex(new Uint8Array(digest));
 }
 
 /**
  * Computes a deterministic hash over `response_format`: hashes the extracted
  * JSON schema when `type === "json_schema"`, hashes the full normalized
  * `response_format` object when any other plain object (e.g. `json_object`),
- * or hashes `"none"` when absent.
+ * or returns memoized `NONE_SCHEMA_HASH` when absent.
  */
 export async function computeResponseFormatHash(
   responseFormat: unknown,
 ): Promise<string> {
+  if (responseFormat === null || responseFormat === undefined) {
+    return NONE_SCHEMA_HASH;
+  }
   const schema = extractJsonSchemaFromResponseFormat(responseFormat);
   if (schema !== null) {
     return computeSchemaHash(schema);
@@ -312,5 +314,5 @@ export async function computeResponseFormatHash(
   if (isPlainObject(responseFormat)) {
     return computeSchemaHash(responseFormat);
   }
-  return computeSchemaHash(null);
+  return NONE_SCHEMA_HASH;
 }

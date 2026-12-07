@@ -2,6 +2,7 @@
 //! and pure `rustls-tls` upstream proxying.
 
 pub mod auth;
+pub mod cache;
 pub mod db;
 pub mod routes;
 pub mod upstream;
@@ -18,6 +19,7 @@ use axum::routing::{any, get};
 use reqwest::redirect::Policy;
 
 use crate::auth::auth_and_request_id_middleware;
+use crate::cache::{AuthCache, PromptCache, ResponseCache};
 use crate::db::LocalDb;
 
 pub const DEFAULT_SQLITE_PATH: &str = "./.wrangler/gw-local.db";
@@ -108,6 +110,9 @@ pub struct AppState {
     pub db: LocalDb,
     pub http_client: reqwest::Client,
     pub upstream_hits: AtomicU64,
+    pub response_cache: ResponseCache,
+    pub auth_cache: AuthCache,
+    pub prompt_cache: PromptCache,
 }
 
 impl AppState {
@@ -116,7 +121,16 @@ impl AppState {
     where
         F: FnOnce(&mut rusqlite::Connection) -> rusqlite::Result<T>,
     {
-        self.db.with_conn(f)
+        self.db.with_conn(|conn| {
+            let before = conn.total_changes();
+            let res = f(conn);
+            if conn.total_changes() != before {
+                self.auth_cache.clear();
+                self.prompt_cache.clear();
+                self.response_cache.purge(None, None);
+            }
+            res
+        })
     }
 
     pub fn local_provider_name(&self) -> &'static str {
@@ -128,13 +142,17 @@ impl AppState {
     }
 }
 
-/// Opens SQLite, applies migrations `0001..0005` idempotently, and builds the
+/// Opens SQLite, applies migrations `0001..0006` idempotently, and builds the
 /// Axum router with fail-closed auth and `X-GW-Request-Id` middleware.
 pub fn build_app(config: LocalConfig) -> Result<(Router, Arc<AppState>)> {
     let db = LocalDb::open(&config.sqlite_path)?;
     let http_client = reqwest::Client::builder()
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(10))
+        .pool_max_idle_per_host(32)
+        .tcp_nodelay(true)
+        .http2_adaptive_window(true)
+        .http2_keep_alive_interval(Some(Duration::from_secs(15)))
         .build()
         .context("failed to build rustls HTTP client")?;
 
@@ -143,6 +161,9 @@ pub fn build_app(config: LocalConfig) -> Result<(Router, Arc<AppState>)> {
         db,
         http_client,
         upstream_hits: AtomicU64::new(0),
+        response_cache: ResponseCache::new(),
+        auth_cache: AuthCache::new(),
+        prompt_cache: PromptCache::new(),
     });
 
     let router = Router::new()

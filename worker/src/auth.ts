@@ -1,7 +1,11 @@
 import { GatewayError } from "./errors";
+import type { RateLimitSnapshot } from "./ratelimit";
+import { TEXT_ENCODER, bytesToHex, setBoundedMapEntry } from "./utils";
 import type { AuthContext, Env, PrivacyMode, TenantPlan } from "./types";
 
-const encoder = new TextEncoder();
+const SECONDS_PER_MINUTE = 60;
+const SECONDS_PER_DAY = 86400;
+const hmacKeyCache = new Map<string, CryptoKey>();
 
 interface ApiKeyAuthRow {
   api_key_id: string;
@@ -64,8 +68,8 @@ function normalizePrivacyMode(mode: string): PrivacyMode {
  */
 export async function constantTimeEqual(a: string, b: string): Promise<boolean> {
   const [digestA, digestB] = await Promise.all([
-    crypto.subtle.digest("SHA-256", encoder.encode(a)),
-    crypto.subtle.digest("SHA-256", encoder.encode(b)),
+    crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(a)),
+    crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(b)),
   ]);
   const bytesA = new Uint8Array(digestA);
   const bytesB = new Uint8Array(digestB);
@@ -77,6 +81,21 @@ export async function constantTimeEqual(a: string, b: string): Promise<boolean> 
   return diff === 0;
 }
 
+async function getHmacCryptoKey(pepper: string): Promise<CryptoKey> {
+  let key = hmacKeyCache.get(pepper);
+  if (!key) {
+    key = await crypto.subtle.importKey(
+      "raw",
+      TEXT_ENCODER.encode(pepper),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    setBoundedMapEntry(hmacKeyCache, pepper, key, 16);
+  }
+  return key;
+}
+
 /**
  * Computes lowercase hex HMAC-SHA256(pepper, rawKey) for virtual key lookup.
  */
@@ -84,24 +103,13 @@ export async function hmacKeyHash(
   pepper: string,
   rawKey: string,
 ): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode(pepper),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
+  const key = await getHmacCryptoKey(pepper);
   const signature = await crypto.subtle.sign(
     "HMAC",
     key,
-    encoder.encode(rawKey),
+    TEXT_ENCODER.encode(rawKey),
   );
-  const bytes = new Uint8Array(signature);
-  let hex = "";
-  for (let i = 0; i < bytes.length; i++) {
-    hex += bytes[i].toString(16).padStart(2, "0");
-  }
-  return hex;
+  return bytesToHex(new Uint8Array(signature));
 }
 
 /**
@@ -127,33 +135,38 @@ export async function verifyAdminAuth(req: Request, env: Env): Promise<void> {
   }
 }
 
-/**
- * Verifies either X-Internal-Token (when configured) or Bearer gw_live_* virtual key.
- */
-export async function verifyVirtualKey(
+function mapApiKeyRowToAuthContext(row: ApiKeyAuthRow): AuthContext {
+  return {
+    tenantId: row.tenant_id,
+    tenantPlan: normalizeTenantPlan(row.tenant_plan),
+    privacyMode: normalizePrivacyMode(row.privacy_mode),
+    dailyBudgetUsd: row.daily_budget_usd,
+    apiKeyId: row.api_key_id,
+    scopes: parseCsvList(row.scopes),
+    allowedRoutes: parseCsvList(row.allowed_routes),
+    rpmLimit: row.rpm_limit,
+    rpdLimit: row.rpd_limit,
+    tpmLimit: row.tpm_limit,
+    isInternal: false,
+  };
+}
+
+function tryVerifyInternalToken(
   req: Request,
   env: Env,
-): Promise<AuthContext> {
-  if (typeof env.KEY_PEPPER !== "string" || env.KEY_PEPPER.trim().length === 0) {
-    throw new GatewayError(
-      503,
-      "service_misconfigured",
-      "Gateway is missing required security configuration.",
-    );
-  }
-
+): Promise<AuthContext | null> {
   const internalHeader = req.headers.get("x-internal-token");
   const configuredInternal =
     typeof env.INTERNAL_TOKEN === "string" && env.INTERNAL_TOKEN.trim().length > 0
       ? env.INTERNAL_TOKEN
       : null;
 
-  if (configuredInternal !== null && internalHeader !== null && internalHeader.length > 0) {
-    const internalMatches = await constantTimeEqual(
-      internalHeader,
-      configuredInternal,
-    );
-    if (!internalMatches) {
+  if (configuredInternal === null || internalHeader === null || internalHeader.length === 0) {
+    return Promise.resolve(null);
+  }
+
+  return constantTimeEqual(internalHeader, configuredInternal).then((matches) => {
+    if (!matches) {
       throw unauthorizedError();
     }
     return {
@@ -174,7 +187,28 @@ export async function verifyVirtualKey(
       rpdLimit: 10000,
       tpmLimit: 1000000,
       isInternal: true,
-    };
+    } satisfies AuthContext;
+  });
+}
+
+/**
+ * Verifies either X-Internal-Token (when configured) or Bearer gw_live_* virtual key.
+ */
+export async function verifyVirtualKey(
+  req: Request,
+  env: Env,
+): Promise<AuthContext> {
+  if (typeof env.KEY_PEPPER !== "string" || env.KEY_PEPPER.trim().length === 0) {
+    throw new GatewayError(
+      503,
+      "service_misconfigured",
+      "Gateway is missing required security configuration.",
+    );
+  }
+
+  const internalAuth = await tryVerifyInternalToken(req, env);
+  if (internalAuth) {
+    return internalAuth;
   }
 
   const rawKey = extractBearerToken(req);
@@ -215,17 +249,112 @@ export async function verifyVirtualKey(
     throw unauthorizedError();
   }
 
+  return mapApiKeyRowToAuthContext(row);
+}
+
+/**
+ * Verifies virtual key credentials and prefetches the tenant/key's current
+ * RPD, TPM, and daily shadow cost counters in one D1 `batch` round-trip.
+ */
+export async function verifyVirtualKeyWithRateLimit(
+  req: Request,
+  env: Env,
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<{ auth: AuthContext; rateLimitSnapshot?: RateLimitSnapshot }> {
+  if (typeof env.KEY_PEPPER !== "string" || env.KEY_PEPPER.trim().length === 0) {
+    throw new GatewayError(
+      503,
+      "service_misconfigured",
+      "Gateway is missing required security configuration.",
+    );
+  }
+
+  const internalAuth = await tryVerifyInternalToken(req, env);
+  if (internalAuth) {
+    return { auth: internalAuth };
+  }
+
+  const rawKey = extractBearerToken(req);
+  if (!rawKey) {
+    throw unauthorizedError();
+  }
+
+  const keyHash = await hmacKeyHash(env.KEY_PEPPER, rawKey);
+  const ts = Number.isFinite(nowSec) ? Math.floor(nowSec) : Math.floor(Date.now() / 1000);
+  const minuteBucket = Math.floor(ts / SECONDS_PER_MINUTE);
+  const dayBucket = Math.floor(ts / SECONDS_PER_DAY);
+  const utcDay = new Date(dayBucket * SECONDS_PER_DAY * 1000)
+    .toISOString()
+    .slice(0, 10)
+    .replace(/-/g, "");
+
+  const batchResults = await env.DB.batch([
+    env.DB.prepare(
+      `SELECT
+         k.id AS api_key_id,
+         k.tenant_id,
+         k.scopes,
+         k.allowed_routes,
+         k.rpm_limit,
+         k.rpd_limit,
+         k.tpm_limit,
+         k.is_active AS key_active,
+         k.expires_at,
+         t.plan AS tenant_plan,
+         t.privacy_mode,
+         t.daily_budget_usd,
+         t.is_active AS tenant_active
+       FROM api_keys k
+       JOIN tenants t ON t.id = k.tenant_id
+       WHERE k.key_hash = ?1
+       LIMIT 1`,
+    ).bind(keyHash),
+    env.DB.prepare(
+      `SELECT w.count
+       FROM rate_limit_windows w
+       JOIN api_keys k ON w.scope_key = ('rpd:' || k.id || ':' || ?2) AND w.window_type = 'rpd'
+       WHERE k.key_hash = ?1
+       LIMIT 1`,
+    ).bind(keyHash, utcDay),
+    env.DB.prepare(
+      `SELECT w.count
+       FROM rate_limit_windows w
+       JOIN api_keys k ON w.scope_key = ('tpm:' || k.id || ':' || ?2) AND w.window_type = 'tpm'
+       WHERE k.key_hash = ?1
+       LIMIT 1`,
+    ).bind(keyHash, String(minuteBucket)),
+    env.DB.prepare(
+      `SELECT w.count
+       FROM rate_limit_windows w
+       JOIN api_keys k ON w.scope_key = ('cost:' || k.tenant_id || ':' || ?2) AND w.window_type = 'cost'
+       WHERE k.key_hash = ?1
+       LIMIT 1`,
+    ).bind(keyHash, utcDay),
+  ]);
+
+  const row = batchResults[0]?.results?.[0] as ApiKeyAuthRow | undefined;
+  if (!row || row.key_active !== 1 || row.tenant_active !== 1) {
+    throw unauthorizedError();
+  }
+
+  if (row.expires_at !== null && row.expires_at <= ts) {
+    throw unauthorizedError();
+  }
+
   return {
-    tenantId: row.tenant_id,
-    tenantPlan: normalizeTenantPlan(row.tenant_plan),
-    privacyMode: normalizePrivacyMode(row.privacy_mode),
-    dailyBudgetUsd: row.daily_budget_usd,
-    apiKeyId: row.api_key_id,
-    scopes: parseCsvList(row.scopes),
-    allowedRoutes: parseCsvList(row.allowed_routes),
-    rpmLimit: row.rpm_limit,
-    rpdLimit: row.rpd_limit,
-    tpmLimit: row.tpm_limit,
-    isInternal: false,
+    auth: mapApiKeyRowToAuthContext(row),
+    rateLimitSnapshot: {
+      minuteBucket,
+      utcDay,
+      currentRpd: Number(
+        (batchResults[1]?.results?.[0] as { count?: number } | undefined)?.count ?? 0,
+      ),
+      currentTpm: Number(
+        (batchResults[2]?.results?.[0] as { count?: number } | undefined)?.count ?? 0,
+      ),
+      windowMicroUsd: Number(
+        (batchResults[3]?.results?.[0] as { count?: number } | undefined)?.count ?? 0,
+      ),
+    },
   };
 }

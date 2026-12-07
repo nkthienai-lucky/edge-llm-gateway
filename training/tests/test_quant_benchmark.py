@@ -479,6 +479,10 @@ class QuantBenchmarkTests(unittest.TestCase):
                 "33",
                 "-fa",
                 "on",
+                "-ctk",
+                "q8_0",
+                "-ctv",
+                "q8_0",
             ],
         )
 
@@ -986,6 +990,195 @@ class QuantBenchmarkTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
             th.join(timeout=2)
+
+    def test_llama_server_extended_flags_and_nvfp4_sm120_recipe(self) -> None:
+        from gw_train.quant_benchmark import (
+            BenchmarkVariantTarget,
+            _variant_commands,
+            build_llama_server_command,
+            resolve_variant_spec,
+        )
+
+        # Default emits -ctk q8_0 -ctv q8_0
+        default_cmd = build_llama_server_command("model.gguf")
+        self.assertEqual(default_cmd[default_cmd.index("-ctk") + 1], "q8_0")
+        self.assertEqual(default_cmd[default_cmd.index("-ctv") + 1], "q8_0")
+
+        # Extended hardware tuning flags
+        tuned_cmd = build_llama_server_command(
+            "model.gguf",
+            cache_type_k="q4_0",
+            cache_type_v="q4_0",
+            n_cpu_moe=4,
+            threads=8,
+            batch_size=512,
+            ubatch_size=256,
+            parallel=2,
+            mmap=False,
+        )
+        self.assertEqual(tuned_cmd[tuned_cmd.index("-ctk") + 1], "q4_0")
+        self.assertEqual(tuned_cmd[tuned_cmd.index("-ctv") + 1], "q4_0")
+        self.assertEqual(tuned_cmd[tuned_cmd.index("--n-cpu-moe") + 1], "4")
+        self.assertEqual(tuned_cmd[tuned_cmd.index("-t") + 1], "8")
+        self.assertEqual(tuned_cmd[tuned_cmd.index("-b") + 1], "512")
+        self.assertEqual(tuned_cmd[tuned_cmd.index("-ub") + 1], "256")
+        self.assertEqual(tuned_cmd[tuned_cmd.index("-np") + 1], "2")
+        self.assertIn("--no-mmap", tuned_cmd)
+
+        mmap_cmd = build_llama_server_command("model.gguf", cache_type_k=None, cache_type_v=None, mmap=True)
+        self.assertNotIn("-ctk", mmap_cmd)
+        self.assertNotIn("-ctv", mmap_cmd)
+        self.assertIn("--mmap", mmap_cmd)
+
+        with self.assertRaises(ValueError):
+            build_llama_server_command("model.gguf", threads=0)
+        with self.assertRaises(ValueError):
+            build_llama_server_command("model.gguf", n_cpu_moe=-1)
+        with self.assertRaises(ValueError):
+            build_llama_server_command("model.gguf", mmap="yes")  # type: ignore[arg-type]
+
+        # NVFP4 sm_120 recipe entry in _variant_commands()
+        nvfp4_cmds = _variant_commands(
+            resolve_variant_spec("nvfp4"),
+            BenchmarkVariantTarget(variant="nvfp4", artifact_path="training/artifacts/qwen35-4b-nvfp4"),
+        )
+        self.assertIn("nvfp4_quantize", nvfp4_cmds)
+        self.assertIn("nvfp4_sm120_serve", nvfp4_cmds)
+        serve_cmd = nvfp4_cmds["nvfp4_sm120_serve"]
+        self.assertIn("TORCH_CUDA_ARCH_LIST=12.0", serve_cmd)
+        self.assertIn("modelopt_fp4", serve_cmd)
+        self.assertNotIn("--calculate-kv-scales", serve_cmd)
+
+    def test_streaming_ttft_tpot_max_tokens_and_concurrency(self) -> None:
+        from gw_train.quant_benchmark import eval_variant_http, main as qb_main
+
+        rows = load_jsonl(HELD_OUT_PATH)[:4]
+        seen_payloads: list[dict[str, Any]] = []
+        seen_lock = threading.Lock()
+        client_ports: set[int] = set()
+
+        resp_by_prompt = {
+            next(m["content"] for m in r["messages"] if m["role"] == "user"): _oracle_openai_response(r)
+            for r in rows
+        }
+
+        class StreamingKeepAliveHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                req_json = json.loads(self.rfile.read(length).decode("utf-8"))
+                with seen_lock:
+                    seen_payloads.append(req_json)
+                    client_ports.add(self.client_address[1])
+
+                user_text = next(
+                    (m["content"] for m in req_json.get("messages", []) if m.get("role") == "user"),
+                    "",
+                )
+                oracle = resp_by_prompt[user_text]
+                msg = oracle["choices"][0]["message"]
+
+                if not req_json.get("stream"):
+                    encoded = json.dumps(oracle, ensure_ascii=False).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(encoded)))
+                    self.end_headers()
+                    self.wfile.write(encoded)
+                    return
+
+                # Build SSE events: wait 25ms before token 1, then 10ms between chunks
+                sse_lines: list[bytes] = []
+                if msg.get("tool_calls"):
+                    tc = msg["tool_calls"][0]
+                    args_str = tc["function"]["arguments"]
+                    mid = max(1, len(args_str) // 2)
+                    chunks = [
+                        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": tc["id"], "type": "function", "function": {"name": tc["function"]["name"], "arguments": args_str[:mid]}}]}}]},
+                        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": args_str[mid:]}}]}}]},
+                    ]
+                else:
+                    content = msg["content"]
+                    step = max(1, len(content) // 4)
+                    parts = [content[i : i + step] for i in range(0, len(content), step)]
+                    chunks = [{"choices": [{"index": 0, "delta": {"content": p}}]} for p in parts]
+
+                chunks.append({"choices": [], "usage": {"prompt_tokens": 20, "completion_tokens": len(chunks)}})
+                body_parts: list[bytes] = []
+                for c in chunks:
+                    body_parts.append(f"data: {json.dumps(c, ensure_ascii=False)}\n\n".encode("utf-8"))
+                body_parts.append(b"data: [DONE]\n\n")
+
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                time.sleep(0.025)
+                for idx_part, part in enumerate(body_parts):
+                    self.wfile.write(part)
+                    self.wfile.flush()
+                    if idx_part < len(chunks) - 1:
+                        time.sleep(0.006)
+                self.close_connection = True
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), StreamingKeepAliveHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_port}/v1"
+
+            # 1. Non-stream with concurrency=1 reuses keep-alive socket and sends default max_tokens=512
+            res_seq = eval_variant_http(rows, url, model="qwen35-4b", concurrency=1)
+            self.assertEqual(res_seq["schema_pass_rate"], 1.0)
+            self.assertEqual(res_seq["field_f1"], 1.0)
+            self.assertEqual(len(client_ports), 1)
+            self.assertTrue(all(p["max_tokens"] == 512 for p in seen_payloads))
+
+            # 2. Streaming mode via CLI (--stream --max_tokens 256 --concurrency 2)
+            seen_payloads.clear()
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = qb_main(
+                    [
+                        "--held-out",
+                        str(HELD_OUT_PATH),
+                        "--baseline",
+                        str(BASELINE_PATH),
+                        "--endpoint",
+                        url,
+                        "--model",
+                        "qwen35-4b",
+                        "--variants",
+                        "fp16",
+                        "--limit",
+                        "4",
+                        "--stream",
+                        "--max_tokens",
+                        "256",
+                        "--concurrency",
+                        "2",
+                        "--format",
+                        "json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            report = json.loads(buf.getvalue())
+            v0 = report["variants"][0]
+            self.assertEqual(v0["schema_pass_rate"], 1.0)
+            self.assertEqual(v0["field_f1"], 1.0)
+            self.assertGreater(v0["p50_ttft_ms"], 15.0)
+            self.assertGreater(v0["p50_tpot_ms"], 0.0)
+            self.assertGreater(v0["p95_tpot_ms"], 0.0)
+            self.assertGreater(v0["tokens_per_sec"], 0.0)
+            self.assertTrue(all(p["stream"] is True and p["max_tokens"] == 256 for p in seen_payloads))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
 
 
 

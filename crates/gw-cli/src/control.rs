@@ -1,9 +1,10 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
-use gw_core::scrub_pii;
+use gw_core::{scrub_pii, scrub_pii_cow};
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -120,6 +121,8 @@ pub enum Commands {
         delay_ms: u64,
         #[arg(long, default_value_t = 0)]
         max_retries: u32,
+        #[arg(long, default_value_t = 1)]
+        concurrency: usize,
     },
     /// Register and promote distilled student models
     Model {
@@ -501,13 +504,23 @@ pub(crate) fn sanitize_url_for_error(raw: &str) -> String {
     without_qf.to_string()
 }
 
-/// Builds a pure-`rustls` HTTP client that never follows redirects (preventing token/key leaks).
-pub fn build_http_client() -> Result<Client> {
+/// Builds a pure-`rustls` HTTP client with a configurable per-host idle pool size
+/// that never follows redirects (preventing token/key leaks).
+pub fn build_http_client_with_pool(max_idle_per_host: usize) -> Result<Client> {
     Client::builder()
         .redirect(Policy::none())
         .timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(max_idle_per_host.max(32))
+        .tcp_nodelay(true)
+        .http2_adaptive_window(true)
+        .http2_keep_alive_interval(Some(Duration::from_secs(15)))
         .build()
         .context("failed to build rustls HTTP client")
+}
+
+/// Builds a pure-`rustls` HTTP client that never follows redirects (preventing token/key leaks).
+pub fn build_http_client() -> Result<Client> {
+    build_http_client_with_pool(32)
 }
 
 pub(crate) fn scrub_json_strings(val: &mut Value) {
@@ -517,7 +530,9 @@ pub(crate) fn scrub_json_strings(val: &mut Value) {
 pub(crate) fn scrub_json_strings_with_secrets(val: &mut Value, secrets: &[&str]) {
     match val {
         Value::String(s) => {
-            *s = scrub_error_text(s, secrets);
+            if let Cow::Owned(next) = scrub_error_text_cow(s, secrets) {
+                *s = next;
+            }
         }
         Value::Array(arr) => {
             for item in arr {
@@ -533,15 +548,22 @@ pub(crate) fn scrub_json_strings_with_secrets(val: &mut Value, secrets: &[&str])
     }
 }
 
-/// Scrubs PII and any explicit secret values from HTTP error text.
-pub(crate) fn scrub_error_text(body: &str, secrets: &[&str]) -> String {
-    let mut scrubbed = body.to_string();
+pub(crate) fn scrub_error_text_cow<'a>(body: &'a str, secrets: &[&str]) -> Cow<'a, str> {
+    let mut current: Cow<'a, str> = Cow::Borrowed(body);
     for secret in secrets {
-        if !secret.is_empty() {
-            scrubbed = scrubbed.replace(secret, "[REDACTED]");
+        if !secret.is_empty() && current.contains(secret) {
+            current = Cow::Owned(current.replace(secret, "[REDACTED]"));
         }
     }
-    scrub_pii(&scrubbed)
+    match scrub_pii_cow(&current) {
+        Cow::Borrowed(_) => current,
+        Cow::Owned(owned) => Cow::Owned(owned),
+    }
+}
+
+/// Scrubs PII and any explicit secret values from HTTP error text.
+pub(crate) fn scrub_error_text(body: &str, secrets: &[&str]) -> String {
+    scrub_error_text_cow(body, secrets).into_owned()
 }
 
 pub(crate) fn format_response_outcome_with_secrets(
@@ -1719,6 +1741,7 @@ pub async fn execute_command(command: Commands) -> Result<CommandOutcome> {
             out_metrics,
             delay_ms,
             max_retries,
+            concurrency,
         } => {
             run_eval(&EvalConfig {
                 dataset,
@@ -1736,6 +1759,7 @@ pub async fn execute_command(command: Commands) -> Result<CommandOutcome> {
                 out_metrics,
                 delay_ms,
                 max_retries,
+                concurrency,
             })
             .await
         }

@@ -2860,3 +2860,176 @@ async fn admin_prompt_patch_validates_body_returns_404_405_and_updates_active_st
     assert_eq!(active_prompts[0]["id"], p1_id);
     assert_eq!(active_prompts[0]["is_active"], true);
 }
+
+#[tokio::test]
+async fn migration_0006_adds_warm_until_idempotently_and_upgrades_0005_db() {
+    let db_path = temp_db_path("mig0006");
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open pre-0006 sqlite");
+        for sql in [
+            include_str!("../../../worker/migrations/0001_core_auth_and_limits.sql"),
+            include_str!("../../../worker/migrations/0002_cache_and_provider_health.sql"),
+            include_str!("../../../worker/migrations/0003_prompts_experiments_and_telemetry.sql"),
+            include_str!("../../../worker/migrations/0004_flywheel_and_model_registry.sql"),
+            include_str!("../../../worker/migrations/0005_m3_flywheel_registry.sql"),
+        ] {
+            conn.execute_batch(sql).expect("apply 0001..0005");
+        }
+    }
+
+    let (_router, state) = build_app(LocalConfig {
+        sqlite_path: db_path.to_string_lossy().to_string(),
+        mock_upstream: true,
+        admin_token: Some(ADMIN_TOKEN.to_string()),
+        key_pepper: Some(KEY_PEPPER.to_string()),
+        ..LocalConfig::default()
+    })
+    .expect("LocalDb::open upgrades 0005 -> 0006");
+
+    let has_warm_until: bool = state
+        .with_db(|conn| {
+            let mut stmt = conn.prepare("PRAGMA table_info(provider_health)")?;
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for c in cols {
+                if c? == "warm_until" {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .expect("inspect provider_health");
+    assert!(has_warm_until, "migration 0006 must add warm_until");
+    drop(state);
+
+    // Re-opening must be idempotent
+    let (_router2, _state2) = build_app(LocalConfig {
+        sqlite_path: db_path.to_string_lossy().to_string(),
+        mock_upstream: true,
+        admin_token: Some(ADMIN_TOKEN.to_string()),
+        key_pepper: Some(KEY_PEPPER.to_string()),
+        ..LocalConfig::default()
+    })
+    .expect("second open with 0006 is idempotent");
+
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+}
+
+#[tokio::test]
+async fn memory_l1_bytes_cache_hit_sse_reuse_purge_and_sync_revoke_invalidation() {
+    let (upstream_url, upstream_hits) = spawn_mock_openai_upstream().await;
+    let (base_url, state) = spawn_gateway(LocalConfig {
+        sqlite_path: ":memory:".to_string(),
+        llm_base_url: upstream_url,
+        llm_model: "Qwen/Qwen3.5-9B".to_string(),
+        mock_upstream: false,
+        admin_token: Some(ADMIN_TOKEN.to_string()),
+        key_pepper: Some(KEY_PEPPER.to_string()),
+        ..LocalConfig::default()
+    })
+    .await;
+
+    let client = Client::new();
+    let created = create_virtual_key(&client, &base_url, "mem-l1-key", 100, None).await;
+    let raw_key = created["raw_key"].as_str().unwrap().to_string();
+    let key_id = created["id"].as_str().unwrap().to_string();
+
+    let messages = vec![json!({ "role": "user", "content": "memory l1 test" })];
+    let json_req = json!({
+        "model": "auto:fastest",
+        "messages": messages,
+        "temperature": 0,
+        "stream": false
+    });
+
+    // 1. MISS populates both SQLite exact_cache and in-memory ResponseCache
+    let r1 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r1.headers().get("x-gw-cache-status").unwrap(), "MISS");
+    assert_eq!(state.response_cache.stats().0, 1);
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+    // 2. JSON HIT-L1 served from memory ResponseCache; stream HIT-L1 initializes & reuses sse_bytes
+    let r2 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.headers().get("x-gw-cache-status").unwrap(), "HIT-L1");
+    let sse_req = json!({
+        "model": "auto:fastest",
+        "messages": messages,
+        "temperature": 0,
+        "stream": true
+    });
+    let r3 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&sse_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.headers().get("x-gw-cache-status").unwrap(), "HIT-L1");
+    let sse_body_1 = r3.text().await.unwrap();
+    assert!(sse_body_1.contains("json-reply-1"));
+
+    let r4 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&sse_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r4.headers().get("x-gw-cache-status").unwrap(), "HIT-L1");
+    let sse_body_2 = r4.text().await.unwrap();
+    assert_eq!(sse_body_1, sse_body_2);
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Purge clears BOTH SQLite exact_cache and in-memory ResponseCache
+    let purge = client
+        .post(format!("{base_url}/admin/cache/purge"))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(purge.status(), StatusCode::OK);
+    assert_eq!(state.response_cache.stats(), (0, 0));
+
+    let r5 = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r5.headers().get("x-gw-cache-status").unwrap(), "MISS");
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 2);
+
+    // 4. Key revocation synchronously invalidates AuthCache -> immediate 401 within TTL
+    let revoke = client
+        .delete(format!("{base_url}/admin/keys/{key_id}"))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke.status(), StatusCode::OK);
+
+    let after_revoke = client
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&raw_key)
+        .json(&json_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_revoke.status(), StatusCode::UNAUTHORIZED);
+}

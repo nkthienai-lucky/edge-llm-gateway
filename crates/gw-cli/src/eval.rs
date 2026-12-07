@@ -1,19 +1,25 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
-use gw_core::scrub_pii;
+use gw_core::{scrub_pii, scrub_pii_cow};
 use reqwest::Client;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::burst::join_url;
 use crate::control::{
-    CommandOutcome, build_http_client, format_response_outcome, sanitize_url_for_error,
-    scrub_error_text, scrub_json_strings,
+    CommandOutcome, build_http_client, build_http_client_with_pool, format_response_outcome,
+    sanitize_url_for_error, scrub_error_text, scrub_json_strings,
 };
 
 const MAX_SCHEMA_DEPTH: usize = 16;
@@ -88,6 +94,7 @@ pub struct EvalConfig {
     pub out_metrics: Option<PathBuf>,
     pub delay_ms: u64,
     pub max_retries: u32,
+    pub concurrency: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -198,12 +205,20 @@ fn ensure_parent_dir(path: &Path) -> Result<()> {
 
 fn write_jsonl_lines(path: &Path, lines: &[String]) -> Result<()> {
     ensure_parent_dir(path)?;
-    let content = if lines.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", lines.join("\n"))
-    };
-    std::fs::write(path, content).with_context(|| format!("failed to write {}", path.display()))
+    let file = std::fs::File::create(path)
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    let mut writer = BufWriter::new(file);
+    for line in lines {
+        writer
+            .write_all(line.as_bytes())
+            .with_context(|| format!("failed to write {}", path.display()))?;
+        writer
+            .write_all(b"\n")
+            .with_context(|| format!("failed to write {}", path.display()))?;
+    }
+    writer
+        .flush()
+        .with_context(|| format!("failed to write {}", path.display()))
 }
 
 fn read_baseline_file(path: &Path) -> Result<BaselineMetrics> {
@@ -262,9 +277,7 @@ fn json_values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Null, Value::Null) => true,
         (Value::Bool(x), Value::Bool(y)) => x == y,
-        (Value::String(x), Value::String(y)) => {
-            x.nfc().collect::<String>() == y.nfc().collect::<String>()
-        }
+        (Value::String(x), Value::String(y)) => x == y || x.nfc().eq(y.nfc()),
         (Value::Number(x), Value::Number(y)) => match (x.as_f64(), y.as_f64()) {
             (Some(fx), Some(fy)) => (fx - fy).abs() <= 1e-9,
             _ => x == y,
@@ -783,8 +796,28 @@ pub async fn run_flywheel_export(cfg: &FlywheelExportConfig) -> Result<CommandOu
     })
 }
 
+enum PatchPushFailure {
+    Transport {
+        sample_id: String,
+        safe_url: String,
+        detail: String,
+    },
+    ReadBody {
+        sample_id: String,
+        safe_url: String,
+        detail: String,
+    },
+    HttpStatus {
+        sample_id: String,
+        status: reqwest::StatusCode,
+        body: String,
+    },
+}
+
 /// Executes `gw-cli flywheel score`, scoring rows offline or via Teacher LLM judge and optionally pushing to gateway.
 pub async fn run_flywheel_score(cfg: &FlywheelScoreConfig) -> Result<CommandOutcome> {
+    const FLYWHEEL_CONCURRENCY: usize = 8;
+
     let raw = std::fs::read_to_string(&cfg.input)
         .with_context(|| format!("failed to read input file {}", cfg.input.display()))?;
 
@@ -808,66 +841,48 @@ pub async fn run_flywheel_score(cfg: &FlywheelScoreConfig) -> Result<CommandOutc
         None
     };
 
-    let client = if cfg.teacher_url.is_some() || cfg.push_to_gateway {
+    let teacher_url = cfg
+        .teacher_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let client = if teacher_url.is_some() || cfg.push_to_gateway {
         Some(build_http_client()?)
     } else {
         None
     };
 
-    let mut out_lines = Vec::new();
-    let mut push_items: Vec<(String, f64, i64)> = Vec::new();
-    let mut score_sum = 0.0f64;
+    struct ParsedScoreRow {
+        row: Value,
+        det_score: f64,
+        schema_valid_int: i64,
+        sample_id: Option<String>,
+    }
 
+    let mut parsed_rows = Vec::new();
     for (idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let mut row: Value = serde_json::from_str(trimmed).with_context(|| {
+        let row: Value = serde_json::from_str(trimmed).with_context(|| {
             format!(
                 "invalid JSON on line {} in {}",
                 idx + 1,
                 cfg.input.display()
             )
         })?;
-        if !row.is_object() {
+        let Some(obj) = row.as_object() else {
             bail!(
                 "line {} in {} must be a JSON object",
                 idx + 1,
                 cfg.input.display()
             );
-        }
-
-        let (det_score, schema_valid_int) = deterministic_score_sample(&row);
-        let final_score = if let Some(teacher_url) = cfg
-            .teacher_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if schema_valid_int == 0 {
-                0.0
-            } else {
-                let c = client.as_ref().expect("http client built");
-                call_teacher_judge(
-                    c,
-                    teacher_url,
-                    cfg.teacher_api_key.as_deref(),
-                    cfg.teacher_model.as_deref(),
-                    &row,
-                )
-                .await?
-            }
-        } else {
-            det_score
         };
-
-        let obj = row.as_object_mut().expect("verified object");
-        obj.insert("judge_score".to_string(), json!(final_score));
-        obj.insert("schema_valid".to_string(), json!(schema_valid_int));
-        score_sum += final_score;
-
-        if gateway_auth.is_some() {
+        let (det_score, schema_valid_int) = deterministic_score_sample(&row);
+        let sample_id = if gateway_auth.is_some() {
             let raw_sample_id = obj
                 .get("id")
                 .and_then(Value::as_str)
@@ -880,11 +895,69 @@ pub async fn run_flywheel_score(cfg: &FlywheelScoreConfig) -> Result<CommandOutc
                         cfg.input.display()
                     )
                 })?;
-            let sample_id = validate_path_segment("sample id", raw_sample_id)?.to_string();
-            push_items.push((sample_id, final_score, schema_valid_int));
-        }
+            Some(validate_path_segment("sample id", raw_sample_id)?.to_string())
+        } else {
+            None
+        };
+        parsed_rows.push(ParsedScoreRow {
+            row,
+            det_score,
+            schema_valid_int,
+            sample_id,
+        });
+    }
 
-        out_lines.push(serde_json::to_string(&row)?);
+    let mut teacher_scores: Vec<Option<Result<f64>>> =
+        (0..parsed_rows.len()).map(|_| None).collect();
+    if let Some(ref t_url) = teacher_url {
+        let c = client.as_ref().expect("http client built").clone();
+        let sem = Arc::new(Semaphore::new(FLYWHEEL_CONCURRENCY));
+        let mut set = JoinSet::new();
+        for (idx, item) in parsed_rows.iter().enumerate() {
+            if item.schema_valid_int == 0 {
+                teacher_scores[idx] = Some(Ok(0.0));
+                continue;
+            }
+            let permit = Arc::clone(&sem)
+                .acquire_owned()
+                .await
+                .context("teacher judge semaphore closed")?;
+            let c = c.clone();
+            let t_url = t_url.clone();
+            let t_key = cfg.teacher_api_key.clone();
+            let t_model = cfg.teacher_model.clone();
+            let sample = item.row.clone();
+            set.spawn(async move {
+                let _permit = permit;
+                let res =
+                    call_teacher_judge(&c, &t_url, t_key.as_deref(), t_model.as_deref(), &sample)
+                        .await;
+                (idx, res)
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            let (idx, res) = joined.context("teacher judge task panicked")?;
+            teacher_scores[idx] = Some(res);
+        }
+    }
+
+    let mut out_lines = Vec::with_capacity(parsed_rows.len());
+    let mut push_items: Vec<(String, f64, i64)> = Vec::new();
+    let mut score_sum = 0.0f64;
+
+    for (idx, mut item) in parsed_rows.into_iter().enumerate() {
+        let final_score = match teacher_scores[idx].take() {
+            Some(res) => res?,
+            None => item.det_score,
+        };
+        let obj = item.row.as_object_mut().expect("verified object");
+        obj.insert("judge_score".to_string(), json!(final_score));
+        obj.insert("schema_valid".to_string(), json!(item.schema_valid_int));
+        score_sum += final_score;
+        if let Some(sample_id) = item.sample_id {
+            push_items.push((sample_id, final_score, item.schema_valid_int));
+        }
+        out_lines.push(serde_json::to_string(&item.row)?);
     }
 
     // Persist scored JSONL before remote PATCHes so partial push failures never lose scored output.
@@ -894,47 +967,116 @@ pub async fn run_flywheel_score(cfg: &FlywheelScoreConfig) -> Result<CommandOutc
     if let Some((ref gw_url, ref admin_token)) = gateway_auth {
         let c = client.as_ref().expect("http client built");
         let total = push_items.len();
-        for (sample_id, final_score, schema_valid_int) in &push_items {
-            let patch_url = join_url(gw_url, &format!("/admin/flywheel/samples/{sample_id}"));
-            let safe_patch_url = sanitize_url_for_error(&patch_url);
-            let resp = c
-                .patch(&patch_url)
-                .bearer_auth(admin_token)
-                .json(&json!({
-                    "judge_score": final_score,
-                    "schema_valid": schema_valid_int,
-                }))
-                .send()
-                .await
-                .map_err(reqwest::Error::without_url)
-                .with_context(|| {
-                    format!(
-                        "Failed pushing sample '{sample_id}' to {safe_patch_url} (already pushed {pushed} of {total} samples; output saved to {})",
-                        cfg.out.display()
-                    )
-                })?;
-            let status = resp.status();
-            let body = resp
-                .text()
-                .await
-                .map_err(reqwest::Error::without_url)
-                .with_context(|| {
-                    format!(
-                        "Failed reading PATCH response for sample '{sample_id}' from {safe_patch_url} (already pushed {pushed} of {total} samples; output saved to {})",
-                        cfg.out.display()
-                    )
-                })?;
-            if !status.is_success() {
-                let mut outcome =
-                    format_response_outcome("flywheel score push", status, &body, true);
-                outcome.stderr = format!(
-                    "{} (sample '{sample_id}'; already pushed {pushed} of {total} samples; output saved to {})",
-                    outcome.stderr,
-                    cfg.out.display()
-                );
-                return Ok(outcome);
+        for chunk in push_items.chunks(FLYWHEEL_CONCURRENCY) {
+            let mut set = JoinSet::new();
+            for (chunk_idx, (sample_id, final_score, schema_valid_int)) in chunk.iter().enumerate()
+            {
+                let c = c.clone();
+                let gw_url = gw_url.clone();
+                let admin_token = admin_token.clone();
+                let sample_id = sample_id.clone();
+                let final_score = *final_score;
+                let schema_valid_int = *schema_valid_int;
+                set.spawn(async move {
+                    let patch_url =
+                        join_url(&gw_url, &format!("/admin/flywheel/samples/{sample_id}"));
+                    let safe_patch_url = sanitize_url_for_error(&patch_url);
+                    let resp = match c
+                        .patch(&patch_url)
+                        .bearer_auth(&admin_token)
+                        .json(&json!({
+                            "judge_score": final_score,
+                            "schema_valid": schema_valid_int,
+                        }))
+                        .send()
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(err) => {
+                            return (
+                                chunk_idx,
+                                Err(PatchPushFailure::Transport {
+                                    sample_id,
+                                    safe_url: safe_patch_url,
+                                    detail: format!("{:#}", err.without_url()),
+                                }),
+                            );
+                        }
+                    };
+                    let status = resp.status();
+                    let body = match resp.text().await {
+                        Ok(b) => b,
+                        Err(err) => {
+                            return (
+                                chunk_idx,
+                                Err(PatchPushFailure::ReadBody {
+                                    sample_id,
+                                    safe_url: safe_patch_url,
+                                    detail: format!("{:#}", err.without_url()),
+                                }),
+                            );
+                        }
+                    };
+                    if !status.is_success() {
+                        return (
+                            chunk_idx,
+                            Err(PatchPushFailure::HttpStatus {
+                                sample_id,
+                                status,
+                                body,
+                            }),
+                        );
+                    }
+                    (chunk_idx, Ok(()))
+                });
             }
-            pushed += 1;
+
+            let mut results: Vec<Option<std::result::Result<(), PatchPushFailure>>> =
+                (0..chunk.len()).map(|_| None).collect();
+            while let Some(joined) = set.join_next().await {
+                let (chunk_idx, res) = joined.context("flywheel push task panicked")?;
+                results[chunk_idx] = Some(res);
+            }
+
+            for res in results.into_iter().flatten() {
+                match res {
+                    Ok(()) => pushed += 1,
+                    Err(PatchPushFailure::Transport {
+                        sample_id,
+                        safe_url,
+                        detail,
+                    }) => {
+                        bail!(
+                            "Failed pushing sample '{sample_id}' to {safe_url} (already pushed {pushed} of {total} samples; output saved to {}): {detail}",
+                            cfg.out.display()
+                        );
+                    }
+                    Err(PatchPushFailure::ReadBody {
+                        sample_id,
+                        safe_url,
+                        detail,
+                    }) => {
+                        bail!(
+                            "Failed reading PATCH response for sample '{sample_id}' from {safe_url} (already pushed {pushed} of {total} samples; output saved to {}): {detail}",
+                            cfg.out.display()
+                        );
+                    }
+                    Err(PatchPushFailure::HttpStatus {
+                        sample_id,
+                        status,
+                        body,
+                    }) => {
+                        let mut outcome =
+                            format_response_outcome("flywheel score push", status, &body, true);
+                        outcome.stderr = format!(
+                            "{} (sample '{sample_id}'; already pushed {pushed} of {total} samples; output saved to {})",
+                            outcome.stderr,
+                            cfg.out.display()
+                        );
+                        return Ok(outcome);
+                    }
+                }
+            }
         }
     }
 
@@ -957,34 +1099,64 @@ pub async fn run_flywheel_score(cfg: &FlywheelScoreConfig) -> Result<CommandOutc
     })
 }
 
-fn build_eval_request_payload(row: &EvalRow, route: &str, stream: bool) -> Value {
-    let mut payload = json!({
-        "model": route,
-        "messages": row.messages,
-        "temperature": 0,
-        "stream": stream,
-    });
-    let obj = payload.as_object_mut().expect("object");
-    if row.task_type == "json_extract"
+#[derive(Serialize)]
+struct EvalJsonSchemaSpec<'a> {
+    name: String,
+    strict: bool,
+    schema: &'a Value,
+}
+
+#[derive(Serialize)]
+struct EvalResponseFormatRef<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    json_schema: EvalJsonSchemaSpec<'a>,
+}
+
+#[derive(Serialize)]
+struct EvalPayloadRef<'a> {
+    model: &'a str,
+    messages: &'a [Value],
+    temperature: u8,
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<EvalResponseFormatRef<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a [Value]>,
+}
+
+fn build_eval_payload_ref<'a>(
+    row: &'a EvalRow,
+    route: &'a str,
+    stream: bool,
+) -> EvalPayloadRef<'a> {
+    let response_format = if row.task_type == "json_extract"
         && let Some(schema) = &row.json_schema
     {
-        obj.insert(
-            "response_format".to_string(),
-            json!({
-                "type": "json_schema",
-                "json_schema": {
-                    "name": sanitize_schema_name(&row.id),
-                    "strict": true,
-                    "schema": schema,
-                }
-            }),
-        );
-    } else if row.task_type == "tool_call"
-        && let Some(tools) = &row.tools
-    {
-        obj.insert("tools".to_string(), Value::Array(tools.clone()));
+        Some(EvalResponseFormatRef {
+            kind: "json_schema",
+            json_schema: EvalJsonSchemaSpec {
+                name: sanitize_schema_name(&row.id),
+                strict: true,
+                schema,
+            },
+        })
+    } else {
+        None
+    };
+    let tools = if row.task_type == "tool_call" {
+        row.tools.as_deref()
+    } else {
+        None
+    };
+    EvalPayloadRef {
+        model: route,
+        messages: &row.messages,
+        temperature: 0,
+        stream,
+        response_format,
+        tools,
     }
-    payload
 }
 
 fn find_tool_parameters<'a>(tools: &'a [Value], name: &str) -> Option<&'a Map<String, Value>> {
@@ -1138,40 +1310,116 @@ struct SseAccumulator {
     saw_choice: bool,
     done: bool,
     event_name: Option<String>,
-    data_lines: Vec<String>,
+    frame_data: String,
+    has_data_line: bool,
     frame_bytes: usize,
 }
 
-fn pop_sse_line(byte_buf: &mut Vec<u8>, eof: bool) -> Option<Vec<u8>> {
-    if let Some(pos) = byte_buf.iter().position(|&b| b == b'\n' || b == b'\r') {
-        if byte_buf[pos] == b'\n' {
-            let mut line: Vec<u8> = byte_buf.drain(..=pos).collect();
-            line.pop();
-            return Some(line);
-        }
-        // `byte_buf[pos] == b'\r'`: do not split `\r\n` if `\r` is the last byte before EOF.
-        if pos + 1 < byte_buf.len() {
-            let drain_end = if byte_buf[pos + 1] == b'\n' {
-                pos + 1
-            } else {
-                pos
-            };
-            let mut line: Vec<u8> = byte_buf.drain(..=drain_end).collect();
-            line.truncate(pos);
-            return Some(line);
-        }
-        if eof {
-            let mut line: Vec<u8> = byte_buf.drain(..=pos).collect();
-            line.pop();
-            return Some(line);
-        }
-        return None;
+#[derive(Deserialize)]
+struct SseFunctionBorrowed<'a> {
+    #[serde(borrow, default)]
+    name: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    arguments: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct SseToolCallBorrowed<'a> {
+    #[serde(default)]
+    index: Option<u64>,
+    #[serde(borrow, default)]
+    id: Option<Cow<'a, str>>,
+    #[serde(borrow, default, rename = "type")]
+    kind: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    function: Option<SseFunctionBorrowed<'a>>,
+}
+
+#[derive(Deserialize)]
+struct SseDeltaBorrowed<'a> {
+    #[serde(borrow, default)]
+    role: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    content: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    refusal: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    tool_calls: Option<Vec<Option<SseToolCallBorrowed<'a>>>>,
+}
+
+#[derive(Deserialize)]
+struct SseChoiceBorrowed<'a> {
+    #[serde(borrow, default)]
+    delta: Option<SseDeltaBorrowed<'a>>,
+}
+
+#[derive(Deserialize)]
+struct SseChunkBorrowed<'a> {
+    #[serde(default)]
+    error: Option<IgnoredAny>,
+    #[serde(borrow, default)]
+    choices: Option<Vec<Option<SseChoiceBorrowed<'a>>>>,
+}
+
+#[derive(Default)]
+struct SseByteCursor {
+    buf: Vec<u8>,
+    cursor: usize,
+}
+
+impl SseByteCursor {
+    fn unconsumed_len(&self) -> usize {
+        self.buf.len().saturating_sub(self.cursor)
     }
 
-    if eof && !byte_buf.is_empty() {
-        return Some(std::mem::take(byte_buf));
+    fn compact_if_needed(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        if self.cursor >= self.buf.len() {
+            self.buf.clear();
+            self.cursor = 0;
+        } else if self.cursor >= 4096 && self.cursor.saturating_mul(2) >= self.buf.len() {
+            self.buf.copy_within(self.cursor.., 0);
+            self.buf.truncate(self.buf.len() - self.cursor);
+            self.cursor = 0;
+        }
     }
-    None
+
+    fn pop_line_range(&mut self, eof: bool) -> Option<(usize, usize)> {
+        let slice = &self.buf[self.cursor..];
+        if let Some(rel_pos) = memchr::memchr2(b'\n', b'\r', slice) {
+            let start = self.cursor;
+            let line_end = start + rel_pos;
+            if slice[rel_pos] == b'\n' {
+                self.cursor = line_end + 1;
+                return Some((start, line_end));
+            }
+            // `slice[rel_pos] == b'\r'`: do not split `\r\n` if `\r` is the last byte before EOF.
+            if rel_pos + 1 < slice.len() {
+                let consume = if slice[rel_pos + 1] == b'\n' {
+                    rel_pos + 2
+                } else {
+                    rel_pos + 1
+                };
+                self.cursor = start + consume;
+                return Some((start, line_end));
+            }
+            if eof {
+                self.cursor = line_end + 1;
+                return Some((start, line_end));
+            }
+            return None;
+        }
+
+        if eof && self.cursor < self.buf.len() {
+            let start = self.cursor;
+            let end = self.buf.len();
+            self.cursor = end;
+            return Some((start, end));
+        }
+        None
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1185,61 +1433,69 @@ fn dispatch_sse_frame(
     started: Instant,
 ) -> std::result::Result<(), String> {
     let event_name = acc.event_name.take();
-    let data_lines = std::mem::take(&mut acc.data_lines);
+    let has_data = acc.has_data_line;
+    acc.has_data_line = false;
     acc.frame_bytes = 0;
 
     if event_name
         .as_deref()
         .is_some_and(|name| name.eq_ignore_ascii_case("error"))
     {
+        acc.frame_data.clear();
         return Err("SSE event: error".to_string());
     }
 
-    if data_lines.is_empty() {
+    if !has_data {
+        acc.frame_data.clear();
         return Ok(());
     }
 
-    let joined = data_lines.join("\n");
-    let data = joined.trim();
+    let data = acc.frame_data.trim();
     if data.is_empty() {
+        acc.frame_data.clear();
         return Ok(());
     }
     if data == "[DONE]" {
         acc.done = true;
+        acc.frame_data.clear();
         return Ok(());
     }
 
-    let event: Value =
+    let event: SseChunkBorrowed<'_> =
         serde_json::from_str(data).map_err(|e| format!("invalid SSE JSON chunk: {e}"))?;
-    if event.get("error").is_some_and(|v| !v.is_null()) {
+    if event.error.is_some() {
+        acc.frame_data.clear();
         return Err("SSE payload contained error object".to_string());
     }
     let Some(choice) = event
-        .get("choices")
-        .and_then(Value::as_array)
+        .choices
+        .as_ref()
         .and_then(|c| c.first())
+        .and_then(Option::as_ref)
     else {
+        acc.frame_data.clear();
         return Ok(());
     };
     acc.saw_choice = true;
 
-    let Some(delta) = choice.get("delta").and_then(Value::as_object) else {
+    let Some(delta) = choice.delta.as_ref() else {
+        acc.frame_data.clear();
         return Ok(());
     };
-    if let Some(r) = delta.get("role").and_then(Value::as_str)
+    if let Some(r) = delta.role.as_deref()
         && !r.is_empty()
         && acc.role.is_none()
     {
         acc.role = Some(r.to_string());
     }
 
-    let delta_content = delta.get("content").and_then(Value::as_str);
-    let delta_refusal = delta.get("refusal").and_then(Value::as_str);
-    let delta_tool_calls = delta.get("tool_calls").and_then(Value::as_array);
+    let delta_content = delta.content.as_deref();
+    let delta_refusal = delta.refusal.as_deref();
+    let delta_tool_calls = delta.tool_calls.as_deref();
 
     let has_first_token = delta_content.is_some_and(|s| !s.is_empty())
         || delta_refusal.is_some_and(|s| !s.is_empty())
-        || delta_tool_calls.is_some_and(|tcs| tcs.iter().any(|tc| tc.is_object()));
+        || delta_tool_calls.is_some_and(|tcs| tcs.iter().any(Option::is_some));
     if has_first_token && acc.first_delta_ms.is_none() {
         acc.first_delta_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
     }
@@ -1251,34 +1507,35 @@ fn dispatch_sse_frame(
         acc.refusal.push_str(s);
     }
     if let Some(tcs) = delta_tool_calls {
-        for tc in tcs {
-            if !tc.is_object() {
+        for raw_tc in tcs {
+            let Some(tc) = raw_tc.as_ref() else {
                 continue;
-            }
-            let idx_u64 = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
+            };
+            let idx_u64 = tc.index.unwrap_or(0);
             let idx = usize::try_from(idx_u64).unwrap_or(0);
             let entry = acc.tool_calls.entry(idx).or_default();
-            if let Some(id) = tc.get("id").and_then(Value::as_str)
+            if let Some(id) = tc.id.as_deref()
                 && !id.is_empty()
             {
                 entry.id = Some(id.to_string());
             }
-            if let Some(kind) = tc.get("type").and_then(Value::as_str)
+            if let Some(kind) = tc.kind.as_deref()
                 && !kind.is_empty()
             {
                 entry.kind = Some(kind.to_string());
             }
-            if let Some(func) = tc.get("function").and_then(Value::as_object) {
-                if let Some(name) = func.get("name").and_then(Value::as_str) {
+            if let Some(func) = tc.function.as_ref() {
+                if let Some(name) = func.name.as_deref() {
                     entry.name.push_str(name);
                 }
-                if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                if let Some(args) = func.arguments.as_deref() {
                     entry.arguments.push_str(args);
                 }
             }
         }
     }
 
+    acc.frame_data.clear();
     Ok(())
 }
 
@@ -1305,7 +1562,7 @@ fn process_sse_line(
     if let Some(raw_data) = line.strip_prefix("data:") {
         let data = raw_data.trim();
         if data == "[DONE]" {
-            if !acc.data_lines.is_empty() {
+            if acc.has_data_line {
                 dispatch_sse_frame(acc, started)?;
             }
             if acc
@@ -1323,7 +1580,11 @@ fn process_sse_line(
         if acc.frame_bytes > MAX_SSE_BUFFER_BYTES {
             return Err(format!("SSE frame exceeded {MAX_SSE_BUFFER_BYTES} bytes"));
         }
-        acc.data_lines.push(data.to_string());
+        if acc.has_data_line {
+            acc.frame_data.push('\n');
+        }
+        acc.frame_data.push_str(data);
+        acc.has_data_line = true;
     }
     Ok(())
 }
@@ -1332,7 +1593,7 @@ async fn consume_sse_response(
     mut resp: reqwest::Response,
     started: Instant,
 ) -> std::result::Result<(Map<String, Value>, Option<f64>), SseConsumeError> {
-    let mut byte_buf = Vec::<u8>::new();
+    let mut byte_cursor = SseByteCursor::default();
     let mut acc = SseAccumulator::default();
 
     while !acc.done {
@@ -1342,29 +1603,30 @@ async fn consume_sse_response(
         let Some(chunk) = maybe_chunk else {
             break;
         };
-        byte_buf.extend_from_slice(&chunk);
-        while let Some(line_bytes) = pop_sse_line(&mut byte_buf, false) {
-            let line = String::from_utf8(line_bytes).map_err(|_| {
-                SseConsumeError::Protocol("invalid UTF-8 in SSE stream".to_string())
-            })?;
-            process_sse_line(&mut acc, &line, started).map_err(SseConsumeError::Protocol)?;
-            if acc.done {
-                break;
-            }
-        }
-        if !acc.done && byte_buf.len() > MAX_SSE_BUFFER_BYTES {
+        byte_cursor.compact_if_needed();
+        if byte_cursor.unconsumed_len().saturating_add(chunk.len()) > MAX_SSE_BUFFER_BYTES {
             return Err(SseConsumeError::Protocol(format!(
                 "SSE buffer exceeded {MAX_SSE_BUFFER_BYTES} bytes"
             )));
         }
+        byte_cursor.buf.extend_from_slice(&chunk);
+        while let Some((start, end)) = byte_cursor.pop_line_range(false) {
+            let line = std::str::from_utf8(&byte_cursor.buf[start..end]).map_err(|_| {
+                SseConsumeError::Protocol("invalid UTF-8 in SSE stream".to_string())
+            })?;
+            process_sse_line(&mut acc, line, started).map_err(SseConsumeError::Protocol)?;
+            if acc.done {
+                break;
+            }
+        }
     }
 
     if !acc.done {
-        while let Some(line_bytes) = pop_sse_line(&mut byte_buf, true) {
-            let line = String::from_utf8(line_bytes).map_err(|_| {
+        while let Some((start, end)) = byte_cursor.pop_line_range(true) {
+            let line = std::str::from_utf8(&byte_cursor.buf[start..end]).map_err(|_| {
                 SseConsumeError::Protocol("invalid UTF-8 in SSE stream".to_string())
             })?;
-            process_sse_line(&mut acc, &line, started).map_err(SseConsumeError::Protocol)?;
+            process_sse_line(&mut acc, line, started).map_err(SseConsumeError::Protocol)?;
             if acc.done {
                 break;
             }
@@ -1470,7 +1732,7 @@ async fn fetch_eval_row_once(
     client: &Client,
     target: &str,
     api_key: &str,
-    payload: &Value,
+    payload: &EvalPayloadRef<'_>,
     stream: bool,
 ) -> EvalAttemptResult {
     let started = Instant::now();
@@ -1559,7 +1821,7 @@ async fn fetch_eval_row_once(
         };
     }
 
-    let body = match resp.text().await {
+    let body = match resp.bytes().await {
         Ok(b) => b,
         Err(err) => {
             let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1576,7 +1838,7 @@ async fn fetch_eval_row_once(
     let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
     let ttft_ms = server_ttft_ms.unwrap_or(wall_ms);
 
-    let parsed_resp = match serde_json::from_str::<Value>(&body) {
+    let parsed_resp = match serde_json::from_slice::<Value>(&body) {
         Ok(v) => v,
         Err(err) => {
             return EvalAttemptResult {
@@ -1611,15 +1873,17 @@ async fn fetch_eval_row_once(
     }
 }
 
+type RowEvalOutcome = (Option<String>, f64, f64, Option<Map<String, Value>>, usize);
+
 async fn fetch_eval_row_with_retries(
     client: &Client,
     target: &str,
     api_key: &str,
     row_id: &str,
-    payload: &Value,
+    payload: &EvalPayloadRef<'_>,
     stream: bool,
     max_retries: u32,
-) -> (Option<String>, f64, f64, Option<Map<String, Value>>, usize) {
+) -> RowEvalOutcome {
     let row_started = Instant::now();
     let mut attempt = 0u32;
     loop {
@@ -1666,6 +1930,12 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
     }
     if cfg.max_retries > 5 {
         bail!("--max-retries must be between 0 and 5");
+    }
+    if !(1..=32).contains(&cfg.concurrency) {
+        bail!("--concurrency must be between 1 and 32");
+    }
+    if cfg.concurrency > 1 && cfg.delay_ms > 0 {
+        bail!("--concurrency > 1 cannot be combined with --delay-ms > 0");
     }
     if !cfg.min_schema_pass.is_finite() || !(0.0..=1.0).contains(&cfg.min_schema_pass) {
         bail!("--min-schema-pass must be a finite number between 0.0 and 1.0");
@@ -1725,8 +1995,75 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
         None => None,
     };
 
-    let client = build_http_client()?;
+    let client = build_http_client_with_pool(32.max(cfg.concurrency))?;
     let target = join_url(&cfg.url, "/v1/chat/completions");
+
+    let mut row_outcomes: Vec<Option<RowEvalOutcome>> = (0..rows.len()).map(|_| None).collect();
+
+    if cfg.concurrency == 1 {
+        for (idx, row) in rows.iter().enumerate() {
+            if idx > 0 && cfg.delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(cfg.delay_ms)).await;
+            }
+            let payload = build_eval_payload_ref(row, &cfg.route, cfg.stream);
+            let res = fetch_eval_row_with_retries(
+                &client,
+                &target,
+                &cfg.api_key,
+                &row.id,
+                &payload,
+                cfg.stream,
+                cfg.max_retries,
+            )
+            .await;
+            row_outcomes[idx] = Some(res);
+        }
+    } else {
+        let rows_arc = Arc::new(rows);
+        let target_arc: Arc<str> = Arc::from(target.as_str());
+        let api_key_arc: Arc<str> = Arc::from(cfg.api_key.as_str());
+        let route_arc: Arc<str> = Arc::from(cfg.route.as_str());
+        let sem = Arc::new(Semaphore::new(cfg.concurrency));
+        let mut set = JoinSet::new();
+
+        for idx in 0..rows_arc.len() {
+            let permit = Arc::clone(&sem)
+                .acquire_owned()
+                .await
+                .context("eval concurrency semaphore closed")?;
+            let client = client.clone();
+            let rows_ref = Arc::clone(&rows_arc);
+            let target_ref = Arc::clone(&target_arc);
+            let api_key_ref = Arc::clone(&api_key_arc);
+            let route_ref = Arc::clone(&route_arc);
+            let stream = cfg.stream;
+            let max_retries = cfg.max_retries;
+
+            set.spawn(async move {
+                let _permit = permit;
+                let row = &rows_ref[idx];
+                let payload = build_eval_payload_ref(row, &route_ref, stream);
+                let res = fetch_eval_row_with_retries(
+                    &client,
+                    &target_ref,
+                    &api_key_ref,
+                    &row.id,
+                    &payload,
+                    stream,
+                    max_retries,
+                )
+                .await;
+                (idx, res)
+            });
+        }
+
+        while let Some(joined) = set.join_next().await {
+            let (idx, res) = joined.context("eval worker task panicked")?;
+            row_outcomes[idx] = Some(res);
+        }
+        // Recover `rows` without cloning since all JoinSet tasks have finished.
+        rows = Arc::try_unwrap(rows_arc).unwrap_or_else(|arc| (*arc).clone());
+    }
 
     let mut ttft_latencies_ms = Vec::with_capacity(rows.len());
     let mut wall_latencies_ms = Vec::with_capacity(rows.len());
@@ -1741,21 +2078,8 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
     let mut errors = 0usize;
 
     for (idx, row) in rows.iter().enumerate() {
-        if idx > 0 && cfg.delay_ms > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(cfg.delay_ms)).await;
-        }
-        let payload = build_eval_request_payload(row, &cfg.route, cfg.stream);
         let (maybe_provider, wall_ms, ttft_ms, maybe_msg, row_retries) =
-            fetch_eval_row_with_retries(
-                &client,
-                &target,
-                &cfg.api_key,
-                &row.id,
-                &payload,
-                cfg.stream,
-                cfg.max_retries,
-            )
-            .await;
+            row_outcomes[idx].take().expect("all eval rows completed");
         retries += row_retries;
 
         wall_latencies_ms.push(wall_ms);
@@ -1902,7 +2226,8 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
         failures: failures.clone(),
     };
 
-    let summary_json = scrub_pii(&serde_json::to_string_pretty(&summary)?);
+    let raw_summary = serde_json::to_string_pretty(&summary)?;
+    let summary_json = scrub_pii_cow(&raw_summary).into_owned();
     if let Some(out_path) = &cfg.out_metrics {
         ensure_parent_dir(out_path)?;
         std::fs::write(out_path, format!("{summary_json}\n"))
@@ -1912,7 +2237,7 @@ pub async fn run_eval(cfg: &EvalConfig) -> Result<CommandOutcome> {
     let stderr = if passed {
         String::new()
     } else {
-        scrub_pii(&format!("eval gate failed: {}", failures.join("; ")))
+        scrub_pii_cow(&format!("eval gate failed: {}", failures.join("; "))).into_owned()
     };
 
     Ok(CommandOutcome {
@@ -2099,15 +2424,21 @@ mod tests {
 
     #[test]
     fn pop_sse_line_preserves_split_crlf_and_handles_lone_cr() {
-        let mut buf = b"data: one\r".to_vec();
+        let mut cursor = SseByteCursor {
+            buf: b"data: one\r".to_vec(),
+            cursor: 0,
+        };
         // Trailing `\r` before EOF must wait in case `\n` arrives in the next chunk.
-        assert_eq!(pop_sse_line(&mut buf, false), None);
-        buf.extend_from_slice(b"\ndata: two\r\r");
-        assert_eq!(pop_sse_line(&mut buf, false), Some(b"data: one".to_vec()));
-        assert_eq!(pop_sse_line(&mut buf, false), Some(b"data: two".to_vec()));
-        assert_eq!(pop_sse_line(&mut buf, false), None);
-        assert_eq!(pop_sse_line(&mut buf, true), Some(b"".to_vec()));
-        assert!(buf.is_empty());
+        assert_eq!(cursor.pop_line_range(false), None);
+        cursor.buf.extend_from_slice(b"\ndata: two\r\r");
+        let r1 = cursor.pop_line_range(false).unwrap();
+        assert_eq!(&cursor.buf[r1.0..r1.1], b"data: one");
+        let r2 = cursor.pop_line_range(false).unwrap();
+        assert_eq!(&cursor.buf[r2.0..r2.1], b"data: two");
+        assert_eq!(cursor.pop_line_range(false), None);
+        let r3 = cursor.pop_line_range(true).unwrap();
+        assert_eq!(&cursor.buf[r3.0..r3.1], b"");
+        assert_eq!(cursor.unconsumed_len(), 0);
     }
 
     #[tokio::test]
@@ -2216,5 +2547,25 @@ mod tests {
             HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
         );
         assert_eq!(parse_retry_after_ms(&headers), None);
+    }
+
+    #[test]
+    fn sse_byte_cursor_compacts_after_large_reads_without_losing_remainder() {
+        let mut cursor = SseByteCursor::default();
+        let pad = "x".repeat(5000);
+        cursor
+            .buf
+            .extend_from_slice(format!("data: {pad}\n\ndata: tail").as_bytes());
+        let r1 = cursor.pop_line_range(false).unwrap();
+        assert_eq!(&cursor.buf[r1.0..r1.1], format!("data: {pad}").as_bytes());
+        let r2 = cursor.pop_line_range(false).unwrap();
+        assert_eq!(&cursor.buf[r2.0..r2.1], b"");
+        assert!(cursor.cursor >= 4096);
+        cursor.compact_if_needed();
+        assert_eq!(cursor.cursor, 0);
+        assert_eq!(&cursor.buf, b"data: tail");
+        let r3 = cursor.pop_line_range(true).unwrap();
+        assert_eq!(&cursor.buf[r3.0..r3.1], b"data: tail");
+        assert_eq!(cursor.unconsumed_len(), 0);
     }
 }

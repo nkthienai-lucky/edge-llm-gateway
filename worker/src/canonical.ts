@@ -1,4 +1,5 @@
 import { GatewayError } from "./errors";
+import { TEXT_ENCODER, bytesToHex, maybeNormalizeNfc } from "./utils";
 
 export const MAX_CANONICAL_DEPTH = 32;
 
@@ -16,8 +17,6 @@ export interface CanonicalCacheInput {
   tools?: unknown | null;
 }
 
-const TEXT_ENCODER = new TextEncoder();
-
 function compareAscii(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -34,7 +33,7 @@ function serializeValue(val: unknown, depth = 0): string {
     return "null";
   }
   if (typeof val === "string") {
-    return JSON.stringify(val.normalize("NFC"));
+    return JSON.stringify(maybeNormalizeNfc(val));
   }
   if (typeof val === "number") {
     if (!Number.isFinite(val)) {
@@ -58,7 +57,7 @@ function serializeValue(val: unknown, depth = 0): string {
       if (rawVal === undefined) {
         continue;
       }
-      normalized.set(rawKey.normalize("NFC"), rawVal);
+      normalized.set(maybeNormalizeNfc(rawKey), rawVal);
     }
     const keys = Array.from(normalized.keys()).sort(compareAscii);
     const entries = keys.map(
@@ -106,10 +105,5 @@ export async function canonicalCacheKey(
     "SHA-256",
     TEXT_ENCODER.encode(json),
   );
-  const bytes = new Uint8Array(digest);
-  let hex = "";
-  for (let i = 0; i < bytes.length; i += 1) {
-    hex += bytes[i].toString(16).padStart(2, "0");
-  }
-  return hex;
+  return bytesToHex(new Uint8Array(digest));
 }

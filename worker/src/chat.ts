@@ -17,8 +17,13 @@ import {
   buildMessagesPreview,
   emitRateLimit429TelemetryWaitUntil,
   extractResponsePreviewFromJson,
+  isLlmopsConfigured,
 } from "./llmops";
-import { checkAndIncrementRateLimit, estimateInputTokens } from "./ratelimit";
+import {
+  checkAndIncrementRateLimit,
+  estimateInputTokens,
+  type RateLimitSnapshot,
+} from "./ratelimit";
 import {
   defaultModelForProvider,
   isModalPrewarmEnabled,
@@ -39,7 +44,7 @@ import {
   buildSemanticVectorId,
   extractSingleTurnSemanticText,
   isSemanticCacheEligible,
-  lookupSemanticCache,
+  lookupSemanticCacheWithVector,
   upsertSemanticCacheVector,
 } from "./semantic-cache";
 import {
@@ -212,6 +217,8 @@ export interface ChatPipelineOptions {
   promptDefaultRoute?: string;
   canaryOverrideCandidate?: ProviderCandidate;
   onPromptResolved?: (prompt: ResolvedPrompt | null) => void;
+  estTokens?: number;
+  rateLimitSnapshot?: RateLimitSnapshot;
 }
 
 function attachExperimentAndPromptHeaders(
@@ -261,16 +268,23 @@ export async function executeChatPipeline(
   const sessionId = parseSessionHeader(req);
   const requestStartMs = Date.now();
   const nowSec = Math.floor(requestStartMs / 1000);
-  const estTokens = estimateInputTokens(rawBody);
+  const estTokens =
+    typeof pipelineOpts?.estTokens === "number" &&
+    Number.isFinite(pipelineOpts.estTokens)
+      ? pipelineOpts.estTokens
+      : estimateInputTokens(rawBody);
   const requestPrivacyStrict =
     req.headers.get("x-data-privacy")?.trim().toLowerCase() === "strict" ||
     auth.privacyMode === "strict";
-  const rawInputPreview = requestPrivacyStrict
-    ? STRICT_PRIVACY_PLACEHOLDER
-    : buildMessagesPreview(rawBody.messages);
 
   try {
-    await checkAndIncrementRateLimit(env.DB, auth, estTokens, nowSec);
+    await checkAndIncrementRateLimit(
+      env.DB,
+      auth,
+      estTokens,
+      nowSec,
+      pipelineOpts?.rateLimitSnapshot,
+    );
   } catch (err) {
     if (err instanceof GatewayError && err.status === 429) {
       const routeHeader = req.headers.get("x-gw-route")?.trim() ?? "";
@@ -280,6 +294,11 @@ export async function executeChatPipeline(
         : CANONICAL_429_ROUTE_MODES.has(defaultRoute)
           ? defaultRoute
           : "auto:fastest";
+      const rawInputPreview = requestPrivacyStrict
+        ? STRICT_PRIVACY_PLACEHOLDER
+        : isLlmopsConfigured(env)
+          ? buildMessagesPreview(rawBody.messages)
+          : null;
       emitRateLimit429TelemetryWaitUntil(ctx, env, auth, {
         requestId,
         routeMode: routeLabel,
@@ -289,6 +308,7 @@ export async function executeChatPipeline(
         sessionId,
         privacyStrict: requestPrivacyStrict,
         inputPreview: rawInputPreview,
+        inputPreviewPreScrubbed: !requestPrivacyStrict,
       });
     }
     throw err;
@@ -316,11 +336,10 @@ export async function executeChatPipeline(
     auth,
     env,
     promptDefaultRoute,
+    resolved.prompt ? undefined : estTokens,
   );
   const privacyStrict = routingCtx.privacyMode === "strict";
-  const inputPreview = privacyStrict
-    ? STRICT_PRIVACY_PLACEHOLDER
-    : buildMessagesPreview(effectiveBody.messages);
+  const buildInputPreview = () => buildMessagesPreview(effectiveBody.messages);
   const routeMode = routingCtx.routeMode;
   const modelGroup =
     routeMode === "explicit"
@@ -400,41 +419,57 @@ export async function executeChatPipeline(
         ? activeHeaderRefs.join(",")
         : null;
 
-  const schemaHash = await computeResponseFormatHash(
-    effectiveBody.response_format,
-  );
-  const cacheModelGroup = routingCtx.commercialSafe
-    ? `${modelGroup}:commercial`
-    : modelGroup;
-  const maxTokensForCache =
-    effectiveBody.max_tokens ??
-    (typeof effectiveBody.max_completion_tokens === "number"
-      ? effectiveBody.max_completion_tokens
-      : null);
-  const exactCacheKey = await canonicalCacheKey({
-    tenant_scope: auth.tenantId,
-    route_mode: routeMode,
-    model_group: cacheModelGroup,
-    prompt_ref: promptRef,
-    experiment_variant: experimentVariant,
-    temperature: effectiveBody.temperature ?? null,
-    max_tokens: maxTokensForCache,
-    response_format: effectiveBody.response_format ?? null,
-    tools: effectiveBody.tools ?? null,
-    tool_choice: effectiveBody.tool_choice ?? null,
-    messages: effectiveBody.messages,
-  });
-
   const cacheDecision = evaluateCacheability(req, effectiveBody, auth);
   const isStream = Boolean(effectiveBody.stream);
+  const needExactCacheKey = cacheDecision.allowRead || cacheDecision.allowWrite;
+  const omitSystemForSemantic = promptRef !== null;
   const semanticEligible = isSemanticCacheEligible(
     effectiveBody,
     cacheDecision,
     env,
+    omitSystemForSemantic,
   );
   const semanticQueryText = semanticEligible
-    ? extractSingleTurnSemanticText(effectiveBody)
+    ? extractSingleTurnSemanticText(effectiveBody, omitSystemForSemantic)
     : null;
+
+  const cacheModelGroup = routingCtx.commercialSafe
+    ? `${modelGroup}:commercial`
+    : modelGroup;
+  let exactCacheKey = "";
+  let cachedSchemaHash: string | null = null;
+  const getSchemaHash = async (): Promise<string> => {
+    if (cachedSchemaHash === null) {
+      cachedSchemaHash = await computeResponseFormatHash(
+        effectiveBody.response_format,
+      );
+    }
+    return cachedSchemaHash;
+  };
+
+  if (needExactCacheKey) {
+    const maxTokensForCache =
+      effectiveBody.max_tokens ??
+      (typeof effectiveBody.max_completion_tokens === "number"
+        ? effectiveBody.max_completion_tokens
+        : null);
+    exactCacheKey = await canonicalCacheKey({
+      tenant_scope: auth.tenantId,
+      route_mode: routeMode,
+      model_group: cacheModelGroup,
+      prompt_ref: promptRef,
+      experiment_variant: experimentVariant,
+      temperature: effectiveBody.temperature ?? null,
+      max_tokens: maxTokensForCache,
+      response_format: effectiveBody.response_format ?? null,
+      tools: effectiveBody.tools ?? null,
+      tool_choice: effectiveBody.tool_choice ?? null,
+      messages: effectiveBody.messages,
+    });
+  }
+
+  let l2QueryVector: number[] | null = null;
+  let semanticTopScore: number | null = null;
 
   if (cacheDecision.allowRead) {
     const l1Hit = await lookupExactCache(
@@ -466,10 +501,8 @@ export async function executeChatPipeline(
         createdAtSec: nowSec,
         failedAttempts: [],
         privacyStrict,
-        inputPreview,
-        outputPreview: privacyStrict
-          ? STRICT_PRIVACY_PLACEHOLDER
-          : extractResponsePreviewFromJson(l1Hit.responseJson),
+        buildInputPreview,
+        buildOutputPreview: () => extractResponsePreviewFromJson(l1Hit.responseJson),
       });
       return buildCacheHitResponse(
         l1Hit,
@@ -484,7 +517,8 @@ export async function executeChatPipeline(
     }
 
     if (semanticEligible && semanticQueryText !== null) {
-      const l2Hit = await lookupSemanticCache(env, {
+      const schemaHash = await getSchemaHash();
+      const l2Result = await lookupSemanticCacheWithVector(env, {
         queryText: semanticQueryText,
         tenantId: auth.tenantId,
         modelGroup: cacheModelGroup,
@@ -494,6 +528,9 @@ export async function executeChatPipeline(
         nowSec,
         ctx,
       });
+      l2QueryVector = l2Result.queryVector;
+      semanticTopScore = l2Result.topScore;
+      const l2Hit = l2Result.hit;
       if (l2Hit) {
         const totalMs = Math.max(0, Date.now() - requestStartMs);
         writeTelemetryWaitUntil(ctx, env, auth, {
@@ -516,10 +553,10 @@ export async function executeChatPipeline(
           createdAtSec: nowSec,
           failedAttempts: [],
           privacyStrict,
-          inputPreview,
-          outputPreview: privacyStrict
-            ? STRICT_PRIVACY_PLACEHOLDER
-            : extractResponsePreviewFromJson(l2Hit.payload.responseJson),
+          buildInputPreview,
+          buildOutputPreview: () =>
+            extractResponsePreviewFromJson(l2Hit.payload.responseJson),
+          semanticTopScore,
         });
         return buildCacheHitResponse(
           l2Hit.payload,
@@ -562,7 +599,7 @@ export async function executeChatPipeline(
         routingCtx.routeMode === "auto:quota") &&
       effectiveHealthMap.get("modal-vllm")?.circuit_state !== "OPEN" &&
       isModalPrewarmEnabled(env) &&
-      !isModalWarm(env)
+      !isModalWarm(env, requestStartMs, effectiveHealthMap, nowSec)
     ) {
       ctx.waitUntil(prewarmModalHealthWaitUntil(env).catch(() => false));
     }
@@ -648,6 +685,8 @@ export async function executeChatPipeline(
                   modelUsed: info.modelUsed,
                   provider: info.provider,
                   responseJson: info.responseJson,
+                  parsedResponse: info.responsePayload,
+                  byteLength: info.byteLength,
                   promptTokens: info.promptTokens,
                   completionTokens: info.completionTokens,
                   nowSec,
@@ -660,10 +699,12 @@ export async function executeChatPipeline(
                   vectorId !== null &&
                   semanticQueryText !== null
                 ) {
+                  const schemaHash = await getSchemaHash();
                   await upsertSemanticCacheVector(env, {
                     vectorId,
                     exactCacheKey,
                     queryText: semanticQueryText,
+                    queryVector: l2QueryVector,
                     tenantId: auth.tenantId,
                     modelGroup: cacheModelGroup,
                     promptRef: promptRef ?? "none",
@@ -690,7 +731,9 @@ export async function executeChatPipeline(
       experimentRef,
       sessionId,
       privacyStrict,
-      inputPreview,
+      buildInputPreview,
+      estPromptTokens: routingCtx.estInputTokens,
+      semanticTopScore,
       onComplete: scheduleTelemetry,
       onCacheableCompletion,
       validateResponse: canaryJsonSchema
@@ -758,7 +801,8 @@ export async function executeChatPipeline(
       createdAtSec: nowSec,
       failedAttempts: isFailoverErr ? err.failedAttempts : [],
       privacyStrict,
-      inputPreview,
+      buildInputPreview,
+      semanticTopScore,
       outputPreview: privacyStrict ? STRICT_PRIVACY_PLACEHOLDER : null,
     });
 
@@ -776,6 +820,7 @@ export async function handleChatCompletions(
   ctx: ExecutionContext,
   auth: AuthContext,
   requestId: string,
+  rateLimitSnapshot?: RateLimitSnapshot,
 ): Promise<Response> {
   if (!auth.scopes.includes("chat")) {
     throw new GatewayError(
@@ -792,7 +837,15 @@ export async function handleChatCompletions(
   const rawBody = await parseJsonBody<unknown>(req, maxBytes);
   const body = validateChatBody(rawBody);
 
-  return await executeChatPipeline(req, body, env, ctx, auth, requestId);
+  return await executeChatPipeline(
+    req,
+    body,
+    env,
+    ctx,
+    auth,
+    requestId,
+    rateLimitSnapshot ? { rateLimitSnapshot } : undefined,
+  );
 }
 
 /**
@@ -806,6 +859,7 @@ export async function handleListModels(
   auth: AuthContext,
   ctx?: ExecutionContext,
   requestId = crypto.randomUUID(),
+  rateLimitSnapshot?: RateLimitSnapshot,
 ): Promise<Response> {
   const requestStartMs = Date.now();
   const nowSec = Math.floor(requestStartMs / 1000);
@@ -813,7 +867,13 @@ export async function handleListModels(
     req.headers.get("x-data-privacy")?.trim().toLowerCase() === "strict" ||
     auth.privacyMode === "strict";
   try {
-    await checkAndIncrementRateLimit(env.DB, auth, 0, nowSec);
+    await checkAndIncrementRateLimit(
+      env.DB,
+      auth,
+      0,
+      nowSec,
+      rateLimitSnapshot,
+    );
   } catch (err) {
     if (err instanceof GatewayError && err.status === 429) {
       let sessionId: string | null = null;

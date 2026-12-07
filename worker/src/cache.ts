@@ -3,6 +3,7 @@ import {
   extractJsonSchemaFromResponseFormat,
   validateJsonAgainstSchema,
 } from "./schema-check";
+import { setBoundedMapEntry, utf8ByteLength } from "./utils";
 import type {
   AuthContext,
   CacheDecision,
@@ -17,7 +18,7 @@ export const MAX_CACHE_RESPONSE_BYTES = 32768;
 
 const UPSTASH_TIMEOUT_MS = 800;
 const UPSTASH_DELETE_CHUNK_SIZE = 500;
-const TEXT_ENCODER = new TextEncoder();
+const validatedUpstashUrlCache = new Map<string, string>();
 const NON_CANONICAL_MODIFIERS = [
   "top_p",
   "stop",
@@ -53,9 +54,14 @@ function getUpstashConfig(env: Env): { baseUrl: string; token: string } | null {
   if (!rawUrl || !token) {
     return null;
   }
-  const validated = validateOutboundUrl(rawUrl);
+  let baseUrl = validatedUpstashUrlCache.get(rawUrl);
+  if (baseUrl === undefined) {
+    const validated = validateOutboundUrl(rawUrl);
+    baseUrl = validated.toString().replace(/\/+$/, "");
+    setBoundedMapEntry(validatedUpstashUrlCache, rawUrl, baseUrl, 16);
+  }
   return {
-    baseUrl: validated.toString().replace(/\/+$/, ""),
+    baseUrl,
     token,
   };
 }
@@ -311,6 +317,41 @@ export function evaluateCacheability(
   };
 }
 
+function recordCacheHit(
+  env: Env,
+  cacheKey: string,
+  tenantId: string,
+  ctx?: ExecutionContext,
+): Promise<void> {
+  const update = env.DB.prepare(
+    "UPDATE exact_cache SET hit_count = hit_count + 1 WHERE cache_key = ?1 AND tenant_id = ?2",
+  )
+    .bind(cacheKey, tenantId)
+    .run()
+    .then(() => undefined)
+    .catch(() => undefined);
+
+  if (ctx) {
+    ctx.waitUntil(update);
+    return Promise.resolve();
+  }
+  return update;
+}
+
+function rowToCachedPayload(row: ExactCacheRow): CachedCompletionPayload {
+  return {
+    cacheKey: row.cache_key,
+    tenantId: row.tenant_id,
+    vectorId: row.vector_id ?? null,
+    modelUsed: row.model_used,
+    provider: row.provider,
+    responseJson: row.response_json,
+    promptTokens: Number(row.prompt_tokens ?? 0),
+    completionTokens: Number(row.completion_tokens ?? 0),
+    expiresAt: Number(row.expires_at),
+  };
+}
+
 /**
  * Looks up an exact L1 cache entry, checking optional Upstash Redis first
  * (SSRF-validated, `<= 800ms` timeout) and falling back cleanly to D1.
@@ -322,24 +363,9 @@ export async function lookupExactCache(
   nowSec: number,
   ctx?: ExecutionContext,
 ): Promise<CachedCompletionPayload | null> {
-  const recordHit = () => {
-    const update = env.DB.prepare(
-      "UPDATE exact_cache SET hit_count = hit_count + 1 WHERE cache_key = ?1 AND tenant_id = ?2",
-    )
-      .bind(cacheKey, tenantId)
-      .run()
-      .catch(() => {});
-
-    if (ctx) {
-      ctx.waitUntil(update);
-      return Promise.resolve();
-    }
-    return update;
-  };
-
   const upstashHit = await lookupUpstashCache(env, cacheKey, tenantId, nowSec);
   if (upstashHit) {
-    await recordHit();
+    await recordCacheHit(env, cacheKey, tenantId, ctx);
     return upstashHit;
   }
 
@@ -357,19 +383,87 @@ export async function lookupExactCache(
     return null;
   }
 
-  await recordHit();
+  await recordCacheHit(env, cacheKey, tenantId, ctx);
 
-  return {
-    cacheKey: row.cache_key,
-    tenantId: row.tenant_id,
-    vectorId: row.vector_id ?? null,
-    modelUsed: row.model_used,
-    provider: row.provider,
-    responseJson: row.response_json,
-    promptTokens: Number(row.prompt_tokens ?? 0),
-    completionTokens: Number(row.completion_tokens ?? 0),
-    expiresAt: Number(row.expires_at),
-  };
+  return rowToCachedPayload(row);
+}
+
+/**
+ * Batch-resolves ordered candidate `cache_key`s from Upstash (when configured)
+ * and a single D1 `WHERE cache_key IN (...)` query, returning the first
+ * non-expired match in candidate priority order.
+ */
+export async function lookupExactCacheBatch(
+  env: Env,
+  orderedKeys: string[],
+  tenantId: string,
+  nowSec: number,
+  ctx?: ExecutionContext,
+): Promise<CachedCompletionPayload | null> {
+  if (orderedKeys.length === 0) {
+    return null;
+  }
+  if (orderedKeys.length === 1) {
+    return lookupExactCache(env, orderedKeys[0], tenantId, nowSec, ctx);
+  }
+
+  let hasUpstash = false;
+  try {
+    hasUpstash = getUpstashConfig(env) !== null;
+  } catch {
+    hasUpstash = false;
+  }
+
+  if (hasUpstash) {
+    const upstashHits = await Promise.all(
+      orderedKeys.map((key) => lookupUpstashCache(env, key, tenantId, nowSec)),
+    );
+    for (const hit of upstashHits) {
+      if (hit) {
+        await recordCacheHit(env, hit.cacheKey, tenantId, ctx);
+        return hit;
+      }
+    }
+  }
+
+  const uniqueKeys: string[] = [];
+  const seen = new Set<string>();
+  for (const key of orderedKeys) {
+    if (!seen.has(key)) {
+      seen.add(key);
+      uniqueKeys.push(key);
+    }
+  }
+
+  const placeholders = uniqueKeys.map((_, idx) => `?${idx + 3}`).join(", ");
+  const queryResult = await env.DB.prepare(
+    `SELECT cache_key, tenant_id, vector_id, model_used, provider,
+            response_json, prompt_tokens, completion_tokens, expires_at
+     FROM exact_cache
+     WHERE tenant_id = ?1 AND expires_at > ?2 AND cache_key IN (${placeholders})`,
+  )
+    .bind(tenantId, nowSec, ...uniqueKeys)
+    .all<ExactCacheRow>();
+
+  const rows = queryResult.results ?? [];
+  if (rows.length === 0) {
+    return null;
+  }
+
+  const byKey = new Map<string, ExactCacheRow>();
+  for (const row of rows) {
+    byKey.set(row.cache_key, row);
+  }
+
+  for (const key of orderedKeys) {
+    const matched = byKey.get(key);
+    if (matched) {
+      await recordCacheHit(env, matched.cache_key, tenantId, ctx);
+      return rowToCachedPayload(matched);
+    }
+  }
+
+  return null;
 }
 
 /**
@@ -383,15 +477,21 @@ export async function storeExactCache(
   if (typeof entry.responseJson !== "string" || entry.responseJson.length === 0) {
     return false;
   }
-  if (TEXT_ENCODER.encode(entry.responseJson).byteLength > MAX_CACHE_RESPONSE_BYTES) {
+  const byteLength =
+    typeof entry.byteLength === "number" && Number.isFinite(entry.byteLength)
+      ? entry.byteLength
+      : utf8ByteLength(entry.responseJson);
+  if (byteLength > MAX_CACHE_RESPONSE_BYTES) {
     return false;
   }
 
-  let parsedResponse: unknown;
-  try {
-    parsedResponse = JSON.parse(entry.responseJson);
-  } catch {
-    return false;
+  let parsedResponse: unknown = entry.parsedResponse;
+  if (parsedResponse === undefined) {
+    try {
+      parsedResponse = JSON.parse(entry.responseJson);
+    } catch {
+      return false;
+    }
   }
   if (
     !isPlainObject(parsedResponse) ||

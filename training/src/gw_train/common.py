@@ -10,12 +10,13 @@ import json
 import math
 import re
 import struct
+import threading
 import time
 import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -826,6 +827,457 @@ def _compute_retry_delay_s(
     return min(float(retry_backoff_s) * (2**attempt), _MAX_RETRY_DELAY_S)
 
 
+def _validate_http_request_args(
+    url: str,
+    *,
+    timeout_s: float,
+    max_response_bytes: int,
+    allow_loopback_http: bool,
+    max_retries: int,
+    retry_backoff_s: float,
+) -> str:
+    target_url = validate_http_post_url(url, allow_loopback_http=allow_loopback_http)
+    if (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(float(timeout_s))
+        or float(timeout_s) <= 0.0
+    ):
+        raise ValueError(f"timeout_s must be a finite number > 0, got {timeout_s!r}")
+    if isinstance(max_response_bytes, bool) or not isinstance(max_response_bytes, int) or max_response_bytes < 1:
+        raise ValueError(
+            f"max_response_bytes must be a positive integer, got {max_response_bytes!r}"
+        )
+    if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+        raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}")
+    if (
+        isinstance(retry_backoff_s, bool)
+        or not isinstance(retry_backoff_s, (int, float))
+        or not math.isfinite(float(retry_backoff_s))
+        or float(retry_backoff_s) < 0.0
+    ):
+        raise ValueError(f"retry_backoff_s must be a finite number >= 0, got {retry_backoff_s!r}")
+    return target_url
+
+
+class PooledHttpClient:
+    """Thread-safe connection-pooled HTTP(S) client (lazy httpx.Client with stdlib http.client fallback)."""
+
+    def __init__(
+        self,
+        *,
+        timeout_s: float = 60.0,
+        max_connections: int = 32,
+        max_keepalive_connections: int = 16,
+        keepalive_expiry: float = 60.0,
+    ) -> None:
+        self._timeout_s = float(timeout_s)
+        self._lock = threading.Lock()
+        self._local = threading.local()
+        self._stdlib_conns: list[http.client.HTTPConnection] = []
+        self._closed = False
+        self._httpx_mod: Any = None
+        self._httpx_client: Any = None
+
+        try:
+            import httpx
+
+            self._httpx_mod = httpx
+            client_kwargs: dict[str, Any] = {
+                "timeout": httpx.Timeout(
+                    connect=min(10.0, self._timeout_s),
+                    read=self._timeout_s,
+                    write=30.0,
+                    pool=10.0,
+                )
+                if hasattr(httpx, "Timeout")
+                else self._timeout_s,
+                "follow_redirects": False,
+            }
+            if hasattr(httpx, "Limits"):
+                client_kwargs["limits"] = httpx.Limits(
+                    max_connections=max_connections,
+                    max_keepalive_connections=max_keepalive_connections,
+                    keepalive_expiry=keepalive_expiry,
+                )
+            self._httpx_client = httpx.Client(**client_kwargs)
+        except ImportError:
+            self._httpx_mod = None
+            self._httpx_client = None
+
+    def __enter__(self) -> PooledHttpClient:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            httpx_client = self._httpx_client
+            self._httpx_client = None
+            conns = list(self._stdlib_conns)
+            self._stdlib_conns.clear()
+        if httpx_client is not None:
+            httpx_client.close()
+        for conn in conns:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _get_stdlib_conn(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        timeout_s: float,
+    ) -> tuple[http.client.HTTPConnection, bool]:
+        conns_map: dict[tuple[str, str, int], http.client.HTTPConnection] | None = getattr(
+            self._local, "conns", None
+        )
+        if conns_map is None:
+            conns_map = {}
+            self._local.conns = conns_map
+        key = (scheme, host, port)
+        existing = conns_map.get(key)
+        if existing is not None:
+            existing.timeout = timeout_s
+            if existing.sock is not None:
+                try:
+                    existing.sock.settimeout(timeout_s)
+                except OSError:
+                    pass
+            return existing, True
+        conn_cls = (
+            http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+        )
+        conn = conn_cls(host, port, timeout=timeout_s)
+        conns_map[key] = conn
+        with self._lock:
+            if not self._closed:
+                self._stdlib_conns.append(conn)
+        return conn, False
+
+    def _drop_stdlib_conn(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        conn: http.client.HTTPConnection,
+    ) -> None:
+        conns_map: dict[tuple[str, str, int], http.client.HTTPConnection] | None = getattr(
+            self._local, "conns", None
+        )
+        if conns_map is not None and conns_map.get((scheme, host, port)) is conn:
+            conns_map.pop((scheme, host, port), None)
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+    def _stdlib_open_post(
+        self,
+        target_url: str,
+        body: bytes,
+        headers: Mapping[str, str],
+        timeout_s: float,
+    ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse, str, str, int]:
+        parts = urllib.parse.urlsplit(target_url)
+        scheme = parts.scheme.lower()
+        host = parts.hostname or ""
+        port = parts.port or (443 if scheme == "https" else 80)
+        path = parts.path or "/"
+
+        for retry_stale in (True, False):
+            conn, reused = self._get_stdlib_conn(scheme, host, port, timeout_s)
+            try:
+                conn.request("POST", path, body=body, headers=dict(headers))
+                resp = conn.getresponse()
+                return conn, resp, scheme, host, port
+            except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError):
+                self._drop_stdlib_conn(scheme, host, port, conn)
+                if reused and retry_stale:
+                    continue
+                raise
+
+        raise RuntimeError(f"HTTP request to {target_url} failed")
+
+    def post_json(
+        self,
+        url: str,
+        payload: Mapping[str, Any],
+        *,
+        api_key: str | None = None,
+        timeout_s: float = 30.0,
+        max_response_bytes: int = DEFAULT_MAX_HTTP_RESPONSE_BYTES,
+        allow_loopback_http: bool = True,
+        extra_headers: Mapping[str, str] | None = None,
+        max_retries: int = 0,
+        retry_backoff_s: float = 1.0,
+    ) -> dict[str, Any]:
+        """POST JSON via pooled HTTP connection with redirect blocking, size cap, and retries."""
+        target_url = _validate_http_request_args(
+            url,
+            timeout_s=timeout_s,
+            max_response_bytes=max_response_bytes,
+            allow_loopback_http=allow_loopback_http,
+            max_retries=max_retries,
+            retry_backoff_s=retry_backoff_s,
+        )
+        body = json.dumps(dict(payload), ensure_ascii=False).encode("utf-8")
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "User-Agent": DEFAULT_HTTP_USER_AGENT,
+        }
+        if extra_headers:
+            for k, v in extra_headers.items():
+                headers[str(k)] = str(v)
+        if api_key and api_key.strip():
+            headers["Authorization"] = f"Bearer {api_key.strip()}"
+
+        raw_text = ""
+        if self._httpx_client is not None:
+            httpx = self._httpx_mod
+            httpx_retry_excs = tuple(
+                c
+                for c in (
+                    getattr(httpx, "TimeoutException", None),
+                    getattr(httpx, "TransportError", None),
+                    TimeoutError,
+                )
+                if isinstance(c, type) and issubclass(c, BaseException)
+            )
+            httpx_err_excs = tuple(
+                c
+                for c in (
+                    getattr(httpx, "HTTPError", None),
+                    UnicodeDecodeError,
+                    OSError,
+                )
+                if isinstance(c, type) and issubclass(c, BaseException)
+            )
+            for attempt in range(max_retries + 1):
+                retry_delay_s: float | None = None
+                try:
+                    with self._httpx_client.stream(
+                        "POST",
+                        target_url,
+                        content=body,
+                        headers=headers,
+                        timeout=float(timeout_s),
+                    ) as resp:
+                        if 300 <= resp.status_code < 400:
+                            location = resp.headers.get("location") or "<missing>"
+                            raise RuntimeError(
+                                f"HTTP redirects are disallowed (HTTP {resp.status_code} -> {location})"
+                            )
+                        chunks = bytearray()
+                        for chunk in resp.iter_bytes():
+                            chunks.extend(chunk)
+                            if len(chunks) > max_response_bytes:
+                                if resp.status_code >= 400:
+                                    break
+                                raise RuntimeError(
+                                    f"HTTP response from {target_url} exceeded max_response_bytes ({max_response_bytes})"
+                                )
+                        raw_bytes = bytes(chunks)
+                        if resp.status_code >= 400:
+                            err_body = raw_bytes[:max_response_bytes].decode("utf-8", errors="replace")
+                            if resp.status_code in _TRANSIENT_HTTP_STATUS_CODES and attempt < max_retries:
+                                retry_after_raw = resp.headers.get("retry-after")
+                                retry_delay_s = _compute_retry_delay_s(
+                                    attempt, float(retry_backoff_s), retry_after_raw
+                                )
+                            else:
+                                raise RuntimeError(f"HTTP {resp.status_code} from {target_url}: {err_body}")
+                        else:
+                            raw_text = raw_bytes.decode("utf-8")
+                            break
+                except httpx_retry_excs as exc:
+                    if attempt < max_retries:
+                        retry_delay_s = _compute_retry_delay_s(attempt, float(retry_backoff_s))
+                    else:
+                        raise RuntimeError(f"HTTP request to {target_url} failed: {exc}") from exc
+                except httpx_err_excs as exc:
+                    raise RuntimeError(f"HTTP request to {target_url} failed: {exc}") from exc
+
+                if retry_delay_s is not None:
+                    if retry_delay_s > 0.0:
+                        time.sleep(retry_delay_s)
+                    continue
+        else:
+            for attempt in range(max_retries + 1):
+                conn: http.client.HTTPConnection | None = None
+                scheme = host = ""
+                port = 0
+                try:
+                    conn, resp, scheme, host, port = self._stdlib_open_post(
+                        target_url, body, headers, float(timeout_s)
+                    )
+                    if 300 <= resp.status < 400:
+                        location = resp.getheader("Location") or "<missing>"
+                        self._drop_stdlib_conn(scheme, host, port, conn)
+                        raise RuntimeError(
+                            f"HTTP redirects are disallowed (HTTP {resp.status} -> {location})"
+                        )
+                    raw_bytes = resp.read(max_response_bytes + 1)
+                    if resp.will_close:
+                        self._drop_stdlib_conn(scheme, host, port, conn)
+                    if resp.status >= 400:
+                        err_body = raw_bytes[:max_response_bytes].decode("utf-8", errors="replace")
+                        if resp.status in _TRANSIENT_HTTP_STATUS_CODES and attempt < max_retries:
+                            retry_after_raw = resp.getheader("Retry-After")
+                            delay_s = _compute_retry_delay_s(
+                                attempt, float(retry_backoff_s), retry_after_raw
+                            )
+                            if delay_s > 0.0:
+                                time.sleep(delay_s)
+                            continue
+                        raise RuntimeError(f"HTTP {resp.status} from {target_url}: {err_body}")
+                    if len(raw_bytes) > max_response_bytes:
+                        raise RuntimeError(
+                            f"HTTP response from {target_url} exceeded max_response_bytes ({max_response_bytes})"
+                        )
+                    raw_text = raw_bytes.decode("utf-8")
+                    break
+                except (TimeoutError, OSError) as exc:
+                    if conn is not None:
+                        self._drop_stdlib_conn(scheme, host, port, conn)
+                    if attempt < max_retries:
+                        delay_s = _compute_retry_delay_s(attempt, float(retry_backoff_s))
+                        if delay_s > 0.0:
+                            time.sleep(delay_s)
+                        continue
+                    raise RuntimeError(f"HTTP request to {target_url} failed: {exc}") from exc
+                except (http.client.HTTPException, UnicodeDecodeError) as exc:
+                    if conn is not None:
+                        self._drop_stdlib_conn(scheme, host, port, conn)
+                    raise RuntimeError(f"HTTP request to {target_url} failed: {exc}") from exc
+
+        parsed = json.loads(raw_text)
+        if not isinstance(parsed, dict):
+            raise RuntimeError(f"Endpoint {target_url} returned non-object JSON")
+        return parsed
+
+    def post_sse_lines(
+        self,
+        url: str,
+        payload: Mapping[str, Any],
+        *,
+        api_key: str | None = None,
+        timeout_s: float = 60.0,
+        max_response_bytes: int = DEFAULT_MAX_HTTP_RESPONSE_BYTES,
+        allow_loopback_http: bool = True,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> Iterator[str]:
+        """POST JSON and yield SSE response lines via pooled HTTP connection."""
+        target_url = _validate_http_request_args(
+            url,
+            timeout_s=timeout_s,
+            max_response_bytes=max_response_bytes,
+            allow_loopback_http=allow_loopback_http,
+            max_retries=0,
+            retry_backoff_s=0.0,
+        )
+        body = json.dumps(dict(payload), ensure_ascii=False).encode("utf-8")
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "User-Agent": DEFAULT_HTTP_USER_AGENT,
+        }
+        if extra_headers:
+            for k, v in extra_headers.items():
+                headers[str(k)] = str(v)
+        if api_key and api_key.strip():
+            headers["Authorization"] = f"Bearer {api_key.strip()}"
+
+        if self._httpx_client is not None:
+            httpx = self._httpx_mod
+            httpx_err_excs = tuple(
+                c
+                for c in (
+                    getattr(httpx, "HTTPError", None),
+                    UnicodeDecodeError,
+                    OSError,
+                    TimeoutError,
+                )
+                if isinstance(c, type) and issubclass(c, BaseException)
+            )
+            try:
+                with self._httpx_client.stream(
+                    "POST",
+                    target_url,
+                    content=body,
+                    headers=headers,
+                    timeout=float(timeout_s),
+                ) as resp:
+                    if 300 <= resp.status_code < 400:
+                        location = resp.headers.get("location") or "<missing>"
+                        raise RuntimeError(
+                            f"HTTP redirects are disallowed (HTTP {resp.status_code} -> {location})"
+                        )
+                    if resp.status_code >= 400:
+                        err_body = resp.read()[:max_response_bytes].decode("utf-8", errors="replace")
+                        raise RuntimeError(f"HTTP {resp.status_code} from {target_url}: {err_body}")
+                    seen_bytes = 0
+                    for line in resp.iter_lines():
+                        seen_bytes += len(line.encode("utf-8")) + 1
+                        if seen_bytes > max_response_bytes:
+                            raise RuntimeError(
+                                f"HTTP response from {target_url} exceeded max_response_bytes ({max_response_bytes})"
+                            )
+                        yield line
+            except httpx_err_excs as exc:
+                raise RuntimeError(f"HTTP request to {target_url} failed: {exc}") from exc
+            return
+
+        conn: http.client.HTTPConnection | None = None
+        scheme = host = ""
+        port = 0
+        completed = False
+        try:
+            conn, resp, scheme, host, port = self._stdlib_open_post(
+                target_url, body, headers, float(timeout_s)
+            )
+            if 300 <= resp.status < 400:
+                location = resp.getheader("Location") or "<missing>"
+                self._drop_stdlib_conn(scheme, host, port, conn)
+                raise RuntimeError(
+                    f"HTTP redirects are disallowed (HTTP {resp.status} -> {location})"
+                )
+            if resp.status >= 400:
+                err_bytes = resp.read(max_response_bytes + 1)
+                err_body = err_bytes[:max_response_bytes].decode("utf-8", errors="replace")
+                if resp.will_close:
+                    self._drop_stdlib_conn(scheme, host, port, conn)
+                raise RuntimeError(f"HTTP {resp.status} from {target_url}: {err_body}")
+
+            seen_bytes = 0
+            while True:
+                raw_line = resp.readline(max_response_bytes + 1)
+                if not raw_line:
+                    break
+                seen_bytes += len(raw_line)
+                if seen_bytes > max_response_bytes:
+                    raise RuntimeError(
+                        f"HTTP response from {target_url} exceeded max_response_bytes ({max_response_bytes})"
+                    )
+                yield raw_line.decode("utf-8").rstrip("\r\n")
+            completed = True
+            if resp.will_close:
+                self._drop_stdlib_conn(scheme, host, port, conn)
+        except (http.client.HTTPException, UnicodeDecodeError, TimeoutError, OSError) as exc:
+            if conn is not None:
+                self._drop_stdlib_conn(scheme, host, port, conn)
+            raise RuntimeError(f"HTTP request to {target_url} failed: {exc}") from exc
+        finally:
+            if not completed and conn is not None:
+                self._drop_stdlib_conn(scheme, host, port, conn)
+
+
 def safe_http_post_json(
     url: str,
     payload: Mapping[str, Any],
@@ -837,88 +1289,33 @@ def safe_http_post_json(
     extra_headers: Mapping[str, str] | None = None,
     max_retries: int = 0,
     retry_backoff_s: float = 1.0,
+    client: PooledHttpClient | None = None,
 ) -> dict[str, Any]:
     """POST JSON safely with redirect blocking, size cap, User-Agent, and optional transient retries."""
-    target_url = validate_http_post_url(url, allow_loopback_http=allow_loopback_http)
-
-    if (
-        isinstance(timeout_s, bool)
-        or not isinstance(timeout_s, (int, float))
-        or not math.isfinite(float(timeout_s))
-        or float(timeout_s) <= 0.0
-    ):
-        raise ValueError(f"timeout_s must be a finite number > 0, got {timeout_s!r}")
-
-    if isinstance(max_response_bytes, bool) or not isinstance(max_response_bytes, int) or max_response_bytes < 1:
-        raise ValueError(
-            f"max_response_bytes must be a positive integer, got {max_response_bytes!r}"
+    if client is not None:
+        return client.post_json(
+            url,
+            payload,
+            api_key=api_key,
+            timeout_s=timeout_s,
+            max_response_bytes=max_response_bytes,
+            allow_loopback_http=allow_loopback_http,
+            extra_headers=extra_headers,
+            max_retries=max_retries,
+            retry_backoff_s=retry_backoff_s,
         )
-
-    if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
-        raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}")
-
-    if (
-        isinstance(retry_backoff_s, bool)
-        or not isinstance(retry_backoff_s, (int, float))
-        or not math.isfinite(float(retry_backoff_s))
-        or float(retry_backoff_s) < 0.0
-    ):
-        raise ValueError(f"retry_backoff_s must be a finite number >= 0, got {retry_backoff_s!r}")
-
-    body = json.dumps(dict(payload), ensure_ascii=False).encode("utf-8")
-    headers: dict[str, str] = {
-        "Content-Type": "application/json",
-        "User-Agent": DEFAULT_HTTP_USER_AGENT,
-    }
-    if extra_headers:
-        for k, v in extra_headers.items():
-            headers[str(k)] = str(v)
-    if api_key and api_key.strip():
-        headers["Authorization"] = f"Bearer {api_key.strip()}"
-
-    opener = urllib.request.build_opener(_NoRedirectHandler())
-    raw_text = ""
-
-    for attempt in range(max_retries + 1):
-        req = urllib.request.Request(target_url, data=body, headers=headers, method="POST")
-        try:
-            with opener.open(req, timeout=float(timeout_s)) as resp:
-                raw_bytes = resp.read(max_response_bytes + 1)
-            if len(raw_bytes) > max_response_bytes:
-                raise RuntimeError(
-                    f"HTTP response from {target_url} exceeded max_response_bytes ({max_response_bytes})"
-                )
-            raw_text = raw_bytes.decode("utf-8")
-            break
-        except urllib.error.HTTPError as exc:
-            with exc:
-                retry_after_raw = exc.headers.get("Retry-After") if exc.headers else None
-                err_bytes = exc.read(max_response_bytes + 1)
-                err_body = err_bytes[:max_response_bytes].decode("utf-8", errors="replace")
-            if exc.code in _TRANSIENT_HTTP_STATUS_CODES and attempt < max_retries:
-                delay_s = _compute_retry_delay_s(attempt, float(retry_backoff_s), retry_after_raw)
-                if delay_s > 0.0:
-                    time.sleep(delay_s)
-                continue
-            raise RuntimeError(f"HTTP {exc.code} from {target_url}: {err_body}") from exc
-        except (urllib.error.URLError, TimeoutError) as exc:
-            if attempt < max_retries:
-                delay_s = _compute_retry_delay_s(attempt, float(retry_backoff_s))
-                if delay_s > 0.0:
-                    time.sleep(delay_s)
-                continue
-            raise RuntimeError(f"HTTP request to {target_url} failed: {exc}") from exc
-        except (
-            http.client.HTTPException,
-            UnicodeDecodeError,
-            OSError,
-        ) as exc:
-            raise RuntimeError(f"HTTP request to {target_url} failed: {exc}") from exc
-
-    parsed = json.loads(raw_text)
-    if not isinstance(parsed, dict):
-        raise RuntimeError(f"Endpoint {target_url} returned non-object JSON")
-    return parsed
+    with PooledHttpClient(timeout_s=float(timeout_s)) as tmp_client:
+        return tmp_client.post_json(
+            url,
+            payload,
+            api_key=api_key,
+            timeout_s=timeout_s,
+            max_response_bytes=max_response_bytes,
+            allow_loopback_http=allow_loopback_http,
+            extra_headers=extra_headers,
+            max_retries=max_retries,
+            retry_backoff_s=retry_backoff_s,
+        )
 
 
 def extract_sft_messages(
@@ -1098,10 +1495,31 @@ def apply_chat_template_no_thinking(
                 raise
 
 
-def build_sft_config(sft_config_cls: Any, *, max_seq_length: int, **kwargs: Any) -> Any:
+def filter_supported_kwargs(fn_or_cls: Any, kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """Filter ``kwargs`` to parameters accepted by ``fn_or_cls`` via ``inspect.signature``."""
+    if not kwargs:
+        return {}
+    try:
+        params = inspect.signature(fn_or_cls).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(kwargs)
+    return {k: v for k, v in kwargs.items() if k in params}
+
+
+def build_sft_config(
+    sft_config_cls: Any,
+    *,
+    max_seq_length: int,
+    optional_kwargs: Mapping[str, Any] | None = None,
+    **kwargs: Any,
+) -> Any:
     """Instantiate TRL SFTConfig dynamically handling `max_length` vs `max_seq_length`."""
     params = inspect.signature(sft_config_cls).parameters
     cfg_kwargs = dict(kwargs)
+    if optional_kwargs:
+        cfg_kwargs.update(filter_supported_kwargs(sft_config_cls, optional_kwargs))
     if "max_length" in params:
         cfg_kwargs["max_length"] = max_seq_length
     elif "max_seq_length" in params:

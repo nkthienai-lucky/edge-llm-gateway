@@ -1,6 +1,7 @@
 import { validateOutboundUrl } from "./providers";
 import { redactPiiJsonValue, redactPiiText, redactSecrets } from "./redact";
 import type { TelemetryRecord } from "./telemetry";
+import { TEXT_ENCODER, setBoundedMapEntry, utf8ByteLength } from "./utils";
 import type { AuthContext, ChatMessage, Env } from "./types";
 
 export const MAX_PREVIEW_CHARS = 4096;
@@ -10,8 +11,10 @@ export const STRICT_PRIVACY_PLACEHOLDER = "[REDACTED_STRICT_PRIVACY]";
 const DEFAULT_LANGFUSE_BASE_URL = "https://cloud.langfuse.com";
 const EXPORT_TIMEOUT_MS = 5000;
 const MAX_LANGFUSE_BATCH_BYTES = 3_500_000;
-const TEXT_ENCODER = new TextEncoder();
 const JWT_LIKE_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9._-]{8,}/;
+
+const validatedUrlCache = new Map<string, string | null>();
+const basicAuthCache = new Map<string, string>();
 
 function nonEmptyEnv(val: string | undefined): string | null {
   if (typeof val !== "string") {
@@ -22,12 +25,19 @@ function nonEmptyEnv(val: string | undefined): string | null {
 }
 
 function toBasicAuth(user: string, secret: string): string {
+  const cacheKey = `${user}\0${secret}`;
+  const cached = basicAuthCache.get(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
   const bytes = TEXT_ENCODER.encode(`${user}:${secret}`);
   let binary = "";
   for (const byte of bytes) {
     binary += String.fromCharCode(byte);
   }
-  return `Basic ${btoa(binary)}`;
+  const header = `Basic ${btoa(binary)}`;
+  setBoundedMapEntry(basicAuthCache, cacheKey, header, 32);
+  return header;
 }
 
 function toNonNegativeIntString(value: number, fallback = 0): string {
@@ -133,6 +143,7 @@ export function extractResponsePreviewFromJson(
 function sanitizePreview(
   raw: string | null | undefined,
   isStrict: boolean,
+  preScrubbed = false,
 ): string | null {
   if (isStrict) {
     return STRICT_PRIVACY_PLACEHOLDER;
@@ -140,7 +151,9 @@ function sanitizePreview(
   if (typeof raw !== "string" || raw.length === 0) {
     return null;
   }
-  return truncateChars(redactPiiText(raw), MAX_PREVIEW_CHARS);
+  return preScrubbed
+    ? truncateChars(raw, MAX_PREVIEW_CHARS)
+    : truncateChars(redactPiiText(raw), MAX_PREVIEW_CHARS);
 }
 
 const CANONICAL_ROUTE_MODES = new Set<string>([
@@ -181,15 +194,20 @@ function sanitizeTelemetryIdentifier(
 }
 
 function resolveValidatedUrl(rawUrl: string): string | null {
+  if (validatedUrlCache.has(rawUrl)) {
+    return validatedUrlCache.get(rawUrl) ?? null;
+  }
+  let resolved: string | null = null;
   try {
     const url = validateOutboundUrl(rawUrl);
-    if (url.search !== "" || url.hash !== "") {
-      return null;
+    if (url.search === "" && url.hash === "") {
+      resolved = url.toString();
     }
-    return url.toString();
   } catch {
-    return null;
+    resolved = null;
   }
+  setBoundedMapEntry(validatedUrlCache, rawUrl, resolved, 32);
+  return resolved;
 }
 
 export async function postJsonExport(
@@ -307,10 +325,21 @@ export function isLangfuseConfigured(env: Env): boolean {
   return getLangfuseConfig(env) !== null;
 }
 
+export function isLlmopsConfigured(env: Env): boolean {
+  return getLangfuseConfig(env) !== null || getGrafanaConfig(env) !== null;
+}
+
 type OtlpAttribute = {
   key: string;
-  value: { stringValue: string } | { intValue: string };
+  value: { stringValue: string } | { intValue: string } | { doubleValue: number };
 };
+
+function fitsMaxLangfuseBytes(str: string): boolean {
+  if (str.length * 3 <= MAX_LANGFUSE_BATCH_BYTES) {
+    return true;
+  }
+  return utf8ByteLength(str) <= MAX_LANGFUSE_BATCH_BYTES;
+}
 
 export function serializeLangfuseOtelWithinLimit(
   span: Record<string, unknown>,
@@ -332,7 +361,7 @@ export function serializeLangfuseOtelWithinLimit(
     });
 
   const serialized = buildJson(attributes);
-  if (TEXT_ENCODER.encode(serialized).byteLength <= MAX_LANGFUSE_BATCH_BYTES) {
+  if (fitsMaxLangfuseBytes(serialized)) {
     return serialized;
   }
 
@@ -350,9 +379,7 @@ export function serializeLangfuseOtelWithinLimit(
     return attr;
   });
   const trimmedSerialized = buildJson(trimmedAttrs);
-  if (
-    TEXT_ENCODER.encode(trimmedSerialized).byteLength <= MAX_LANGFUSE_BATCH_BYTES
-  ) {
+  if (fitsMaxLangfuseBytes(trimmedSerialized)) {
     return trimmedSerialized;
   }
 
@@ -396,8 +423,16 @@ async function exportLangfuseTelemetry(
       ? STRICT_PRIVACY_PLACEHOLDER
       : truncateChars(redactSecrets(record.experimentRef), 256)
     : null;
-  const sanitizedInput = sanitizePreview(record.inputPreview, isStrict);
-  const sanitizedOutput = sanitizePreview(record.outputPreview, isStrict);
+  const sanitizedInput = sanitizePreview(
+    record.inputPreview,
+    isStrict,
+    Boolean(record.preScrubbed || record.inputPreviewPreScrubbed),
+  );
+  const sanitizedOutput = sanitizePreview(
+    record.outputPreview,
+    isStrict,
+    Boolean(record.preScrubbed || record.outputPreviewPreScrubbed),
+  );
 
   const { traceId, spanId, startNano, endNano, ttftValue } =
     computeOtlpTiming(record);
@@ -472,6 +507,15 @@ async function exportLangfuseTelemetry(
     attributes.push({
       key: "langfuse.observation.output",
       value: { stringValue: sanitizedOutput },
+    });
+  }
+  if (
+    typeof record.semanticTopScore === "number" &&
+    Number.isFinite(record.semanticTopScore)
+  ) {
+    attributes.push({
+      key: "gw.semantic_top_score",
+      value: { doubleValue: record.semanticTopScore },
     });
   }
 
@@ -654,13 +698,21 @@ async function exportGrafanaOtlpTelemetry(
       : truncateChars(redactSecrets(record.experimentRef), 256)
     : null;
   const safeStatusCode = toNonNegativeIntString(record.statusCode);
-  const sanitizedInput = sanitizePreview(record.inputPreview, isStrict);
-  const sanitizedOutput = sanitizePreview(record.outputPreview, isStrict);
+  const sanitizedInput = sanitizePreview(
+    record.inputPreview,
+    isStrict,
+    Boolean(record.preScrubbed || record.inputPreviewPreScrubbed),
+  );
+  const sanitizedOutput = sanitizePreview(
+    record.outputPreview,
+    isStrict,
+    Boolean(record.preScrubbed || record.outputPreviewPreScrubbed),
+  );
 
   const { traceId, spanId, safeTotalMs, startNano, endNano, ttftValue } =
     computeOtlpTiming(record);
 
-  const commonAttributes = [
+  const commonAttributes: OtlpAttribute[] = [
     { key: "gw.route", value: { stringValue: safeRoute } },
     { key: "gw.provider", value: { stringValue: record.provider } },
     { key: "gw.cache_status", value: { stringValue: record.cacheStatus } },
@@ -677,6 +729,15 @@ async function exportGrafanaOtlpTelemetry(
     traceSpanAttributes.push({
       key: "gw.experiment",
       value: { stringValue: safeExperimentRef },
+    });
+  }
+  if (
+    typeof record.semanticTopScore === "number" &&
+    Number.isFinite(record.semanticTopScore)
+  ) {
+    traceSpanAttributes.push({
+      key: "gw.semantic_top_score",
+      value: { doubleValue: record.semanticTopScore },
     });
   }
 
@@ -976,9 +1037,10 @@ export function emitRateLimit429TelemetryWaitUntil(
     sessionId?: string | null;
     privacyStrict: boolean;
     inputPreview: string | null;
+    inputPreviewPreScrubbed?: boolean;
   },
 ): void {
-  if (!ctx) {
+  if (!ctx || !isLlmopsConfigured(env)) {
     return;
   }
   ctx.waitUntil(
@@ -1003,6 +1065,7 @@ export function emitRateLimit429TelemetryWaitUntil(
       failedAttempts: [],
       privacyStrict: opts.privacyStrict,
       inputPreview: opts.inputPreview,
+      inputPreviewPreScrubbed: opts.inputPreviewPreScrubbed,
       outputPreview: null,
     }).catch(() => {}),
   );

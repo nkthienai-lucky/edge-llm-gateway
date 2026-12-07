@@ -85,6 +85,47 @@ export function deterministicBucket(seed: string): number {
 
 const SHADOW_TIMEOUT_MS = 8000;
 const SAFE_HEADER_TOKEN_RE = /^[\x21-\x7E]+$/;
+const EXPERIMENTS_CACHE_TTL_MS = 15_000;
+
+let activeExperimentsCache: ExperimentRow[] | null = null;
+let activeExperimentsLoadedAtMs = -1;
+let activeExperimentsCacheDb: D1Database | null = null;
+
+export function clearExperimentsCache(): void {
+  activeExperimentsCache = null;
+  activeExperimentsLoadedAtMs = -1;
+  activeExperimentsCacheDb = null;
+}
+
+export function clearExperimentsCacheForTest(): void {
+  clearExperimentsCache();
+}
+
+async function loadActiveExperiments(db: D1Database): Promise<ExperimentRow[]> {
+  const nowMs = Date.now();
+  if (
+    activeExperimentsCache !== null &&
+    activeExperimentsCacheDb === db &&
+    nowMs >= activeExperimentsLoadedAtMs &&
+    nowMs - activeExperimentsLoadedAtMs < EXPERIMENTS_CACHE_TTL_MS
+  ) {
+    return activeExperimentsCache;
+  }
+
+  const activeExpsResult = await db
+    .prepare(
+      `SELECT id, name, kind, control_ref, treatment_ref, traffic_pct, status, created_at, updated_at
+       FROM experiments
+       WHERE status = 'active'
+       ORDER BY created_at ASC, id ASC`,
+    )
+    .all<ExperimentRow>();
+  const rows = activeExpsResult.results ?? [];
+  activeExperimentsCache = rows;
+  activeExperimentsLoadedAtMs = nowMs;
+  activeExperimentsCacheDb = db;
+  return rows;
+}
 
 /**
  * Parses `<provider>:<model>` references used in `model_canary` / `model_shadow`
@@ -140,13 +181,7 @@ export async function resolvePromptAndExperiment(
       ? rawPromptHeader.trim()
       : null;
 
-  const activeExpsResult = await env.DB.prepare(
-    `SELECT id, name, kind, control_ref, treatment_ref, traffic_pct, status, created_at, updated_at
-     FROM experiments
-     WHERE status = 'active'
-     ORDER BY created_at ASC, id ASC`,
-  ).all<ExperimentRow>();
-  const activeExperiments = activeExpsResult.results ?? [];
+  const activeExperiments = await loadActiveExperiments(env.DB);
 
   let prompt: ResolvedPrompt | null = null;
   let promptExperiment: ResolvedExperiment | null = null;

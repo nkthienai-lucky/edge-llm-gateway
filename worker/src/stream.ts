@@ -4,6 +4,7 @@ import {
   MAX_PREVIEW_CHARS,
   STRICT_PRIVACY_PLACEHOLDER,
   extractResponsePreview,
+  isLlmopsConfigured,
 } from "./llmops";
 import {
   buildUpstreamRequest,
@@ -12,6 +13,13 @@ import {
 } from "./providers";
 import { estimateRequestCostUsd } from "./ratelimit";
 import type { FailedAttempt, TelemetryRecord } from "./telemetry";
+import {
+  TEXT_ENCODER,
+  UTF8_DECODER,
+  UTF8_DECODER_FATAL,
+  combineChunks,
+  utf8ByteLength,
+} from "./utils";
 import type {
   CacheStatus,
   ChatCompletionRequest,
@@ -24,11 +32,23 @@ import type {
 const MAX_ATTEMPTS = 3; // Initial attempt + up to 2 failovers
 export const MAX_UPSTREAM_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB cap per upstream non-streaming payload
 export const MAX_SSE_BUFFER_BYTES = 1024 * 1024; // 1 MiB cap on unframed SSE buffer
-const TEXT_ENCODER = new TextEncoder();
+const MAX_RAW_SSE_CAPTURE_BYTES = 96 * 1024;
+const MAX_RAW_PREVIEW_BYTES = 32 * 1024;
+const MAX_USAGE_TAIL_BYTES = 4096;
+
+const NEEDLE_RESPONSE = TEXT_ENCODER.encode('"response"');
+const NEEDLE_CHOICES = TEXT_ENCODER.encode('"choices"');
+const NEEDLE_USAGE = TEXT_ENCODER.encode('"usage"');
+const DONE_ONLY_BYTES = TEXT_ENCODER.encode("data: [DONE]\n\n");
+const NL_DONE_BYTES = TEXT_ENCODER.encode("\ndata: [DONE]\n\n");
+const NL2_DONE_BYTES = TEXT_ENCODER.encode("\n\ndata: [DONE]\n\n");
+const MAX_FIRST_FRAME_PROBE_BYTES = 16 * 1024;
+const USAGE_ROLLING_PREFIX_BYTES = 2048;
 
 export interface CacheableCompletionInfo {
   responsePayload: Record<string, unknown>;
   responseJson: string;
+  byteLength?: number;
   promptTokens: number;
   completionTokens: number;
   modelUsed: string;
@@ -52,6 +72,9 @@ export interface FailoverOptions {
   sessionId?: string | null;
   privacyStrict?: boolean;
   inputPreview?: string | null;
+  buildInputPreview?: () => string | null;
+  estPromptTokens?: number;
+  semanticTopScore?: number | null;
 }
 
 export class GatewayFailoverError extends GatewayError {
@@ -293,13 +316,7 @@ async function readAllRestWithIdleTimeout(
     throw err;
   }
 
-  const combined = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return combined;
+  return combineChunks(chunks, totalBytes);
 }
 
 /**
@@ -376,17 +393,8 @@ export async function readResponseJsonWithCap(
     );
   }
 
-  const combined = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-
-  const text = new TextDecoder("utf-8", {
-    fatal: true,
-    ignoreBOM: false,
-  }).decode(combined);
+  const combined = combineChunks(chunks, totalBytes);
+  const text = UTF8_DECODER_FATAL.decode(combined);
   return JSON.parse(text) as unknown;
 }
 
@@ -432,7 +440,15 @@ function processSseFrame(
   shouldAbortCapture: boolean;
 } {
   const dataLines: string[] = [];
+  let hasErrorEvent = false;
   for (const line of frame.split("\n")) {
+    const trimmed = line.trim();
+    if (
+      trimmed.length > 0 &&
+      /^event:\s*error$/i.test(trimmed)
+    ) {
+      hasErrorEvent = true;
+    }
     if (line.startsWith("data:")) {
       const content = line.slice(5);
       dataLines.push(content.startsWith(" ") ? content.slice(1) : content);
@@ -445,7 +461,7 @@ function processSseFrame(
       isDone: false,
       usage: null,
       parsedChunk: null,
-      shouldAbortCapture: false,
+      shouldAbortCapture: hasErrorEvent,
     };
   }
 
@@ -456,7 +472,7 @@ function processSseFrame(
       isDone: true,
       usage: null,
       parsedChunk: null,
-      shouldAbortCapture: false,
+      shouldAbortCapture: hasErrorEvent,
     };
   }
 
@@ -477,7 +493,7 @@ function processSseFrame(
     }
 
     const parsed = rawParsed as Record<string, unknown>;
-    if (parsed.error !== undefined) {
+    if (hasErrorEvent || parsed.error !== undefined) {
       return {
         outFrame: `${frame}\n\n`,
         isDone: false,
@@ -568,17 +584,20 @@ function notifyCacheableCompletion(
   responseJson: string,
   usage: ParsedUsage,
   candidate: ProviderCandidate,
+  byteLength?: number,
 ): void {
   if (!callback) {
     return;
   }
-  if (TEXT_ENCODER.encode(responseJson).byteLength > MAX_CACHE_RESPONSE_BYTES) {
+  const actualByteLength = byteLength ?? utf8ByteLength(responseJson);
+  if (actualByteLength > MAX_CACHE_RESPONSE_BYTES) {
     return;
   }
   try {
     callback({
       responsePayload,
       responseJson,
+      byteLength: actualByteLength,
       promptTokens: usage.promptTokens,
       completionTokens: usage.completionTokens,
       modelUsed: candidate.model,
@@ -695,11 +714,17 @@ export async function executeWithFailover(
   const privacyStrict = Boolean(opts.privacyStrict);
   const inputPreview = privacyStrict
     ? STRICT_PRIVACY_PLACEHOLDER
-    : (opts.inputPreview ?? null);
+    : opts.inputPreview;
+  const collectPreviews = isLlmopsConfigured(env) && !privacyStrict;
   const ttftTimeoutMs = normalizeTimeoutMs(opts.ttftTimeoutMs, 8000);
   const idleChunkTimeoutMs = normalizeTimeoutMs(opts.idleChunkTimeoutMs, 10000);
   const isStream = Boolean(body.stream);
-  const estPromptTokens = computeEstimatedPromptTokens(body.messages);
+  const estPromptTokens =
+    typeof opts.estPromptTokens === "number" &&
+    Number.isFinite(opts.estPromptTokens) &&
+    opts.estPromptTokens > 0
+      ? Math.ceil(opts.estPromptTokens)
+      : computeEstimatedPromptTokens(body.messages);
   const requestStartMs = Date.now();
   const createdAtSec = Math.floor(requestStartMs / 1000);
 
@@ -834,9 +859,13 @@ export async function executeWithFailover(
             failedAttempts,
             privacyStrict,
             inputPreview,
+            buildInputPreview: opts.buildInputPreview,
+            semanticTopScore: opts.semanticTopScore ?? null,
             outputPreview: privacyStrict
               ? STRICT_PRIVACY_PLACEHOLDER
-              : extractResponsePreview(normalized),
+              : collectPreviews
+                ? extractResponsePreview(normalized)
+                : null,
           });
           notifyCacheableCompletion(
             opts.onCacheableCompletion,
@@ -844,6 +873,7 @@ export async function executeWithFailover(
             responseJson,
             usage,
             candidate,
+            utf8ByteLength(responseJson),
           );
 
           return new Response(responseJson, {
@@ -918,7 +948,10 @@ export async function executeWithFailover(
             experimentRef,
             sessionId,
             privacyStrict,
+            collectPreviews,
             inputPreview,
+            buildInputPreview: opts.buildInputPreview,
+            semanticTopScore: opts.semanticTopScore ?? null,
             ttftMs,
             requestStartMs,
             createdAtSec,
@@ -1048,11 +1081,9 @@ export async function executeWithFailover(
         }
 
         let parsed: Record<string, unknown>;
+        let text: string;
         try {
-          const text = new TextDecoder("utf-8", {
-            fatal: true,
-            ignoreBOM: false,
-          }).decode(fullBytes);
+          text = UTF8_DECODER_FATAL.decode(fullBytes);
           const rawParsed = JSON.parse(text) as unknown;
           if (!isPlainObject(rawParsed)) {
             failedAttempts.push({
@@ -1101,7 +1132,6 @@ export async function executeWithFailover(
           promptTokens: 0,
           completionTokens: 0,
         };
-        const responseJson = JSON.stringify(parsed);
         const diagnosticHeaders = buildDiagnosticHeaders(
           requestId,
           candidate,
@@ -1136,19 +1166,24 @@ export async function executeWithFailover(
           failedAttempts,
           privacyStrict,
           inputPreview,
+          buildInputPreview: opts.buildInputPreview,
+          semanticTopScore: opts.semanticTopScore ?? null,
           outputPreview: privacyStrict
             ? STRICT_PRIVACY_PLACEHOLDER
-            : extractResponsePreview(parsed),
+            : collectPreviews
+              ? extractResponsePreview(parsed)
+              : null,
         });
         notifyCacheableCompletion(
           opts.onCacheableCompletion,
           parsed,
-          responseJson,
+          text,
           usage,
           candidate,
+          fullBytes.byteLength,
         );
 
-        return new Response(responseJson, {
+        return new Response(fullBytes, {
           status: 200,
           headers: diagnosticHeaders,
         });
@@ -1187,7 +1222,10 @@ export async function executeWithFailover(
         experimentRef,
         sessionId,
         privacyStrict,
+        collectPreviews,
         inputPreview,
+        buildInputPreview: opts.buildInputPreview,
+        semanticTopScore: opts.semanticTopScore ?? null,
         ttftMs,
         requestStartMs,
         createdAtSec,
@@ -1261,7 +1299,10 @@ interface SseStreamContext {
   experimentRef: string | null;
   sessionId: string | null;
   privacyStrict: boolean;
-  inputPreview: string | null;
+  collectPreviews: boolean;
+  inputPreview?: string | null;
+  buildInputPreview?: () => string | null;
+  semanticTopScore?: number | null;
   ttftMs: number;
   requestStartMs: number;
   createdAtSec: number;
@@ -1321,19 +1362,238 @@ function appendBoundedChunkPreview(
   return total;
 }
 
+function containsNeedle(haystack: Uint8Array, needle: Uint8Array): boolean {
+  const nLen = needle.byteLength;
+  if (haystack.byteLength < nLen) {
+    return false;
+  }
+  const firstByte = needle[0];
+  let idx = haystack.indexOf(firstByte);
+  const limit = haystack.byteLength - nLen;
+  while (idx !== -1 && idx <= limit) {
+    let matched = true;
+    for (let j = 1; j < nLen; j += 1) {
+      if (haystack[idx + j] !== needle[j]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) {
+      return true;
+    }
+    idx = haystack.indexOf(firstByte, idx + 1);
+  }
+  return false;
+}
+
+function containsNeedleWithTail(
+  tailBuf: Uint8Array,
+  tailLen: number,
+  chunk: Uint8Array,
+  needle: Uint8Array,
+): boolean {
+  if (containsNeedle(chunk, needle)) {
+    return true;
+  }
+  const nLen = needle.byteLength;
+  if (tailLen === 0 || nLen <= 1) {
+    return false;
+  }
+  const tailSliceLen = Math.min(tailLen, nLen - 1);
+  const chunkSliceLen = Math.min(chunk.byteLength, nLen - 1);
+  if (tailSliceLen + chunkSliceLen < nLen) {
+    return false;
+  }
+  const boundary = new Uint8Array(tailSliceLen + chunkSliceLen);
+  boundary.set(tailBuf.subarray(tailLen - tailSliceLen, tailLen), 0);
+  boundary.set(chunk.subarray(0, chunkSliceLen), tailSliceLen);
+  return containsNeedle(boundary, needle);
+}
+
+function updateUnframedBytes(
+  tailBuf: Uint8Array,
+  tailLen: number,
+  prevUnframed: number,
+  chunk: Uint8Array,
+): number {
+  const len = chunk.byteLength;
+  for (let i = len - 1; i >= 1; i -= 1) {
+    const cur = chunk[i];
+    if (cur === 0x0a) {
+      if (chunk[i - 1] === 0x0a) {
+        return len - 1 - i;
+      }
+      if (
+        i >= 3 &&
+        chunk[i - 1] === 0x0d &&
+        chunk[i - 2] === 0x0a &&
+        chunk[i - 3] === 0x0d
+      ) {
+        return len - 1 - i;
+      }
+    } else if (cur === 0x0d && chunk[i - 1] === 0x0d) {
+      return len - 1 - i;
+    }
+  }
+
+  if (tailLen > 0 && len > 0) {
+    const getByte = (idx: number): number =>
+      idx >= 0
+        ? chunk[idx]
+        : tailLen + idx >= 0
+          ? tailBuf[tailLen + idx]
+          : -1;
+    const maxBoundary = Math.min(2, len - 1);
+    for (let i = maxBoundary; i >= 0; i -= 1) {
+      const cur = getByte(i);
+      if (cur === 0x0a) {
+        if (getByte(i - 1) === 0x0a) {
+          return len - 1 - i;
+        }
+        if (
+          getByte(i - 1) === 0x0d &&
+          getByte(i - 2) === 0x0a &&
+          getByte(i - 3) === 0x0d
+        ) {
+          return len - 1 - i;
+        }
+      } else if (cur === 0x0d && getByte(i - 1) === 0x0d) {
+        return len - 1 - i;
+      }
+    }
+  }
+
+  return prevUnframed + len;
+}
+
+function appendTailBytes(
+  tailBuf: Uint8Array,
+  tailLen: number,
+  chunk: Uint8Array,
+): number {
+  const maxTail = tailBuf.byteLength;
+  const cLen = chunk.byteLength;
+  if (cLen >= maxTail) {
+    tailBuf.set(chunk.subarray(cLen - maxTail), 0);
+    return maxTail;
+  }
+  const keepFromTail = Math.min(tailLen, maxTail - cLen);
+  if (keepFromTail > 0) {
+    tailBuf.copyWithin(0, tailLen - keepFromTail, tailLen);
+  }
+  tailBuf.set(chunk, keepFromTail);
+  return keepFromTail + cLen;
+}
+
+function computeDoneEofBytes(
+  tailBuf: Uint8Array,
+  tailLen: number,
+): Uint8Array {
+  if (tailLen === 0) {
+    return DONE_ONLY_BYTES;
+  }
+  const b1 = tailBuf[tailLen - 1];
+  const b2 = tailLen >= 2 ? tailBuf[tailLen - 2] : -1;
+  const b3 = tailLen >= 3 ? tailBuf[tailLen - 3] : -1;
+  const b4 = tailLen >= 4 ? tailBuf[tailLen - 4] : -1;
+
+  if (
+    (b1 === 0x0a && b2 === 0x0a) ||
+    (b1 === 0x0d && b2 === 0x0d) ||
+    (b1 === 0x0a && b2 === 0x0d && b3 === 0x0a && b4 === 0x0d)
+  ) {
+    return DONE_ONLY_BYTES;
+  }
+  if (b1 === 0x0a || b1 === 0x0d) {
+    return NL_DONE_BYTES;
+  }
+  return NL2_DONE_BYTES;
+}
+
+function containsSseDoneFrame(
+  bytes: Uint8Array,
+  allowEofTermination: boolean,
+): boolean {
+  const len = bytes.byteLength;
+  let i = 0;
+  while (i < len) {
+    // Only match at index 0 or immediately after a raw LF/CR line terminator.
+    const atLineStart =
+      i === 0 || bytes[i - 1] === 0x0a || bytes[i - 1] === 0x0d;
+    if (
+      atLineStart &&
+      i + 5 <= len &&
+      bytes[i] === 0x64 && // 'd'
+      bytes[i + 1] === 0x61 && // 'a'
+      bytes[i + 2] === 0x74 && // 't'
+      bytes[i + 3] === 0x61 && // 'a'
+      bytes[i + 4] === 0x3a // ':'
+    ) {
+      let j = i + 5;
+      while (j < len && (bytes[j] === 0x20 || bytes[j] === 0x09)) {
+        j += 1;
+      }
+      if (
+        j + 6 <= len &&
+        bytes[j] === 0x5b && // '['
+        bytes[j + 1] === 0x44 && // 'D'
+        bytes[j + 2] === 0x4f && // 'O'
+        bytes[j + 3] === 0x4e && // 'N'
+        bytes[j + 4] === 0x45 && // 'E'
+        bytes[j + 5] === 0x5d // ']'
+      ) {
+        let k = j + 6;
+        while (k < len && (bytes[k] === 0x20 || bytes[k] === 0x09)) {
+          k += 1;
+        }
+        if (k < len) {
+          if (bytes[k] === 0x0a || bytes[k] === 0x0d) {
+            return true;
+          }
+        } else if (allowEofTermination) {
+          return true;
+        }
+      }
+    }
+    i += 1;
+  }
+  return false;
+}
+
+function containsSseDoneWithTail(
+  tailBuf: Uint8Array,
+  tailLen: number,
+  chunk: Uint8Array,
+): boolean {
+  if (containsSseDoneFrame(chunk, false)) {
+    return true;
+  }
+  if (tailLen === 0) {
+    return false;
+  }
+  const tailSliceLen = Math.min(tailLen, 48);
+  const combined = new Uint8Array(tailSliceLen + chunk.byteLength);
+  combined.set(tailBuf.subarray(tailLen - tailSliceLen, tailLen), 0);
+  combined.set(chunk, tailSliceLen);
+  return containsSseDoneFrame(combined, false);
+}
+
 function createSseResponseStream(
   ctx: SseStreamContext,
 ): ReadableStream<Uint8Array> {
-  const decoder = new TextDecoder("utf-8");
-  const encoder = new TextEncoder();
   const completionId = `chatcmpl-${ctx.requestId}`;
   const previewLimit = MAX_PREVIEW_CHARS + 512;
 
+  const isWorkersAi = isWorkersAiProvider(ctx.candidate.provider);
+  let useNormalizePath = isWorkersAi;
+
+  let decoder: TextDecoder | null = null;
   let textBuffer = "";
   let sawDone = false;
   let promptTokens = 0;
   let completionTokens = 0;
   let streamedOutputChars = 0;
+  let streamedRawBytes = 0;
   let completed = false;
   let cancelled = false;
   const outputPreviewParts: string[] = [];
@@ -1348,16 +1608,28 @@ function createSseResponseStream(
   const capturedContentParts: string[] = [];
   const capturedToolCalls = new Map<number, CapturedToolCall>();
 
-  const isWorkersAi = isWorkersAiProvider(ctx.candidate.provider);
+  // Pass-through buffers
+  const tailBuf = new Uint8Array(64);
+  let tailLen = 0;
+  let unframedBytes = 0;
+  let capturedRawChunks: Uint8Array[] = [];
+  let capturedRawBytes = 0;
+  let previewRawChunks: Uint8Array[] = [];
+  let previewRawBytes = 0;
+  let usageTailBuf: Uint8Array | null = null;
+  let usageTailLen = 0;
+  let usagePending = false;
 
   const abortCapture = () => {
     captureAborted = true;
     capturedContentParts.length = 0;
     capturedToolCalls.clear();
+    capturedRawChunks = [];
+    capturedRawBytes = 0;
   };
 
   const trackCapturedBytes = (text: string): boolean => {
-    capturedBytes += TEXT_ENCODER.encode(text).byteLength;
+    capturedBytes += utf8ByteLength(text);
     if (capturedBytes > MAX_CACHE_RESPONSE_BYTES) {
       abortCapture();
       return false;
@@ -1435,17 +1707,172 @@ function createSseResponseStream(
     }
   };
 
+  const ingestDecodedSseText = (
+    rawText: string,
+    doCapture: boolean,
+    doPreview: boolean,
+  ) => {
+    const { frames } = extractSseFrames(rawText, true);
+    for (const frame of frames) {
+      const processed = processSseFrame(
+        frame,
+        ctx.candidate.model,
+        ctx.createdAtSec,
+        completionId,
+        false,
+      );
+      if (processed.parsedChunk) {
+        streamedOutputChars += countChunkOutputChars(processed.parsedChunk);
+        if (doPreview && outputPreviewChars < previewLimit) {
+          outputPreviewChars = appendBoundedChunkPreview(
+            processed.parsedChunk,
+            outputPreviewParts,
+            outputPreviewChars,
+            previewLimit,
+          );
+        }
+      } else if (!processed.isDone && processed.outFrame.startsWith("data:")) {
+        streamedOutputChars += Math.max(0, processed.outFrame.length - 8);
+      }
+      if (processed.usage) {
+        promptTokens = processed.usage.promptTokens || promptTokens;
+        completionTokens = processed.usage.completionTokens || completionTokens;
+      }
+      if (processed.isDone) {
+        sawDone = true;
+      } else if (doCapture) {
+        if (processed.shouldAbortCapture) {
+          abortCapture();
+          doCapture = false;
+        } else {
+          captureChunk(processed.parsedChunk);
+        }
+      }
+    }
+  };
+
+  const extractUsageFromFrameSlice = (bytes: Uint8Array): boolean => {
+    const text = UTF8_DECODER.decode(bytes);
+    let updated = false;
+    for (const line of text.split(/\r?\n/)) {
+      if (!line.startsWith("data:") || !line.includes('"usage"')) {
+        continue;
+      }
+      const payload = line.slice(5).trim();
+      if (!payload || payload === "[DONE]") {
+        continue;
+      }
+      try {
+        const parsed = JSON.parse(payload) as unknown;
+        const usage = extractUsage(parsed);
+        if (usage) {
+          promptTokens = usage.promptTokens || promptTokens;
+          completionTokens = usage.completionTokens || completionTokens;
+          updated = true;
+        }
+      } catch {
+        // Ignore partial boundary JSON; trailing chunk may complete it.
+      }
+    }
+    return updated;
+  };
+
+  const processRawPassThroughChunk = (
+    chunk: Uint8Array,
+    streamController: ReadableStreamDefaultController<Uint8Array>,
+  ) => {
+    unframedBytes = updateUnframedBytes(tailBuf, tailLen, unframedBytes, chunk);
+    if (unframedBytes > MAX_SSE_BUFFER_BYTES) {
+      throw new Error("sse_buffer_exceeded");
+    }
+
+    if (!sawDone && containsSseDoneWithTail(tailBuf, tailLen, chunk)) {
+      sawDone = true;
+    }
+
+    streamedRawBytes += chunk.byteLength;
+
+    if (!captureAborted) {
+      if (capturedRawBytes + chunk.byteLength <= MAX_RAW_SSE_CAPTURE_BYTES) {
+        capturedRawChunks.push(chunk);
+        capturedRawBytes += chunk.byteLength;
+      } else {
+        if (ctx.collectPreviews && outputPreviewChars < previewLimit && capturedRawBytes > 0) {
+          const decoded = UTF8_DECODER.decode(
+            combineChunks(capturedRawChunks, capturedRawBytes),
+          );
+          ingestDecodedSseText(decoded, false, true);
+        }
+        abortCapture();
+      }
+    } else if (ctx.collectPreviews && previewRawBytes < MAX_RAW_PREVIEW_BYTES) {
+      previewRawChunks.push(chunk);
+      previewRawBytes += chunk.byteLength;
+    }
+
+    if (captureAborted) {
+      if (!usageTailBuf) {
+        usageTailBuf = new Uint8Array(MAX_USAGE_TAIL_BYTES);
+        usageTailLen = 0;
+      }
+      if (
+        usagePending ||
+        containsNeedleWithTail(usageTailBuf, usageTailLen, chunk, NEEDLE_USAGE)
+      ) {
+        usagePending = true;
+        const prefixLen = Math.min(usageTailLen, USAGE_ROLLING_PREFIX_BYTES);
+        const combined = new Uint8Array(prefixLen + chunk.byteLength);
+        if (prefixLen > 0) {
+          combined.set(
+            usageTailBuf.subarray(usageTailLen - prefixLen, usageTailLen),
+            0,
+          );
+        }
+        combined.set(chunk, prefixLen);
+        if (extractUsageFromFrameSlice(combined)) {
+          usagePending = false;
+        }
+      }
+      usageTailLen = appendTailBytes(usageTailBuf, usageTailLen, chunk);
+    }
+
+    tailLen = appendTailBytes(tailBuf, tailLen, chunk);
+    streamController.enqueue(chunk);
+  };
+
   const finalize = (ok: boolean, errorCode: string | null) => {
     if (completed) {
       return;
     }
     completed = true;
 
+    if (!useNormalizePath) {
+      if (capturedRawChunks.length > 0) {
+        const decoded = UTF8_DECODER.decode(
+          combineChunks(capturedRawChunks, capturedRawBytes),
+        );
+        capturedRawChunks = [];
+        capturedRawBytes = 0;
+        ingestDecodedSseText(decoded, !captureAborted, ctx.collectPreviews);
+      } else if (previewRawChunks.length > 0) {
+        const decoded = UTF8_DECODER.decode(
+          combineChunks(previewRawChunks, previewRawBytes),
+        );
+        previewRawChunks = [];
+        previewRawBytes = 0;
+        ingestDecodedSseText(decoded, false, ctx.collectPreviews);
+      }
+      usageTailBuf = null;
+      usageTailLen = 0;
+    }
+
     let finalPromptTokens = promptTokens;
     let finalCompletionTokens = completionTokens;
     if (ok && finalPromptTokens + finalCompletionTokens === 0) {
       finalPromptTokens = ctx.estPromptTokens;
-      finalCompletionTokens = Math.max(1, Math.ceil(streamedOutputChars / 4));
+      const charEstimate =
+        streamedOutputChars > 0 ? streamedOutputChars : streamedRawBytes;
+      finalCompletionTokens = Math.max(1, Math.ceil(charEstimate / 4));
     }
     const estimatedCostUsd = ok
       ? estimateRequestCostUsd(
@@ -1477,9 +1904,11 @@ function createSseResponseStream(
       failedAttempts: ctx.failedAttempts,
       privacyStrict: ctx.privacyStrict,
       inputPreview: ctx.inputPreview,
+      buildInputPreview: ctx.buildInputPreview,
+      semanticTopScore: ctx.semanticTopScore ?? null,
       outputPreview: ctx.privacyStrict
         ? STRICT_PRIVACY_PLACEHOLDER
-        : outputPreviewParts.length > 0
+        : ctx.collectPreviews && outputPreviewParts.length > 0
           ? outputPreviewParts.join("")
           : null,
     });
@@ -1543,6 +1972,7 @@ function createSseResponseStream(
           completionTokens: finalCompletionTokens,
         },
         ctx.candidate,
+        utf8ByteLength(responseJson),
       );
     }
     abortCapture();
@@ -1564,7 +1994,7 @@ function createSseResponseStream(
       );
       if (processed.parsedChunk) {
         streamedOutputChars += countChunkOutputChars(processed.parsedChunk);
-        if (!ctx.privacyStrict && outputPreviewChars < previewLimit) {
+        if (ctx.collectPreviews && outputPreviewChars < previewLimit) {
           outputPreviewChars = appendBoundedChunkPreview(
             processed.parsedChunk,
             outputPreviewParts,
@@ -1587,7 +2017,7 @@ function createSseResponseStream(
       } else if (!processed.shouldAbortCapture) {
         captureChunk(processed.parsedChunk);
       }
-      streamController.enqueue(encoder.encode(processed.outFrame));
+      streamController.enqueue(TEXT_ENCODER.encode(processed.outFrame));
     }
   };
 
@@ -1597,38 +2027,145 @@ function createSseResponseStream(
       let streamErrorCode: string | null = null;
 
       try {
-        textBuffer += decoder.decode(ctx.firstChunk, { stream: true });
-        if (textBuffer.length > MAX_SSE_BUFFER_BYTES) {
-          textBuffer = "";
-          throw new Error("sse_buffer_exceeded");
-        }
-        emitFrames(streamController, false);
+        if (!isWorkersAi) {
+          const probeChunks: Uint8Array[] = [ctx.firstChunk];
+          let probeBytesTotal = ctx.firstChunk.byteLength;
+          let probeCombined = ctx.firstChunk;
+          let probeResolved = false;
+          let probeEof = false;
 
-        while (!cancelled) {
-          const { done, value } = await readWithIdleTimeout(
-            ctx.reader,
-            ctx.idleChunkTimeoutMs,
-          );
-          if (done || cancelled) {
-            break;
-          }
-          if (value && value.byteLength > 0) {
-            textBuffer += decoder.decode(value, { stream: true });
-            if (textBuffer.length > MAX_SSE_BUFFER_BYTES) {
-              textBuffer = "";
-              throw new Error("sse_buffer_exceeded");
+          while (!cancelled) {
+            if (containsNeedle(probeCombined, NEEDLE_CHOICES)) {
+              useNormalizePath = false;
+              probeResolved = true;
+              break;
             }
-            emitFrames(streamController, false);
+            if (containsNeedle(probeCombined, NEEDLE_RESPONSE)) {
+              useNormalizePath = true;
+              probeResolved = true;
+              break;
+            }
+            if (probeBytesTotal >= MAX_FIRST_FRAME_PROBE_BYTES) {
+              useNormalizePath = true;
+              probeResolved = true;
+              break;
+            }
+            const { done, value } = await readWithIdleTimeout(
+              ctx.reader,
+              ctx.idleChunkTimeoutMs,
+            );
+            if (done || cancelled) {
+              probeEof = true;
+              useNormalizePath = !containsSseDoneFrame(probeCombined, true);
+              probeResolved = true;
+              break;
+            }
+            if (value && value.byteLength > 0) {
+              probeChunks.push(value);
+              probeBytesTotal += value.byteLength;
+              probeCombined = combineChunks(probeChunks, probeBytesTotal);
+            }
           }
-        }
 
-        if (!cancelled) {
-          textBuffer += decoder.decode(new Uint8Array(), { stream: false });
-          emitFrames(streamController, true);
-          if (!sawDone) {
-            streamController.enqueue(encoder.encode("data: [DONE]\n\n"));
+          if (!cancelled && probeResolved && !useNormalizePath) {
+            for (const c of probeChunks) {
+              processRawPassThroughChunk(c, streamController);
+            }
+            while (!cancelled && !probeEof) {
+              const { done, value } = await readWithIdleTimeout(
+                ctx.reader,
+                ctx.idleChunkTimeoutMs,
+              );
+              if (done || cancelled) {
+                break;
+              }
+              if (value && value.byteLength > 0) {
+                processRawPassThroughChunk(value, streamController);
+              }
+            }
+
+            if (!cancelled) {
+              if (!sawDone && tailLen > 0) {
+                sawDone = containsSseDoneFrame(tailBuf.subarray(0, tailLen), true);
+              }
+              if (!sawDone) {
+                streamController.enqueue(computeDoneEofBytes(tailBuf, tailLen));
+              }
+              streamController.close();
+            }
+          } else if (!cancelled && useNormalizePath) {
+            decoder = new TextDecoder("utf-8");
+            for (const c of probeChunks) {
+              textBuffer += decoder.decode(c, { stream: true });
+              if (textBuffer.length > MAX_SSE_BUFFER_BYTES) {
+                textBuffer = "";
+                throw new Error("sse_buffer_exceeded");
+              }
+              emitFrames(streamController, false);
+            }
+
+            while (!cancelled && !probeEof) {
+              const { done, value } = await readWithIdleTimeout(
+                ctx.reader,
+                ctx.idleChunkTimeoutMs,
+              );
+              if (done || cancelled) {
+                break;
+              }
+              if (value && value.byteLength > 0) {
+                textBuffer += decoder.decode(value, { stream: true });
+                if (textBuffer.length > MAX_SSE_BUFFER_BYTES) {
+                  textBuffer = "";
+                  throw new Error("sse_buffer_exceeded");
+                }
+                emitFrames(streamController, false);
+              }
+            }
+
+            if (!cancelled) {
+              textBuffer += decoder.decode(new Uint8Array(), { stream: false });
+              emitFrames(streamController, true);
+              if (!sawDone) {
+                streamController.enqueue(DONE_ONLY_BYTES);
+              }
+              streamController.close();
+            }
           }
-          streamController.close();
+        } else {
+          decoder = new TextDecoder("utf-8");
+          textBuffer += decoder.decode(ctx.firstChunk, { stream: true });
+          if (textBuffer.length > MAX_SSE_BUFFER_BYTES) {
+            textBuffer = "";
+            throw new Error("sse_buffer_exceeded");
+          }
+          emitFrames(streamController, false);
+
+          while (!cancelled) {
+            const { done, value } = await readWithIdleTimeout(
+              ctx.reader,
+              ctx.idleChunkTimeoutMs,
+            );
+            if (done || cancelled) {
+              break;
+            }
+            if (value && value.byteLength > 0) {
+              textBuffer += decoder.decode(value, { stream: true });
+              if (textBuffer.length > MAX_SSE_BUFFER_BYTES) {
+                textBuffer = "";
+                throw new Error("sse_buffer_exceeded");
+              }
+              emitFrames(streamController, false);
+            }
+          }
+
+          if (!cancelled) {
+            textBuffer += decoder.decode(new Uint8Array(), { stream: false });
+            emitFrames(streamController, true);
+            if (!sawDone) {
+              streamController.enqueue(DONE_ONLY_BYTES);
+            }
+            streamController.close();
+          }
         }
       } catch (err) {
         ok = false;
@@ -1651,7 +2188,7 @@ function createSseResponseStream(
             },
           };
           streamController.enqueue(
-            encoder.encode(
+            TEXT_ENCODER.encode(
               `data: ${JSON.stringify(errorEvent)}\n\ndata: [DONE]\n\n`,
             ),
           );

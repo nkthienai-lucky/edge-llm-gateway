@@ -1,4 +1,6 @@
-import { lookupExactCache } from "./cache";
+import { lookupExactCacheBatch } from "./cache";
+import { NONE_SCHEMA_HASH } from "./schema-check";
+import { maybeNormalizeNfc } from "./utils";
 import type {
   CacheDecision,
   CachedCompletionPayload,
@@ -7,10 +9,11 @@ import type {
 } from "./types";
 
 export const MIN_SEMANTIC_TEXT_CHARS = 16;
+export const STRUCTURED_SEMANTIC_THRESHOLD_FLOOR = 0.95;
 
 const DEFAULT_EMBEDDING_MODEL = "@cf/qwen/qwen3-embedding-0.6b";
 const FALLBACK_EMBEDDING_MODEL = "@cf/baai/bge-m3";
-const DEFAULT_SEMANTIC_THRESHOLD = 0.96;
+const DEFAULT_SEMANTIC_THRESHOLD = 0.91;
 
 export interface SemanticLookupParams {
   queryText: string;
@@ -27,6 +30,7 @@ export interface SemanticUpsertParams {
   vectorId: string;
   exactCacheKey: string;
   queryText: string;
+  queryVector?: number[] | null;
   tenantId: string;
   modelGroup: string;
   promptRef: string;
@@ -35,13 +39,19 @@ export interface SemanticUpsertParams {
   expiresAt: number;
 }
 
+export interface SemanticLookupWithVectorResult {
+  hit: { payload: CachedCompletionPayload; score: number } | null;
+  queryVector: number[] | null;
+  topScore: number | null;
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function extractMessageText(content: unknown): string | null {
   if (typeof content === "string") {
-    return content.normalize("NFC").trim();
+    return maybeNormalizeNfc(content).trim();
   }
   if (Array.isArray(content)) {
     const parts: string[] = [];
@@ -55,7 +65,7 @@ function extractMessageText(content: unknown): string | null {
       }
       parts.push(part.text);
     }
-    return parts.join("\n").normalize("NFC").trim();
+    return maybeNormalizeNfc(parts.join("\n")).trim();
   }
   return null;
 }
@@ -147,6 +157,7 @@ async function embedSemanticQuery(
  */
 export function extractSingleTurnSemanticText(
   body: ChatCompletionRequest,
+  omitSystem = false,
 ): string | null {
   if (Array.isArray(body.tools) && body.tools.length > 0) {
     return null;
@@ -172,11 +183,13 @@ export function extractSingleTurnSemanticText(
       if (systemCount > 1) {
         return null;
       }
-      const extracted = extractMessageText(msg.content);
-      if (extracted === null) {
-        return null;
+      if (!omitSystem) {
+        const extracted = extractMessageText(msg.content);
+        if (extracted === null) {
+          return null;
+        }
+        systemText = extracted;
       }
-      systemText = extracted;
       continue;
     }
     if (msg.role === "user") {
@@ -202,8 +215,8 @@ export function extractSingleTurnSemanticText(
     return null;
   }
 
-  if (systemCount === 1) {
-    return `[system]\n${systemText ?? ""}\n[user]\n${userText}`.normalize("NFC");
+  if (systemCount === 1 && !omitSystem) {
+    return maybeNormalizeNfc(`[system]\n${systemText ?? ""}\n[user]\n${userText}`);
   }
   return userText;
 }
@@ -216,6 +229,7 @@ export function isSemanticCacheEligible(
   body: ChatCompletionRequest,
   cacheDecision: CacheDecision,
   env: Env,
+  omitSystem = false,
 ): boolean {
   if (!cacheDecision.allowSemantic) {
     return false;
@@ -230,7 +244,7 @@ export function isSemanticCacheEligible(
   if (!env.AI || !env.VEC) {
     return false;
   }
-  return extractSingleTurnSemanticText(body) !== null;
+  return extractSingleTurnSemanticText(body, omitSystem) !== null;
 }
 
 /**
@@ -250,18 +264,21 @@ export function buildSemanticVectorId(
  * `experiment_variant`, degrading safely to `null` on miss, dangling D1 row,
  * or any AI/Vectorize error.
  */
-export async function lookupSemanticCache(
+export async function lookupSemanticCacheWithVector(
   env: Env,
   params: SemanticLookupParams,
-): Promise<{ payload: CachedCompletionPayload; score: number } | null> {
+): Promise<SemanticLookupWithVectorResult> {
   if (!env.AI || !env.VEC) {
-    return null;
+    return { hit: null, queryVector: null, topScore: null };
   }
 
+  let vector: number[] | null = null;
+  let topScore: number | null = null;
+
   try {
-    const vector = await embedSemanticQuery(env, params.queryText);
+    vector = await embedSemanticQuery(env, params.queryText);
     if (!vector) {
-      return null;
+      return { hit: null, queryVector: null, topScore: null };
     }
 
     const queryResult = await env.VEC.query(vector, {
@@ -277,14 +294,26 @@ export async function lookupSemanticCache(
     });
 
     const matches = queryResult?.matches ?? [];
-    const threshold = parseSemanticThreshold(env.SEMANTIC_CACHE_THRESHOLD);
+    const baseThreshold = parseSemanticThreshold(env.SEMANTIC_CACHE_THRESHOLD);
+    const isStructuredSchema =
+      params.schemaHash !== "none" && params.schemaHash !== NONE_SCHEMA_HASH;
+    const threshold = isStructuredSchema
+      ? Math.max(baseThreshold, STRUCTURED_SEMANTIC_THRESHOLD_FLOOR)
+      : baseThreshold;
+
+    const candidates: Array<{ exactCacheKey: string; score: number }> = [];
     for (const match of matches) {
       if (
         !match ||
         typeof match.score !== "number" ||
-        !Number.isFinite(match.score) ||
-        match.score < threshold
+        !Number.isFinite(match.score)
       ) {
+        continue;
+      }
+      if (topScore === null || match.score > topScore) {
+        topScore = match.score;
+      }
+      if (match.score < threshold) {
         continue;
       }
 
@@ -303,23 +332,50 @@ export async function lookupSemanticCache(
         continue;
       }
 
-      const payload = await lookupExactCache(
-        env,
-        exactCacheKey,
-        params.tenantId,
-        params.nowSec,
-        params.ctx,
-      );
-      if (payload) {
-        return { payload, score: match.score };
-      }
+      candidates.push({ exactCacheKey, score: match.score });
     }
 
-    return null;
+    if (candidates.length === 0) {
+      return { hit: null, queryVector: vector, topScore };
+    }
+
+    const payload = await lookupExactCacheBatch(
+      env,
+      candidates.map((c) => c.exactCacheKey),
+      params.tenantId,
+      params.nowSec,
+      params.ctx,
+    );
+    if (payload) {
+      const matchedCandidate = candidates.find(
+        (c) => c.exactCacheKey === payload.cacheKey,
+      );
+      return {
+        hit: { payload, score: matchedCandidate?.score ?? topScore ?? threshold },
+        queryVector: vector,
+        topScore,
+      };
+    }
+
+    return { hit: null, queryVector: vector, topScore };
   } catch {
     // Semantic cache failures must degrade safely to MISS without 500s.
-    return null;
+    return { hit: null, queryVector: vector, topScore };
   }
+}
+
+/**
+ * Performs an L2 Vectorize semantic cache lookup strictly isolated by
+ * `tenant_id`, `model_group`, `prompt_ref`, `schema_hash`, and
+ * `experiment_variant`, degrading safely to `null` on miss, dangling D1 row,
+ * or any AI/Vectorize error.
+ */
+export async function lookupSemanticCache(
+  env: Env,
+  params: SemanticLookupParams,
+): Promise<{ payload: CachedCompletionPayload; score: number } | null> {
+  const result = await lookupSemanticCacheWithVector(env, params);
+  return result.hit;
 }
 
 /**
@@ -330,12 +386,15 @@ export async function upsertSemanticCacheVector(
   env: Env,
   params: SemanticUpsertParams,
 ): Promise<void> {
-  if (!env.AI || !env.VEC) {
+  if (!env.VEC || (!params.queryVector && !env.AI)) {
     return;
   }
 
   try {
-    const vector = await embedSemanticQuery(env, params.queryText);
+    const vector =
+      params.queryVector && params.queryVector.length > 0
+        ? params.queryVector
+        : await embedSemanticQuery(env, params.queryText);
     if (!vector) {
       return;
     }

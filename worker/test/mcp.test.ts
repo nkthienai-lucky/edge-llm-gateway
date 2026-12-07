@@ -5,7 +5,9 @@ import {
 } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearHealthCacheForTest } from "../src/circuit-breaker";
+import { clearExperimentsCacheForTest } from "../src/experiments";
 import worker from "../src/index";
+import { clearPromptCacheForTest } from "../src/prompts";
 import type { Env } from "../src/types";
 
 const BASE_TEST_ENV: Partial<Env> = {
@@ -127,6 +129,8 @@ function makeChatCompletionResponse(
 describe("Task 5: Stateless MCP Streamable HTTP Endpoint (POST /mcp)", () => {
   beforeEach(async () => {
     clearHealthCacheForTest();
+    clearExperimentsCacheForTest();
+    clearPromptCacheForTest();
     await env.DB.batch([
       env.DB.prepare("DELETE FROM exact_cache"),
       env.DB.prepare("DELETE FROM provider_health"),

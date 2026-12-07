@@ -184,24 +184,8 @@ describe("Task 3: Atomic D1 Rate Limiting (rpm, rpd, tpm, daily_budget_usd)", ()
     const nowSec = Math.floor(Date.parse("2026-12-03T12:00:00Z") / 1000);
     const yesterdaySec = nowSec - 86400;
 
-    async function insertLog(
-      id: string,
-      tenantId: string,
-      costUsd: number,
-      createdAt: number,
-    ): Promise<void> {
-      await env.DB.prepare(
-        `INSERT INTO request_logs (
-           id, tenant_id, api_key_id, route_mode, provider, model_used,
-           cache_status, status_code, total_ms, estimated_cost_usd, created_at
-         ) VALUES (?1, ?2, 'key_budget', 'auto:fastest', 'groq', 'llama', 'MISS', 200, 50, ?3, ?4)`,
-      )
-        .bind(id, tenantId, costUsd, createdAt)
-        .run();
-    }
-
     // Unlimited tenant (dailyBudgetUsd = 0) never rejects even with high spend
-    await insertLog("req_unlim_1", "ten_budget_unlimited", 999.99, nowSec);
+    await recordShadowCost(env.DB, "ten_budget_unlimited", 999.99, nowSec);
     const unlimitedAuth = makeAuth({
       apiKeyId: "key_budget_unlimited",
       tenantId: "ten_budget_unlimited",
@@ -214,7 +198,7 @@ describe("Task 3: Atomic D1 Rate Limiting (rpm, rpd, tpm, daily_budget_usd)", ()
       checkAndIncrementRateLimit(env.DB, unlimitedAuth, 50, nowSec),
     ).resolves.toBeUndefined();
 
-    // Capped tenant (dailyBudgetUsd = 1.5) ignores yesterday's spend and sums today's UTC logs
+    // Capped tenant (dailyBudgetUsd = 1.5) ignores yesterday's spend and sums today's UTC cost window
     const cappedAuth = makeAuth({
       apiKeyId: "key_budget_capped",
       tenantId: "ten_budget_capped",
@@ -224,9 +208,9 @@ describe("Task 3: Atomic D1 Rate Limiting (rpm, rpd, tpm, daily_budget_usd)", ()
       dailyBudgetUsd: 1.5,
     });
 
-    await insertLog("req_yday", "ten_budget_capped", 50.0, yesterdaySec);
-    await insertLog("req_today_1", "ten_budget_capped", 0.9, nowSec - 100);
-    await insertLog("req_today_2", "ten_budget_capped", 0.5, nowSec - 50);
+    await recordShadowCost(env.DB, "ten_budget_capped", 50.0, yesterdaySec);
+    await recordShadowCost(env.DB, "ten_budget_capped", 0.9, nowSec - 100);
+    await recordShadowCost(env.DB, "ten_budget_capped", 0.5, nowSec - 50);
 
     // 1.40 < 1.50 -> allowed
     await expect(
@@ -234,7 +218,7 @@ describe("Task 3: Atomic D1 Rate Limiting (rpm, rpd, tpm, daily_budget_usd)", ()
     ).resolves.toBeUndefined();
 
     // Add 0.10 -> 1.50 >= 1.50 -> 402 budget_exceeded
-    await insertLog("req_today_3", "ten_budget_capped", 0.1, nowSec);
+    await recordShadowCost(env.DB, "ten_budget_capped", 0.1, nowSec);
 
     try {
       await checkAndIncrementRateLimit(env.DB, cappedAuth, 50, nowSec);

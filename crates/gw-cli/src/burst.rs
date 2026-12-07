@@ -1,11 +1,14 @@
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
+use bytes::Bytes;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::{Client, StatusCode};
 use serde::Serialize;
 use tokio::task::JoinSet;
 
-use crate::control::{build_http_client, sanitize_url_for_error};
+use crate::control::{build_http_client_with_pool, sanitize_url_for_error};
 
 /// HTTP method supported by the concurrent burst test.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,37 +127,35 @@ pub(crate) fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[idx]
 }
 
-async fn send_single_request(
+struct BurstShared {
     client: Client,
     target_url: String,
     api_key: String,
-    route: String,
+    auth_header: Option<HeaderValue>,
+    post_body: Option<Bytes>,
     method: BurstMethod,
-) -> (RequestOutcome, f64) {
+}
+
+async fn send_single_request(shared: Arc<BurstShared>) -> (RequestOutcome, f64) {
     let start = Instant::now();
-    let req = match method {
-        BurstMethod::Get => client.get(&target_url).bearer_auth(&api_key),
-        BurstMethod::Post => {
-            let payload = BurstChatPayload {
-                model: &route,
-                messages: [ChatMessage {
-                    role: "user",
-                    content: "ping",
-                }],
-                max_tokens: 1,
-                stream: false,
-            };
-            client
-                .post(&target_url)
-                .bearer_auth(&api_key)
-                .json(&payload)
-        }
+    let mut req = match shared.method {
+        BurstMethod::Get => shared.client.get(&shared.target_url),
+        BurstMethod::Post => shared
+            .client
+            .post(&shared.target_url)
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .body(shared.post_body.clone().unwrap_or_default()),
     };
+    if let Some(ref auth) = shared.auth_header {
+        req = req.header(AUTHORIZATION, auth.clone());
+    } else {
+        req = req.bearer_auth(&shared.api_key);
+    }
 
     let outcome = match req.send().await {
-        Ok(resp) => {
+        Ok(mut resp) => {
             let status = resp.status();
-            let _ = resp.bytes().await;
+            while let Ok(Some(_)) = resp.chunk().await {}
             if status.is_success() {
                 RequestOutcome::Ok
             } else if status == StatusCode::TOO_MANY_REQUESTS {
@@ -172,21 +173,37 @@ async fn send_single_request(
 
 /// Fires `config.count` concurrent requests and validates `ok == config.expect_allowed && other_errors == 0`.
 pub async fn run_burst_test(config: &BurstConfig) -> Result<BurstSummary> {
-    let client = build_http_client()?;
-
+    let client = build_http_client_with_pool(32.max(config.count))?;
     let target_url = join_url(&config.url, &config.path);
+    let auth_header = HeaderValue::from_str(&format!("Bearer {}", config.api_key)).ok();
+    let post_body = if config.method == BurstMethod::Post {
+        let payload = BurstChatPayload {
+            model: &config.route,
+            messages: [ChatMessage {
+                role: "user",
+                content: "ping",
+            }],
+            max_tokens: 1,
+            stream: false,
+        };
+        Some(Bytes::from(serde_json::to_vec(&payload)?))
+    } else {
+        None
+    };
+
+    let shared = Arc::new(BurstShared {
+        client,
+        target_url,
+        api_key: config.api_key.clone(),
+        auth_header,
+        post_body,
+        method: config.method,
+    });
     let mut set = JoinSet::new();
 
     for _ in 0..config.count {
-        let client = client.clone();
-        let target_url = target_url.clone();
-        let api_key = config.api_key.clone();
-        let route = config.route.clone();
-        let method = config.method;
-
-        set.spawn(
-            async move { send_single_request(client, target_url, api_key, route, method).await },
-        );
+        let shared = Arc::clone(&shared);
+        set.spawn(async move { send_single_request(shared).await });
     }
 
     let mut ok = 0usize;

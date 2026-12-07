@@ -1008,6 +1008,7 @@ fn parses_m3_subcommands_and_env_fallbacks() {
             out_metrics,
             delay_ms,
             max_retries,
+            concurrency,
         } => {
             assert_eq!(dataset.to_string_lossy(), "eval/dev.jsonl");
             assert_eq!(limit, Some(10));
@@ -1032,6 +1033,7 @@ fn parses_m3_subcommands_and_env_fallbacks() {
             );
             assert_eq!(delay_ms, 0);
             assert_eq!(max_retries, 0);
+            assert_eq!(concurrency, 1);
         }
         other => panic!("unexpected command: {other:?}"),
     }

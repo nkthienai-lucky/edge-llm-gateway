@@ -147,6 +147,7 @@ export interface ProviderHealthRow {
   quota_day: string;
   last_error_code: string | null;
   updated_at: number;
+  warm_until?: number;
 }
 
 export interface ProviderCandidate {
@@ -181,6 +182,8 @@ export interface StoreExactCacheInput {
   modelUsed: string;
   provider: string;
   responseJson: string;
+  parsedResponse?: Record<string, unknown>;
+  byteLength?: number;
   promptTokens: number;
   completionTokens: number;
   ttlSec?: number;

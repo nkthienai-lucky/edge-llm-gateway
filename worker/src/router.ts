@@ -1,7 +1,9 @@
 import {
   ALL_PROVIDER_IDS,
   DEFAULT_EWMA_TTFT_MS,
+  MODAL_WARM_TTL_SEC,
   normalizeNowSec,
+  updateHealthCacheFromRow,
   utcDateYYYYMMDD,
 } from "./circuit-breaker";
 import { GatewayError } from "./errors";
@@ -41,7 +43,7 @@ const OPENAI_ROUTE_ALIASES: Record<string, RouteMode> = {
 
 const GROQ_TPM_GUARD_MAX_TOKENS = 6000;
 const SMART_LONG_CONTEXT_THRESHOLD = 4000;
-export const MODAL_WARM_CACHE_TTL_MS = 30_000;
+export const MODAL_WARM_CACHE_TTL_MS = MODAL_WARM_TTL_SEC * 1000;
 const MODAL_HEALTH_PREWARM_TIMEOUT_MS = 5_000;
 
 let modalWarmCache: { warmUntilMs: number; url: string } | null = null;
@@ -202,19 +204,57 @@ export function isModalPrewarmEnabled(env: Env): boolean {
   );
 }
 
-export function isModalWarm(env: Env, nowMs = Date.now()): boolean {
+export function markModalWarmInIsolate(
+  env: Env,
+  nowMs = Date.now(),
+): void {
   const baseUrl = normalizeModalBaseUrl(env);
-  if (!baseUrl || !modalWarmCache) {
+  if (!baseUrl) {
+    return;
+  }
+  const warmUntilMs = nowMs + MODAL_WARM_CACHE_TTL_MS;
+  if (
+    !modalWarmCache ||
+    modalWarmCache.url !== baseUrl ||
+    warmUntilMs > modalWarmCache.warmUntilMs
+  ) {
+    modalWarmCache = { warmUntilMs, url: baseUrl };
+  }
+}
+
+export function isModalWarm(
+  env: Env,
+  nowMs = Date.now(),
+  healthMap?: Map<ProviderId, ProviderHealthRow>,
+  nowSec = Math.floor(nowMs / 1000),
+): boolean {
+  const baseUrl = normalizeModalBaseUrl(env);
+  if (!baseUrl) {
     return false;
   }
-  return modalWarmCache.url === baseUrl && nowMs < modalWarmCache.warmUntilMs;
+  if (
+    modalWarmCache &&
+    modalWarmCache.url === baseUrl &&
+    nowMs < modalWarmCache.warmUntilMs
+  ) {
+    return true;
+  }
+  const dbWarmUntil = healthMap?.get("modal-vllm")?.warm_until;
+  return typeof dbWarmUntil === "number" && dbWarmUntil > nowSec;
 }
 
 function excludeColdModalWhenUnwarm(
   candidates: ProviderCandidate[],
   env: Env,
+  healthMap?: Map<ProviderId, ProviderHealthRow>,
+  nowSec?: number,
 ): ProviderCandidate[] {
-  if (!isModalPrewarmEnabled(env) || isModalWarm(env)) {
+  const nowMs = Date.now();
+  const checkSec =
+    typeof nowSec === "number" && Number.isFinite(nowSec)
+      ? Math.floor(nowSec)
+      : Math.floor(nowMs / 1000);
+  if (!isModalPrewarmEnabled(env) || isModalWarm(env, nowMs, healthMap, checkSec)) {
     return candidates;
   }
   const withoutModal = candidates.filter(
@@ -277,10 +317,30 @@ export async function prewarmModalHealthWaitUntil(env: Env): Promise<boolean> {
         await res.body.cancel().catch(() => {});
       }
       if (res.status === 200) {
-        modalWarmCache = {
-          warmUntilMs: Date.now() + MODAL_WARM_CACHE_TTL_MS,
-          url: baseUrl,
-        };
+        const nowMs = Date.now();
+        markModalWarmInIsolate(env, nowMs);
+        if (env.DB) {
+          const nowSec = Math.floor(nowMs / 1000);
+          const today = utcDateYYYYMMDD(nowSec);
+          const warmUntil = nowSec + MODAL_WARM_TTL_SEC;
+          try {
+            const row = await env.DB.prepare(
+              `INSERT INTO provider_health (
+                 provider, circuit_state, ewma_ttft_ms, consecutive_failures,
+                 cooldown_until, daily_requests, daily_tokens, quota_day,
+                 last_error_code, updated_at, warm_until
+               ) VALUES ('modal-vllm', 'CLOSED', ?1, 0, 0, 0, 0, ?2, NULL, ?3, ?4)
+               ON CONFLICT(provider) DO UPDATE SET
+                 warm_until = MAX(provider_health.warm_until, excluded.warm_until)
+               RETURNING *`,
+            )
+              .bind(DEFAULT_EWMA_TTFT_MS, today, nowSec, warmUntil)
+              .first<ProviderHealthRow>();
+            updateHealthCacheFromRow(env.DB, "modal-vllm", row);
+          } catch {
+            // Best-effort cross-POP warmth persistence; in-isolate cache is already warm.
+          }
+        }
         return true;
       }
       return false;
@@ -361,6 +421,7 @@ export function resolveRoutingContext(
   auth: AuthContext,
   env: Env,
   promptDefaultRoute?: string,
+  precomputedEstTokens?: number,
 ): RoutingContext {
   if (body.model !== undefined && typeof body.model !== "string") {
     throw new GatewayError(
@@ -465,7 +526,11 @@ export function resolveRoutingContext(
     noFallback,
     privacyMode,
     commercialSafe,
-    estInputTokens: estimateInputTokens(body),
+    estInputTokens:
+      typeof precomputedEstTokens === "number" &&
+      Number.isFinite(precomputedEstTokens)
+        ? precomputedEstTokens
+        : estimateInputTokens(body),
     requiresStructuredOrTools: Boolean(requiresStructured || requiresTools),
     requiresTools,
   };
@@ -747,6 +812,8 @@ export function selectCandidates(
       return excludeColdModalWhenUnwarm(
         scored.map((entry) => entry.candidate),
         env,
+        healthMap,
+        ts,
       );
     }
 
@@ -767,7 +834,7 @@ export function selectCandidates(
         ts,
         today,
       );
-      return excludeColdModalWhenUnwarm(students.concat(fallbacks), env);
+      return excludeColdModalWhenUnwarm(students.concat(fallbacks), env, healthMap, ts);
     }
   }
 }

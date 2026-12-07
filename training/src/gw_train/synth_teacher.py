@@ -11,6 +11,7 @@ Vietnamese diacritic attempts vs repaired valid outputs, and filters out all
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import re
 import sys
@@ -23,6 +24,7 @@ from typing import Any
 from gw_train._seed_bank import generate_bilingual_seeds
 from gw_train.common import (
     DEFAULT_SIMILARITY_THRESHOLD,
+    PooledHttpClient,
     extract_prompt_text,
     filter_training_leakage,
     load_jsonl,
@@ -266,6 +268,7 @@ def call_teacher_chat_completions(
     timeout_s: float = 60.0,
     max_retries: int = 4,
     retry_backoff_s: float = 1.0,
+    client: PooledHttpClient | None = None,
 ) -> dict[str, Any]:
     """Call an OpenAI-compatible Teacher /chat/completions endpoint via safe_http_post_json."""
     endpoint = build_chat_completions_url(teacher_url)
@@ -294,6 +297,7 @@ def call_teacher_chat_completions(
         timeout_s=timeout_s,
         max_retries=max_retries,
         retry_backoff_s=retry_backoff_s,
+        client=client,
     )
 
 
@@ -614,6 +618,7 @@ def synthesize_datasets(
     max_retries: int = 4,
     dry_run: bool = False,
     similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
+    concurrency: int = 1,
 ) -> dict[str, Any]:
     """Synthesize SFT + DPO datasets, filter held_out leakage, and write JSONL artifacts."""
     if limit is not None:
@@ -625,6 +630,8 @@ def synthesize_datasets(
         raise ValueError(f"delay_ms must be a non-negative integer, got {delay_ms!r}")
     if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
         raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}")
+    if isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency < 1:
+        raise ValueError(f"concurrency must be a positive integer, got {concurrency!r}")
     if not dry_run:
         validate_http_post_url(build_chat_completions_url(teacher_url), allow_loopback_http=True)
 
@@ -649,26 +656,77 @@ def synthesize_datasets(
     raw_dpo: list[dict[str, Any]] = []
     repair_attempts = 0
     teacher_failures = 0
-    made_live_call = False
 
-    for seed in seeds:
-        base_messages = [dict(m) for m in (seed.get("messages") or [])]
-        if not base_messages:
-            continue
+    def _build_pair_records(
+        seed: Mapping[str, Any],
+        base_messages: list[dict[str, Any]],
+        chosen_text: str,
+        rejected_text: str,
+        reject_reason: str,
+        source_tag: str,
+        fallback_index: int,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        sample_id = str(seed.get("id") or f"synth-{fallback_index:04d}")
+        assistant_msg = _build_sft_assistant_message(seed, chosen_text, sample_id)
+        sft_row = {
+            "id": sample_id,
+            "task_type": seed.get("task_type", "json_extract"),
+            "messages": base_messages + [assistant_msg],
+            "json_schema": seed.get("json_schema"),
+            "tools": seed.get("tools"),
+            "should_abstain": bool(seed.get("should_abstain", False)),
+            "source": source_tag,
+            "teacher_model": teacher_model,
+        }
+        dpo_row = {
+            "id": f"{sample_id}-dpo",
+            "task_type": seed.get("task_type", "json_extract"),
+            "prompt": base_messages,
+            "chosen": [{"role": "assistant", "content": chosen_text}],
+            "rejected": [{"role": "assistant", "content": rejected_text}],
+            "reason": reject_reason,
+            "source": source_tag,
+            "teacher_model": teacher_model,
+        }
+        return sft_row, dpo_row
 
-        if dry_run:
+    if dry_run:
+        for seed in seeds:
+            base_messages = [dict(m) for m in (seed.get("messages") or [])]
+            if not base_messages:
+                continue
             chosen_text = _build_chosen_assistant_text(seed)
             valid, err = _validate_seed_output(seed, chosen_text)
             if not valid:
                 raise ValueError(f"Offline fixture {seed.get('id')} failed validation: {err}")
             rejected_text, reject_reason = _synthesize_rejected_candidate(seed, chosen_text)
-            source_tag = "dry_run_fixture"
-        else:
+            sft_row, dpo_row = _build_pair_records(
+                seed,
+                base_messages,
+                chosen_text,
+                rejected_text,
+                reject_reason,
+                "dry_run_fixture",
+                len(raw_sft) + 1,
+            )
+            raw_sft.append(sft_row)
+            raw_dpo.append(dpo_row)
+    else:
+        def _process_live_seed(
+            seed_idx: int,
+            seed: Mapping[str, Any],
+            http_client: PooledHttpClient,
+            *,
+            pace_before_first: bool,
+        ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, int, int]:
+            base_messages = [dict(m) for m in (seed.get("messages") or [])]
+            if not base_messages:
+                return None, None, 0, 0
+
             schema = seed.get("json_schema") if isinstance(seed.get("json_schema"), Mapping) else None
             tools = seed.get("tools") if isinstance(seed.get("tools"), list) else None
-            if made_live_call and delay_ms > 0:
+            if pace_before_first and delay_ms > 0:
                 time.sleep(delay_ms / 1000.0)
-            made_live_call = True
             try:
                 resp1 = call_teacher_chat_completions(
                     teacher_url,
@@ -678,18 +736,19 @@ def synthesize_datasets(
                     tools=tools,
                     api_key=api_key,
                     max_retries=max_retries,
+                    client=http_client,
                 )
                 cand1 = _extract_teacher_text(resp1)
             except (RuntimeError, ValueError, json.JSONDecodeError):
-                teacher_failures += 1
-                continue
+                return None, None, 0, 1
 
             valid1, err1 = _validate_seed_output(seed, cand1)
             if valid1:
                 chosen_text = cand1
                 rejected_text, reject_reason = _synthesize_rejected_candidate(seed, chosen_text)
+                local_repairs = 0
             else:
-                repair_attempts += 1
+                local_repairs = 1
                 if delay_ms > 0:
                     time.sleep(delay_ms / 1000.0)
                 repair_messages = base_messages + [
@@ -711,47 +770,79 @@ def synthesize_datasets(
                         tools=tools,
                         api_key=api_key,
                         max_retries=max_retries,
+                        client=http_client,
                     )
                     cand2 = _extract_teacher_text(resp2)
                 except (RuntimeError, ValueError, json.JSONDecodeError):
-                    teacher_failures += 1
-                    continue
+                    return None, None, local_repairs, 1
 
                 valid2, _ = _validate_seed_output(seed, cand2)
                 if not valid2:
-                    teacher_failures += 1
-                    continue
+                    return None, None, local_repairs, 1
                 chosen_text = cand2
                 rejected_text = cand1
                 reject_reason = f"teacher_first_pass_failed: {err1}"
-            source_tag = "teacher_synth"
 
-        sample_id = str(seed.get("id") or f"synth-{len(raw_sft) + 1:04d}")
-        assistant_msg = _build_sft_assistant_message(seed, chosen_text, sample_id)
-        raw_sft.append(
-            {
-                "id": sample_id,
-                "task_type": seed.get("task_type", "json_extract"),
-                "messages": base_messages + [assistant_msg],
-                "json_schema": seed.get("json_schema"),
-                "tools": seed.get("tools"),
-                "should_abstain": bool(seed.get("should_abstain", False)),
-                "source": source_tag,
-                "teacher_model": teacher_model,
-            }
-        )
-        raw_dpo.append(
-            {
-                "id": f"{sample_id}-dpo",
-                "task_type": seed.get("task_type", "json_extract"),
-                "prompt": base_messages,
-                "chosen": [{"role": "assistant", "content": chosen_text}],
-                "rejected": [{"role": "assistant", "content": rejected_text}],
-                "reason": reject_reason,
-                "source": source_tag,
-                "teacher_model": teacher_model,
-            }
-        )
+            sft_row, dpo_row = _build_pair_records(
+                seed,
+                base_messages,
+                chosen_text,
+                rejected_text,
+                reject_reason,
+                "teacher_synth",
+                seed_idx + 1,
+            )
+            return sft_row, dpo_row, local_repairs, 0
+
+        with PooledHttpClient(
+            timeout_s=60.0,
+            max_connections=max(16, concurrency * 2),
+            max_keepalive_connections=max(8, concurrency),
+        ) as http_client:
+            if concurrency == 1:
+                made_live_call = False
+                for idx, seed in enumerate(seeds):
+                    base_messages = seed.get("messages") or []
+                    if not base_messages:
+                        continue
+                    sft_row, dpo_row, rep, fail = _process_live_seed(
+                        idx,
+                        seed,
+                        http_client,
+                        pace_before_first=made_live_call,
+                    )
+                    made_live_call = True
+                    repair_attempts += rep
+                    teacher_failures += fail
+                    if sft_row is not None and dpo_row is not None:
+                        raw_sft.append(sft_row)
+                        raw_dpo.append(dpo_row)
+            else:
+                ordered_results: list[tuple[dict[str, Any] | None, dict[str, Any] | None, int, int] | None] = [
+                    None
+                ] * len(seeds)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+                    future_map = {
+                        pool.submit(
+                            _process_live_seed,
+                            idx,
+                            seed,
+                            http_client,
+                            pace_before_first=False,
+                        ): idx
+                        for idx, seed in enumerate(seeds)
+                    }
+                    for fut in concurrent.futures.as_completed(future_map):
+                        ordered_results[future_map[fut]] = fut.result()
+                for item in ordered_results:
+                    if item is None:
+                        continue
+                    sft_row, dpo_row, rep, fail = item
+                    repair_attempts += rep
+                    teacher_failures += fail
+                    if sft_row is not None and dpo_row is not None:
+                        raw_sft.append(sft_row)
+                        raw_dpo.append(dpo_row)
 
     sft_stats: dict[str, int] = {}
     dpo_stats: dict[str, int] = {}
@@ -817,6 +908,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Delay in milliseconds between live Teacher requests",
     )
     parser.add_argument("--max-retries", type=int, default=4)
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=1,
+        help="Bounded concurrent Teacher request workers (default: 1)",
+    )
     parser.add_argument("--similarity-threshold", type=float, default=DEFAULT_SIMILARITY_THRESHOLD)
     parser.add_argument("--dry-run", action="store_true")
     return parser
@@ -837,6 +934,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_retries=args.max_retries,
         dry_run=args.dry_run,
         similarity_threshold=args.similarity_threshold,
+        concurrency=args.concurrency,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0

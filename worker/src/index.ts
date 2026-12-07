@@ -9,7 +9,11 @@ import {
   handleAdminPrompts,
   handlePatchAdminPrompt,
 } from "./admin-prompts";
-import { verifyAdminAuth, verifyVirtualKey } from "./auth";
+import {
+  verifyAdminAuth,
+  verifyVirtualKey,
+  verifyVirtualKeyWithRateLimit,
+} from "./auth";
 import {
   handleAdminLogs,
   handleAdminOverview,
@@ -43,6 +47,9 @@ function isDataOrMcpPath(pathname: string): boolean {
 }
 
 function withRequestId(res: Response, requestId: string): Response {
+  if (res.headers.get("X-GW-Request-Id") === requestId) {
+    return res;
+  }
   const headers = new Headers(res.headers);
   headers.set("X-GW-Request-Id", requestId);
   return new Response(res.body, {
@@ -187,7 +194,13 @@ export default {
         }
 
         // Enforce 401 before 404 on all /v1/* and /mcp routes.
-        const auth = await verifyVirtualKey(req, env);
+        const isPrefetchRoute =
+          pathname === "/v1/chat/completions" ||
+          pathname === "/v1/embeddings" ||
+          pathname === "/v1/models";
+        const { auth, rateLimitSnapshot } = isPrefetchRoute
+          ? await verifyVirtualKeyWithRateLimit(req, env)
+          : { auth: await verifyVirtualKey(req, env), rateLimitSnapshot: undefined };
 
         if (pathname === "/v1/chat/completions") {
           if (req.method !== "POST") {
@@ -197,7 +210,14 @@ export default {
               `Method ${req.method} is not allowed on /v1/chat/completions.`,
             );
           }
-          const res = await handleChatCompletions(req, env, ctx, auth, requestId);
+          const res = await handleChatCompletions(
+            req,
+            env,
+            ctx,
+            auth,
+            requestId,
+            rateLimitSnapshot,
+          );
           return withRequestId(res, requestId);
         }
 
@@ -209,7 +229,14 @@ export default {
               `Method ${req.method} is not allowed on /v1/embeddings.`,
             );
           }
-          const res = await handleEmbeddings(req, env, ctx, auth, requestId);
+          const res = await handleEmbeddings(
+            req,
+            env,
+            ctx,
+            auth,
+            requestId,
+            rateLimitSnapshot,
+          );
           return withRequestId(res, requestId);
         }
 
@@ -221,7 +248,14 @@ export default {
               `Method ${req.method} is not allowed on /v1/models.`,
             );
           }
-          const res = await handleListModels(req, env, auth, ctx, requestId);
+          const res = await handleListModels(
+            req,
+            env,
+            auth,
+            ctx,
+            requestId,
+            rateLimitSnapshot,
+          );
           return withRequestId(res, requestId);
         }
 

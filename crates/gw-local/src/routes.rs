@@ -7,9 +7,10 @@ use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 use futures_util::StreamExt;
-use gw_core::{CanonicalCacheInput, canonical_cache_key, scrub_pii};
-use rusqlite::{OptionalExtension, params};
+use gw_core::{CanonicalCacheInputView, canonical_cache_key_ref, scrub_pii_cow};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -17,28 +18,20 @@ use crate::AppState;
 use crate::auth::{
     AuthContext, GatewayError, RequestId, generate_base62_secret, hmac_key_hash, parse_csv_list,
 };
+use crate::cache::{CachedCompletionEntry, LoadedPrompt};
 use crate::db::{
-    TelemetryInput, check_and_increment_rate_limit, estimate_input_tokens, load_provider_health,
-    lookup_exact_cache, unix_now_sec, write_telemetry_best_effort,
+    TelemetryInput, bump_exact_cache_hit_and_telemetry, check_and_increment_rate_limit,
+    estimate_input_tokens_from_len, load_provider_health, unix_now_sec,
+    write_telemetry_best_effort,
 };
 use crate::upstream::{
-    build_cache_hit_response, call_upstream_and_respond, validate_json_against_schema,
+    build_memory_cache_hit_response, call_upstream_and_respond, validate_json_against_schema,
 };
 
 const VIRTUAL_ROUTE_MODELS: &[&str] =
     &["auto:fastest", "auto:smart", "auto:quota", "auto:distilled"];
 
 const VALID_ROLES: &[&str] = &["system", "user", "assistant", "tool"];
-
-#[derive(Debug, Clone)]
-struct LoadedPrompt {
-    slug: String,
-    version: i64,
-    prompt_ref: String,
-    system_template: String,
-    json_schema: Option<Value>,
-    default_route: String,
-}
 
 fn json_ok(status: StatusCode, payload: Value) -> Response {
     (status, axum::Json(payload)).into_response()
@@ -58,6 +51,7 @@ async fn read_bounded_bytes(
     body: Body,
     max_bytes: usize,
 ) -> Result<Vec<u8>, GatewayError> {
+    let mut initial_cap = 0usize;
     if let Some(len_header) = headers.get("content-length") {
         let len_str = len_header
             .to_str()
@@ -73,10 +67,11 @@ async fn read_bounded_bytes(
                 format!("Request body exceeds maximum size of {max_bytes} bytes."),
             ));
         }
+        initial_cap = content_len;
     }
 
     let mut stream = body.into_data_stream();
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(initial_cap);
     while let Some(chunk_res) = stream.next().await {
         let chunk =
             chunk_res.map_err(|_| GatewayError::bad_request("Failed to read request body."))?;
@@ -92,13 +87,14 @@ async fn read_bounded_bytes(
     Ok(buf)
 }
 
-async fn read_bounded_json(
+async fn read_bounded_json_with_len(
     headers: &HeaderMap,
     body: Body,
     max_bytes: usize,
-) -> Result<Value, GatewayError> {
+) -> Result<(Value, usize), GatewayError> {
     let buf = read_bounded_bytes(headers, body, max_bytes).await?;
-    if buf.is_empty() {
+    let raw_len = buf.len();
+    if raw_len == 0 {
         return Err(GatewayError::bad_request("Request body is required."));
     }
     let text = std::str::from_utf8(&buf)
@@ -106,8 +102,19 @@ async fn read_bounded_json(
     if text.trim().is_empty() {
         return Err(GatewayError::bad_request("Request body is empty."));
     }
-    serde_json::from_str::<Value>(text)
-        .map_err(|_| GatewayError::bad_request("Malformed JSON request body."))
+    let val = serde_json::from_str::<Value>(text)
+        .map_err(|_| GatewayError::bad_request("Malformed JSON request body."))?;
+    Ok((val, raw_len))
+}
+
+async fn read_bounded_json(
+    headers: &HeaderMap,
+    body: Body,
+    max_bytes: usize,
+) -> Result<Value, GatewayError> {
+    read_bounded_json_with_len(headers, body, max_bytes)
+        .await
+        .map(|(v, _)| v)
 }
 
 async fn read_bounded_optional_json(
@@ -324,41 +331,43 @@ async fn handle_create_key(
     let created_at = unix_now_sec();
 
     state.db.with_conn_gw(|conn| {
-        let tenant_exists: Option<String> = conn
-            .query_row(
-                "SELECT id FROM tenants WHERE id = ?1 AND is_active = 1 LIMIT 1",
-                params![tenant_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|_| GatewayError::internal("Failed to check tenant."))?;
+        let tenant_exists: Option<String> = {
+            let mut stmt = conn
+                .prepare_cached("SELECT id FROM tenants WHERE id = ?1 AND is_active = 1 LIMIT 1")
+                .map_err(|_| GatewayError::internal("Failed to prepare tenant query."))?;
+            stmt.query_row(params![tenant_id], |r| r.get(0))
+                .optional()
+                .map_err(|_| GatewayError::internal("Failed to check tenant."))?
+        };
         if tenant_exists.is_none() {
             return Err(GatewayError::bad_request(format!(
                 "Active tenant '{tenant_id}' does not exist."
             )));
         }
 
-        conn.execute(
-            "INSERT INTO api_keys (
-               id, tenant_id, name, key_prefix, key_hash,
-               scopes, allowed_routes, rpm_limit, rpd_limit, tpm_limit,
-               is_active, expires_at, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?12)",
-            params![
-                key_id,
-                tenant_id,
-                name,
-                key_prefix,
-                key_hash,
-                scopes.join(","),
-                allowed_routes.join(","),
-                rpm_limit,
-                rpd_limit,
-                tpm_limit,
-                expires_at,
-                created_at,
-            ],
-        )
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT INTO api_keys (
+                   id, tenant_id, name, key_prefix, key_hash,
+                   scopes, allowed_routes, rpm_limit, rpd_limit, tpm_limit,
+                   is_active, expires_at, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?12)",
+            )
+            .map_err(|_| GatewayError::internal("Failed to prepare virtual API key insert."))?;
+        stmt.execute(params![
+            key_id,
+            tenant_id,
+            name,
+            key_prefix,
+            key_hash,
+            scopes.join(","),
+            allowed_routes.join(","),
+            rpm_limit,
+            rpd_limit,
+            tpm_limit,
+            expires_at,
+            created_at,
+        ])
         .map_err(|_| GatewayError::internal("Failed to store virtual API key."))?;
         Ok(())
     })?;
@@ -405,7 +414,7 @@ fn handle_list_keys(
              FROM api_keys ORDER BY created_at DESC, id ASC"
         };
         let mut stmt = conn
-            .prepare(sql)
+            .prepare_cached(sql)
             .map_err(|_| GatewayError::internal("Failed to prepare api_keys query."))?;
 
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
@@ -447,24 +456,25 @@ fn handle_list_keys(
 
 fn handle_revoke_key(state: &AppState, key_id: &str) -> Result<Response, GatewayError> {
     let changed = state.db.with_conn_gw(|conn| {
-        let exists: Option<String> = conn
-            .query_row(
-                "SELECT id FROM api_keys WHERE id = ?1 LIMIT 1",
-                params![key_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|_| GatewayError::internal("Failed to query API key."))?;
+        let exists: Option<String> = {
+            let mut stmt = conn
+                .prepare_cached("SELECT id FROM api_keys WHERE id = ?1 LIMIT 1")
+                .map_err(|_| GatewayError::internal("Failed to prepare API key query."))?;
+            stmt.query_row(params![key_id], |r| r.get(0))
+                .optional()
+                .map_err(|_| GatewayError::internal("Failed to query API key."))?
+        };
         if exists.is_none() {
             return Err(GatewayError::not_found("API key not found."));
         }
-        conn.execute(
-            "UPDATE api_keys SET is_active = 0 WHERE id = ?1",
-            params![key_id],
-        )
-        .map_err(|_| GatewayError::internal("Failed to revoke API key."))
+        let mut stmt = conn
+            .prepare_cached("UPDATE api_keys SET is_active = 0 WHERE id = ?1")
+            .map_err(|_| GatewayError::internal("Failed to prepare API key revoke."))?;
+        stmt.execute(params![key_id])
+            .map_err(|_| GatewayError::internal("Failed to revoke API key."))
     })?;
     let _ = changed;
+    state.auth_cache.invalidate_by_key_id(key_id);
 
     Ok(json_ok(
         StatusCode::OK,
@@ -493,34 +503,36 @@ pub async fn route_admin_overview(
     let local_provider = state.local_provider_name();
 
     let res = state.db.with_conn_gw(|conn| {
-        let (total_requests, error_count, hit_l1, hit_l2, miss, bypass): (i64, i64, i64, i64, i64, i64) =
-            conn.query_row(
-                "SELECT
-                   COUNT(*),
-                   COALESCE(SUM(CASE WHEN status_code >= 400 OR error_code IS NOT NULL THEN 1 ELSE 0 END), 0),
-                   COALESCE(SUM(CASE WHEN cache_status = 'HIT-L1' THEN 1 ELSE 0 END), 0),
-                   COALESCE(SUM(CASE WHEN cache_status = 'HIT-L2' THEN 1 ELSE 0 END), 0),
-                   COALESCE(SUM(CASE WHEN cache_status = 'MISS' THEN 1 ELSE 0 END), 0),
-                   COALESCE(SUM(CASE WHEN cache_status = 'BYPASS' THEN 1 ELSE 0 END), 0)
-                 FROM request_logs
-                 WHERE created_at >= ?1",
-                params![since_sec],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
-                },
-            )
-            .map_err(|_| GatewayError::internal("Failed to aggregate request_logs."))?;
+        let (total_requests, error_count, hit_l1, hit_l2, miss, bypass): (i64, i64, i64, i64, i64, i64) = {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT
+                       COUNT(*),
+                       COALESCE(SUM(CASE WHEN status_code >= 400 OR error_code IS NOT NULL THEN 1 ELSE 0 END), 0),
+                       COALESCE(SUM(CASE WHEN cache_status = 'HIT-L1' THEN 1 ELSE 0 END), 0),
+                       COALESCE(SUM(CASE WHEN cache_status = 'HIT-L2' THEN 1 ELSE 0 END), 0),
+                       COALESCE(SUM(CASE WHEN cache_status = 'MISS' THEN 1 ELSE 0 END), 0),
+                       COALESCE(SUM(CASE WHEN cache_status = 'BYPASS' THEN 1 ELSE 0 END), 0)
+                     FROM request_logs
+                     WHERE created_at >= ?1",
+                )
+                .map_err(|_| GatewayError::internal("Failed to prepare request_logs aggregate."))?;
+            stmt.query_row(params![since_sec], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
+            .map_err(|_| GatewayError::internal("Failed to aggregate request_logs."))?
+        };
 
         let mut ttfts: Vec<i64> = {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT ttft_ms FROM request_logs
                      WHERE created_at >= ?1 AND ttft_ms IS NOT NULL
                      ORDER BY created_at DESC LIMIT 2000",
@@ -773,12 +785,12 @@ pub async fn route_admin_cache_purge(
 
         let mut conditions = Vec::new();
         let mut binds: Vec<String> = Vec::new();
-        if let Some(tid) = tenant_id {
-            binds.push(tid);
+        if let Some(ref tid) = tenant_id {
+            binds.push(tid.clone());
             conditions.push(format!("tenant_id = ?{}", binds.len()));
         }
-        if let Some(ck) = cache_key {
-            binds.push(ck);
+        if let Some(ref ck) = cache_key {
+            binds.push(ck.clone());
             conditions.push(format!("cache_key = ?{}", binds.len()));
         }
         let where_clause = if conditions.is_empty() {
@@ -797,19 +809,26 @@ pub async fn route_admin_cache_purge(
 
             if reset_circuit_breakers {
                 let now_sec = unix_now_sec();
-                conn.execute(
-                    "UPDATE provider_health
-                     SET circuit_state = 'CLOSED',
-                         consecutive_failures = 0,
-                         cooldown_until = 0,
-                         last_error_code = NULL,
-                         updated_at = ?1",
-                    params![now_sec],
-                )
-                .map_err(|_| GatewayError::internal("Failed to reset provider_health."))?;
+                let mut stmt = conn
+                    .prepare_cached(
+                        "UPDATE provider_health
+                         SET circuit_state = 'CLOSED',
+                             consecutive_failures = 0,
+                             cooldown_until = 0,
+                             last_error_code = NULL,
+                             updated_at = ?1",
+                    )
+                    .map_err(|_| {
+                        GatewayError::internal("Failed to prepare provider_health reset.")
+                    })?;
+                stmt.execute(params![now_sec])
+                    .map_err(|_| GatewayError::internal("Failed to reset provider_health."))?;
             }
             Ok(count)
         })?;
+        state
+            .response_cache
+            .purge(tenant_id.as_deref(), cache_key.as_deref());
 
         Ok(json_ok(
             StatusCode::OK,
@@ -872,36 +891,38 @@ fn load_prompt_by_spec(
 ) -> Result<LoadedPrompt, GatewayError> {
     let (slug, version) = parse_prompt_spec(spec)?;
     let row = if let Some(ver) = version {
-        conn.query_row(
-            "SELECT slug, version, system_template, json_schema, default_route
-             FROM prompts WHERE slug = ?1 AND version = ?2 AND is_active = 1 LIMIT 1",
-            params![slug, ver],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            },
-        )
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT slug, version, system_template, json_schema, default_route
+                 FROM prompts WHERE slug = ?1 AND version = ?2 AND is_active = 1 LIMIT 1",
+            )
+            .map_err(|_| GatewayError::internal("Failed to prepare prompt version query."))?;
+        stmt.query_row(params![slug, ver], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })
         .optional()
     } else {
-        conn.query_row(
-            "SELECT slug, version, system_template, json_schema, default_route
-             FROM prompts WHERE slug = ?1 AND is_active = 1 ORDER BY version DESC LIMIT 1",
-            params![slug],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            },
-        )
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT slug, version, system_template, json_schema, default_route
+                 FROM prompts WHERE slug = ?1 AND is_active = 1 ORDER BY version DESC LIMIT 1",
+            )
+            .map_err(|_| GatewayError::internal("Failed to prepare latest prompt query."))?;
+        stmt.query_row(params![slug], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })
         .optional()
     }
     .map_err(|_| GatewayError::internal("Failed to query prompts table."))?;
@@ -926,6 +947,20 @@ fn load_prompt_by_spec(
         json_schema,
         default_route,
     })
+}
+
+fn load_prompt_cached(state: &AppState, spec: &str) -> Result<Arc<LoadedPrompt>, GatewayError> {
+    let trimmed = spec.trim();
+    if let Some(cached) = state.prompt_cache.get(trimmed) {
+        return Ok(cached);
+    }
+    let loaded = Arc::new(
+        state
+            .db
+            .with_conn_gw(|conn| load_prompt_by_spec(conn, trimmed))?,
+    );
+    state.prompt_cache.insert(trimmed, Arc::clone(&loaded));
+    Ok(loaded)
 }
 
 pub async fn route_admin_prompts(
@@ -1132,31 +1167,32 @@ async fn handle_create_prompt(
         let ver = if let Some(v) = explicit_version {
             v
         } else {
-            let max_v: i64 = conn
-                .query_row(
-                    "SELECT COALESCE(MAX(version), 0) FROM prompts WHERE slug = ?1",
-                    params![slug],
-                    |r| r.get(0),
-                )
+            let mut stmt = conn
+                .prepare_cached("SELECT COALESCE(MAX(version), 0) FROM prompts WHERE slug = ?1")
+                .map_err(|_| GatewayError::internal("Failed to prepare max prompt query."))?;
+            let max_v: i64 = stmt
+                .query_row(params![slug], |r| r.get(0))
                 .map_err(|_| GatewayError::internal("Failed to query max prompt version."))?;
             max_v + 1
         };
 
-        let insert_res = conn.execute(
-            "INSERT INTO prompts (
-               id, slug, version, system_template, json_schema, default_route, is_active, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                prompt_id,
-                slug,
-                ver,
-                system_template,
-                schema_text,
-                default_route,
-                if is_active { 1 } else { 0 },
-                created_at,
-            ],
-        );
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT INTO prompts (
+                   id, slug, version, system_template, json_schema, default_route, is_active, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .map_err(|_| GatewayError::internal("Failed to prepare prompt insert."))?;
+        let insert_res = stmt.execute(params![
+            prompt_id,
+            slug,
+            ver,
+            system_template,
+            schema_text,
+            default_route,
+            if is_active { 1 } else { 0 },
+            created_at,
+        ]);
         if let Err(err) = insert_res {
             let msg = err.to_string();
             if msg.contains("UNIQUE") {
@@ -1170,6 +1206,7 @@ async fn handle_create_prompt(
         }
         Ok(ver)
     })?;
+    state.prompt_cache.invalidate_slug(&slug);
 
     Ok(json_ok(
         StatusCode::CREATED,
@@ -1248,38 +1285,40 @@ async fn handle_patch_prompt(
         created_at: i64,
     }
 
-    let updated = state.db.with_conn_gw(|conn| {
-        let existing: Option<PromptRow> = conn
-            .query_row(
-                "SELECT id, slug, version, system_template, json_schema, default_route, created_at
-                 FROM prompts
-                 WHERE id = ?1
-                 LIMIT 1",
-                params![prompt_id],
-                |r| {
-                    Ok(PromptRow {
-                        id: r.get(0)?,
-                        slug: r.get(1)?,
-                        version: r.get(2)?,
-                        system_template: r.get(3)?,
-                        raw_schema: r.get(4)?,
-                        default_route: r.get(5)?,
-                        created_at: r.get(6)?,
-                    })
-                },
-            )
+    let (updated, slug_to_invalidate) = state.db.with_conn_gw(|conn| {
+        let existing: Option<PromptRow> = {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT id, slug, version, system_template, json_schema, default_route, created_at
+                     FROM prompts
+                     WHERE id = ?1
+                     LIMIT 1",
+                )
+                .map_err(|_| GatewayError::internal("Failed to prepare prompt lookup."))?;
+            stmt.query_row(params![prompt_id], |r| {
+                Ok(PromptRow {
+                    id: r.get(0)?,
+                    slug: r.get(1)?,
+                    version: r.get(2)?,
+                    system_template: r.get(3)?,
+                    raw_schema: r.get(4)?,
+                    default_route: r.get(5)?,
+                    created_at: r.get(6)?,
+                })
+            })
             .optional()
-            .map_err(|_| GatewayError::internal("Failed to query prompt."))?;
+            .map_err(|_| GatewayError::internal("Failed to query prompt."))?
+        };
 
         let Some(row) = existing else {
             return Err(GatewayError::not_found("Prompt not found."));
         };
 
-        conn.execute(
-            "UPDATE prompts SET is_active = ?1 WHERE id = ?2",
-            params![if is_active { 1 } else { 0 }, prompt_id],
-        )
-        .map_err(|_| GatewayError::internal("Failed to update prompt."))?;
+        let mut stmt = conn
+            .prepare_cached("UPDATE prompts SET is_active = ?1 WHERE id = ?2")
+            .map_err(|_| GatewayError::internal("Failed to prepare prompt update."))?;
+        stmt.execute(params![if is_active { 1 } else { 0 }, prompt_id])
+            .map_err(|_| GatewayError::internal("Failed to update prompt."))?;
 
         let parsed_schema = row
             .raw_schema
@@ -1287,18 +1326,23 @@ async fn handle_patch_prompt(
             .and_then(|s| serde_json::from_str::<Value>(s).ok())
             .filter(|v| v.is_object());
 
-        Ok(json!({
-            "id": row.id,
-            "slug": row.slug,
-            "version": row.version,
-            "prompt_ref": format!("{}@v{}", row.slug, row.version),
-            "system_template": row.system_template,
-            "json_schema": parsed_schema,
-            "default_route": row.default_route,
-            "is_active": is_active,
-            "created_at": row.created_at,
-        }))
+        let slug_copy = row.slug.clone();
+        Ok((
+            json!({
+                "id": row.id,
+                "slug": row.slug,
+                "version": row.version,
+                "prompt_ref": format!("{}@v{}", row.slug, row.version),
+                "system_template": row.system_template,
+                "json_schema": parsed_schema,
+                "default_route": row.default_route,
+                "is_active": is_active,
+                "created_at": row.created_at,
+            }),
+            slug_copy,
+        ))
     })?;
+    state.prompt_cache.invalidate_slug(&slug_to_invalidate);
 
     Ok(json_ok(StatusCode::OK, updated))
 }
@@ -1306,7 +1350,7 @@ async fn handle_patch_prompt(
 pub async fn route_v1_models(
     State(state): State<Arc<AppState>>,
     Extension(RequestId(request_id)): Extension<RequestId>,
-    Extension(auth): Extension<AuthContext>,
+    Extension(auth): Extension<Arc<AuthContext>>,
     method: Method,
 ) -> Response {
     if method != Method::GET {
@@ -1411,7 +1455,7 @@ fn validate_chat_body(raw: &Value) -> Result<(), GatewayError> {
 }
 
 fn apply_prompt_to_body(
-    body: &Value,
+    mut body: Value,
     prompt: &LoadedPrompt,
     mode_header: Option<&str>,
 ) -> Result<Value, GatewayError> {
@@ -1425,12 +1469,14 @@ fn apply_prompt_to_body(
         }
     };
 
-    let mut cloned = body.as_object().cloned().unwrap_or_default();
-    let existing_msgs = cloned
-        .get("messages")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let obj = match body.as_object_mut() {
+        Some(m) => m,
+        None => return Ok(json!({})),
+    };
+    let existing_msgs = match obj.remove("messages") {
+        Some(Value::Array(arr)) => arr,
+        _ => Vec::new(),
+    };
 
     let mut merged = Vec::with_capacity(existing_msgs.len() + 1);
     merged.push(json!({
@@ -1443,9 +1489,9 @@ fn apply_prompt_to_body(
         }
         merged.push(msg);
     }
-    cloned.insert("messages".to_string(), Value::Array(merged));
+    obj.insert("messages".to_string(), Value::Array(merged));
 
-    if !cloned.contains_key("response_format")
+    if !obj.contains_key("response_format")
         && let Some(schema) = &prompt.json_schema
     {
         let clean_name: String = prompt
@@ -1459,7 +1505,7 @@ fn apply_prompt_to_body(
                 }
             })
             .collect();
-        cloned.insert(
+        obj.insert(
             "response_format".to_string(),
             json!({
                 "type": "json_schema",
@@ -1472,7 +1518,7 @@ fn apply_prompt_to_body(
         );
     }
 
-    Ok(Value::Object(cloned))
+    Ok(body)
 }
 
 fn resolve_route_and_model(
@@ -1660,15 +1706,14 @@ fn evaluate_cacheability(headers: &HeaderMap, body: &Value, auth: &AuthContext) 
 async fn execute_chat_pipeline(
     state: Arc<AppState>,
     headers: &HeaderMap,
-    raw_body: &Value,
+    raw_body: Value,
+    raw_byte_len: usize,
     auth: &AuthContext,
     request_id: &str,
 ) -> Result<Response, GatewayError> {
     let start = Instant::now();
     let now_sec = unix_now_sec();
-    let serialized = serde_json::to_string(raw_body)
-        .map_err(|_| GatewayError::bad_request("Failed to serialize request."))?;
-    let est_tokens = estimate_input_tokens(&serialized);
+    let est_tokens = estimate_input_tokens_from_len(raw_byte_len);
 
     state
         .db
@@ -1676,11 +1721,7 @@ async fn execute_chat_pipeline(
 
     let prompt_spec = header_str(headers, "x-gw-prompt");
     let loaded_prompt = if let Some(spec) = prompt_spec {
-        Some(
-            state
-                .db
-                .with_conn_gw(|conn| load_prompt_by_spec(conn, spec))?,
-        )
+        Some(load_prompt_cached(&state, spec)?)
     } else {
         None
     };
@@ -1688,10 +1729,10 @@ async fn execute_chat_pipeline(
     let effective_body = if let Some(ref prompt) = loaded_prompt {
         apply_prompt_to_body(raw_body, prompt, header_str(headers, "x-gw-prompt-mode"))?
     } else {
-        raw_body.clone()
+        raw_body
     };
 
-    let prompt_ref = loaded_prompt.as_ref().map(|p| p.prompt_ref.clone());
+    let prompt_ref = loaded_prompt.as_ref().map(|p| p.prompt_ref.as_str());
     let prompt_default_route = loaded_prompt.as_ref().map(|p| p.default_route.as_str());
 
     let (route_mode, model_group, model_used) = resolve_route_and_model(
@@ -1702,16 +1743,12 @@ async fn execute_chat_pipeline(
         &state.config.llm_model,
     )?;
 
-    let messages_vec = effective_body
-        .get("messages")
-        .and_then(Value::as_array)
-        .cloned();
-    let canonical_input = CanonicalCacheInput {
-        tenant_scope: Some(auth.tenant_id.clone()),
-        route_mode: Some(route_mode.clone()),
-        model_group: Some(model_group),
-        prompt_ref: prompt_ref.clone(),
-        experiment_variant: Some("none".to_string()),
+    let canonical_view = CanonicalCacheInputView {
+        tenant_scope: Some(&auth.tenant_id),
+        route_mode: Some(&route_mode),
+        model_group: Some(&model_group),
+        prompt_ref,
+        experiment_variant: Some("none"),
         temperature: effective_body.get("temperature").and_then(Value::as_f64),
         max_tokens: effective_body
             .get("max_tokens")
@@ -1721,12 +1758,15 @@ async fn execute_chat_pipeline(
                     .get("max_completion_tokens")
                     .and_then(Value::as_u64)
             }),
-        response_format: effective_body.get("response_format").cloned(),
-        tools: effective_body.get("tools").cloned(),
-        tool_choice: effective_body.get("tool_choice").cloned(),
-        messages: messages_vec,
+        response_format: effective_body.get("response_format"),
+        tools: effective_body.get("tools"),
+        tool_choice: effective_body.get("tool_choice"),
+        messages: effective_body
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice),
     };
-    let cache_key = canonical_cache_key(&canonical_input)
+    let cache_key = canonical_cache_key_ref(&canonical_view)
         .map_err(|e| GatewayError::bad_request(format!("Invalid cache key input: {e}")))?;
 
     let (allow_read, allow_write) = evaluate_cacheability(headers, &effective_body, auth);
@@ -1736,22 +1776,24 @@ async fn execute_chat_pipeline(
         .unwrap_or(false);
 
     if allow_read {
-        let hit = state
-            .db
-            .with_conn_gw(|conn| lookup_exact_cache(conn, &cache_key, &auth.tenant_id, now_sec))?;
-        if let Some(cached) = hit {
+        if let Some(mem_hit) = state
+            .response_cache
+            .get(&cache_key, &auth.tenant_id, now_sec)
+        {
             let total_ms = start.elapsed().as_millis() as i64;
             let _ = state.db.with_conn_gw(|conn| {
-                write_telemetry_best_effort(
+                bump_exact_cache_hit_and_telemetry(
                     conn,
+                    &cache_key,
+                    &auth.tenant_id,
                     &TelemetryInput {
                         request_id,
                         tenant_id: &auth.tenant_id,
                         api_key_id: &auth.api_key_id,
                         route_mode: &route_mode,
                         provider: "cache",
-                        model_used: &cached.model_used,
-                        prompt_ref: prompt_ref.as_deref(),
+                        model_used: &mem_hit.model_used,
+                        prompt_ref,
                         experiment_ref: None,
                         cache_status: "HIT-L1",
                         status_code: 200,
@@ -1765,12 +1807,86 @@ async fn execute_chat_pipeline(
                 );
                 Ok(())
             });
-            return Ok(build_cache_hit_response(
-                &cached,
-                is_stream,
-                request_id,
-                total_ms,
-                prompt_ref.as_deref(),
+            return Ok(build_memory_cache_hit_response(
+                &mem_hit, is_stream, request_id, total_ms, prompt_ref,
+            ));
+        }
+
+        let hit = state.db.with_conn_gw(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| GatewayError::internal("Failed to begin cache lookup transaction."))?;
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT cache_key, tenant_id, vector_id, model_used, provider,
+                            response_json, prompt_tokens, completion_tokens, expires_at
+                     FROM exact_cache
+                     WHERE cache_key = ?1 AND tenant_id = ?2 AND expires_at > ?3
+                     LIMIT 1",
+                )
+                .map_err(|_| GatewayError::internal("Failed to prepare exact_cache query."))?;
+            let row = stmt
+                .query_row(params![cache_key, auth.tenant_id, now_sec], |r| {
+                    Ok(crate::db::CachedCompletion {
+                        cache_key: r.get(0)?,
+                        tenant_id: r.get(1)?,
+                        vector_id: r.get(2)?,
+                        model_used: r.get(3)?,
+                        provider: r.get(4)?,
+                        response_json: r.get(5)?,
+                        prompt_tokens: r.get(6)?,
+                        completion_tokens: r.get(7)?,
+                        expires_at: r.get(8)?,
+                    })
+                })
+                .optional()
+                .map_err(|_| GatewayError::internal("Failed to query exact_cache."))?;
+            drop(stmt);
+            if let Some(ref cached) = row {
+                let total_ms = start.elapsed().as_millis() as i64;
+                crate::db::bump_exact_cache_hit(&tx, &cache_key, &auth.tenant_id);
+                let _ = tx.commit();
+                let entry = Arc::new(CachedCompletionEntry {
+                    model_used: Arc::from(cached.model_used.as_str()),
+                    provider: Arc::from(cached.provider.as_str()),
+                    response_json: Bytes::from(cached.response_json.clone()),
+                    prompt_tokens: cached.prompt_tokens,
+                    completion_tokens: cached.completion_tokens,
+                    expires_at: cached.expires_at,
+                    sse_bytes: std::sync::OnceLock::new(),
+                });
+                state
+                    .response_cache
+                    .insert(&cache_key, &auth.tenant_id, Arc::clone(&entry));
+                write_telemetry_best_effort(
+                    conn,
+                    &TelemetryInput {
+                        request_id,
+                        tenant_id: &auth.tenant_id,
+                        api_key_id: &auth.api_key_id,
+                        route_mode: &route_mode,
+                        provider: "cache",
+                        model_used: &entry.model_used,
+                        prompt_ref,
+                        experiment_ref: None,
+                        cache_status: "HIT-L1",
+                        status_code: 200,
+                        error_code: None,
+                        ttft_ms: Some(total_ms),
+                        total_ms,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        created_at: now_sec,
+                    },
+                );
+                return Ok(Some((entry, total_ms)));
+            }
+            Ok(None)
+        })?;
+
+        if let Some((entry, total_ms)) = hit {
+            return Ok(build_memory_cache_hit_response(
+                &entry, is_stream, request_id, total_ms, prompt_ref,
             ));
         }
     }
@@ -1786,7 +1902,7 @@ async fn execute_chat_pipeline(
         &cache_key,
         cache_status,
         allow_write,
-        prompt_ref.as_deref(),
+        prompt_ref,
         est_tokens,
         start,
     )
@@ -1796,7 +1912,7 @@ async fn execute_chat_pipeline(
 pub async fn route_v1_chat_completions(
     State(state): State<Arc<AppState>>,
     Extension(RequestId(request_id)): Extension<RequestId>,
-    Extension(auth): Extension<AuthContext>,
+    Extension(auth): Extension<Arc<AuthContext>>,
     method: Method,
     headers: HeaderMap,
     body: Body,
@@ -1814,9 +1930,10 @@ pub async fn route_v1_chat_completions(
                 "API key does not have required 'chat' scope.",
             ));
         }
-        let raw_body = read_bounded_json(&headers, body, state.config.max_request_bytes).await?;
+        let (raw_body, raw_len) =
+            read_bounded_json_with_len(&headers, body, state.config.max_request_bytes).await?;
         validate_chat_body(&raw_body)?;
-        execute_chat_pipeline(state, &headers, &raw_body, &auth, &request_id).await
+        execute_chat_pipeline(state, &headers, raw_body, raw_len, &auth, &request_id).await
     }
     .await;
 
@@ -1957,8 +2074,16 @@ async fn run_mcp_chat_tool(
         }
     }
 
-    let res =
-        execute_chat_pipeline(state, &synthetic_headers, &effective_body, auth, request_id).await?;
+    let raw_byte_len = serde_json::to_string(&effective_body).map_or(0, |s| s.len());
+    let res = execute_chat_pipeline(
+        state,
+        &synthetic_headers,
+        effective_body,
+        raw_byte_len,
+        auth,
+        request_id,
+    )
+    .await?;
     let res_headers = res.headers().clone();
     let bytes = axum::body::to_bytes(res.into_body(), 4 * 1024 * 1024)
         .await
@@ -2027,7 +2152,7 @@ fn validate_extracted_json(
 pub async fn route_mcp(
     State(state): State<Arc<AppState>>,
     Extension(RequestId(request_id)): Extension<RequestId>,
-    Extension(auth): Extension<AuthContext>,
+    Extension(auth): Extension<Arc<AuthContext>>,
     method: Method,
     headers: HeaderMap,
     body: Body,
@@ -2101,7 +2226,7 @@ pub async fn route_mcp(
         "prompts/list" => {
             let res = state.db.with_conn_gw(|conn| {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT slug, version, default_route, json_schema
                          FROM prompts WHERE is_active = 1 ORDER BY slug ASC, version DESC",
                     )
@@ -2154,10 +2279,7 @@ pub async fn route_mcp(
                     "Invalid params: 'name' must be a non-empty string.",
                 );
             };
-            match state
-                .db
-                .with_conn_gw(|conn| load_prompt_by_spec(conn, name))
-            {
+            match load_prompt_cached(&state, name) {
                 Ok(prompt) => json_rpc_result(
                     safe_id,
                     json!({
@@ -2471,10 +2593,7 @@ async fn handle_mcp_tools_call(
                 );
             }
 
-            let loaded = match state
-                .db
-                .with_conn_gw(|conn| load_prompt_by_spec(conn, prompt_slug))
-            {
+            let loaded = match load_prompt_cached(&state, prompt_slug) {
                 Ok(p) => p,
                 Err(err)
                     if err.status == StatusCode::BAD_REQUEST
@@ -2487,7 +2606,7 @@ async fn handle_mcp_tools_call(
                         rpc_id,
                         json!({
                             "isError": true,
-                            "content": [{ "type": "text", "text": scrub_pii(&err.message) }],
+                            "content": [{ "type": "text", "text": scrub_pii_cow(&err.message).into_owned() }],
                         }),
                     );
                 }
@@ -2527,7 +2646,7 @@ async fn handle_mcp_tools_call(
                 let (valid, data, schema_error) =
                     validate_extracted_json(&raw_out, effective_schema);
                 let payload = json!({
-                    "prompt_ref": prompt_version.unwrap_or(loaded.prompt_ref),
+                    "prompt_ref": prompt_version.unwrap_or_else(|| loaded.prompt_ref.clone()),
                     "schema_valid": valid,
                     "data": data,
                     "raw": raw_out,
@@ -2555,7 +2674,7 @@ async fn handle_mcp_tools_call(
             rpc_id,
             json!({
                 "isError": true,
-                "content": [{ "type": "text", "text": scrub_pii(&err.message) }],
+                "content": [{ "type": "text", "text": scrub_pii_cow(&err.message).into_owned() }],
             }),
         ),
     }

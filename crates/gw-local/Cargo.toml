@@ -6,17 +6,19 @@ edition.workspace = true
 [dependencies]
 anyhow = "1.0"
 axum = "0.8"
+bytes = "1"
 clap = { version = "4.5", features = ["derive", "env"] }
 futures-util = "0.3"
 getrandom = "0.2"
 gw-core = { path = "../gw-core" }
 hex = "0.4"
 hmac = "0.12"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+memchr = "2.8"
+reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "rustls-tls", "stream"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sha2 = "0.10"
+sha2 = { version = "0.10", features = ["asm"] }
 tokio = { version = "1.44", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 unicode-normalization = "0.1"
 url = "2.5"

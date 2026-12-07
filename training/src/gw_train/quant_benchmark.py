@@ -12,6 +12,7 @@ and ``gw-cli model register``.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import math
 import re
@@ -23,9 +24,9 @@ from pathlib import Path
 from typing import Any
 
 from gw_train.common import (
+    PooledHttpClient,
     evaluate_predictions,
     load_jsonl,
-    safe_http_post_json,
     sha256_file,
     sha256_text,
     validate_http_post_url,
@@ -33,6 +34,7 @@ from gw_train.common import (
 
 MAX_QUANTIZATION_F1_DROP = 0.02
 MIN_SCHEMA_PASS_RATE = 0.95
+DEFAULT_MAX_TOKENS = 512
 
 VALID_MODEL_METHODS = frozenset({"qlora_sft", "bf16_lora_sft", "dpo", "grpo"})
 VALID_QUANTIZATIONS = frozenset(
@@ -260,6 +262,12 @@ def build_llama_quantize_command(
     return cmd
 
 
+def _require_pos_int(value: Any, name: str, *, min_val: int = 1) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < min_val:
+        raise ValueError(f"{name} must be an integer >= {min_val}, got {value!r}")
+    return value
+
+
 def build_llama_server_command(
     model_path: str | Path,
     *,
@@ -268,6 +276,14 @@ def build_llama_server_command(
     ctx_size: int = 4096,
     n_gpu_layers: int = 99,
     flash_attn: bool = True,
+    cache_type_k: str | None = "q8_0",
+    cache_type_v: str | None = "q8_0",
+    n_cpu_moe: int | None = None,
+    threads: int | None = None,
+    batch_size: int | None = None,
+    ubatch_size: int | None = None,
+    parallel: int | None = None,
+    mmap: bool | None = None,
     binary: str = "llama-server",
     extra_args: Sequence[str] = (),
 ) -> list[str]:
@@ -287,6 +303,24 @@ def build_llama_server_command(
     ]
     if flash_attn:
         cmd.extend(["-fa", "on"])
+    if cache_type_k is not None and str(cache_type_k).strip():
+        cmd.extend(["-ctk", str(cache_type_k).strip()])
+    if cache_type_v is not None and str(cache_type_v).strip():
+        cmd.extend(["-ctv", str(cache_type_v).strip()])
+    if n_cpu_moe is not None:
+        cmd.extend(["--n-cpu-moe", str(_require_pos_int(n_cpu_moe, "n_cpu_moe", min_val=0))])
+    if threads is not None:
+        cmd.extend(["-t", str(_require_pos_int(threads, "threads"))])
+    if batch_size is not None:
+        cmd.extend(["-b", str(_require_pos_int(batch_size, "batch_size"))])
+    if ubatch_size is not None:
+        cmd.extend(["-ub", str(_require_pos_int(ubatch_size, "ubatch_size"))])
+    if parallel is not None:
+        cmd.extend(["-np", str(_require_pos_int(parallel, "parallel"))])
+    if mmap is not None:
+        if not isinstance(mmap, bool):
+            raise ValueError(f"mmap must be a boolean or None, got {mmap!r}")
+        cmd.append("--mmap" if mmap else "--no-mmap")
     cmd.extend(str(arg) for arg in extra_args)
     return cmd
 
@@ -336,12 +370,17 @@ def _build_eval_payload(
     row: Mapping[str, Any],
     model: str,
     extra_body: Mapping[str, Any] | None = None,
+    *,
+    stream: bool = False,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
 ) -> dict[str, Any]:
+    checked_max_tokens = _require_pos_int(max_tokens, "max_tokens")
     payload: dict[str, Any] = {
         "model": model,
         "messages": [dict(m) for m in row.get("messages", [])],
         "temperature": 0.0,
-        "stream": False,
+        "max_tokens": checked_max_tokens,
+        "stream": bool(stream),
     }
     json_schema = row.get("json_schema")
     if isinstance(json_schema, Mapping):
@@ -369,8 +408,11 @@ def eval_variant_predictions(
     predictions: Sequence[Any] | Mapping[str, Any],
     *,
     latencies_ms: Sequence[float] = (),
+    tpot_ms_values: Sequence[float] = (),
     p50_ttft_ms: float | None = None,
     p95_ttft_ms: float | None = None,
+    p50_tpot_ms: float | None = None,
+    p95_tpot_ms: float | None = None,
     tokens_per_sec: float = 0.0,
     vram_mb: float | None = None,
     disk_gb: float | None = None,
@@ -379,6 +421,7 @@ def eval_variant_predictions(
     if not rows:
         raise ValueError("rows must not be empty")
     sorted_lat = sorted(_require_finite_float(v, "latencies_ms", min_val=0.0) for v in latencies_ms)
+    sorted_tpot = sorted(_require_finite_float(v, "tpot_ms_values", min_val=0.0) for v in tpot_ms_values)
     validated_tps = _require_finite_float(tokens_per_sec, "tokens_per_sec", min_val=0.0)
     validated_p50 = (
         _require_finite_float(p50_ttft_ms, "p50_ttft_ms", min_val=0.0)
@@ -390,6 +433,16 @@ def eval_variant_predictions(
         if p95_ttft_ms is not None
         else _percentile(sorted_lat, 0.95)
     )
+    validated_p50_tpot = (
+        _require_finite_float(p50_tpot_ms, "p50_tpot_ms", min_val=0.0)
+        if p50_tpot_ms is not None
+        else _percentile(sorted_tpot, 0.50)
+    )
+    validated_p95_tpot = (
+        _require_finite_float(p95_tpot_ms, "p95_tpot_ms", min_val=0.0)
+        if p95_tpot_ms is not None
+        else _percentile(sorted_tpot, 0.95)
+    )
     validated_vram = None if vram_mb is None else _require_finite_float(vram_mb, "vram_mb", min_val=0.0)
     validated_disk = None if disk_gb is None else _require_finite_float(disk_gb, "disk_gb", min_val=0.0)
 
@@ -398,10 +451,159 @@ def eval_variant_predictions(
         **scores,
         "p50_ttft_ms": round(validated_p50, 2),
         "p95_ttft_ms": round(validated_p95, 2),
+        "p50_tpot_ms": round(validated_p50_tpot, 2),
+        "p95_tpot_ms": round(validated_p95_tpot, 2),
         "tokens_per_sec": round(validated_tps, 2),
         "vram_mb": None if validated_vram is None else round(validated_vram, 1),
         "disk_gb": None if validated_disk is None else round(validated_disk, 2),
     }
+
+
+def _collect_sse_completion(
+    client: PooledHttpClient,
+    endpoint: str,
+    payload: Mapping[str, Any],
+    *,
+    api_key: str | None,
+    timeout_s: float,
+) -> tuple[dict[str, Any], float, float | None, float, int]:
+    """Stream SSE chat completion chunks and measure true TTFT, decode duration, and tokens."""
+    started = time.perf_counter()
+    first_token_at: float | None = None
+    content_parts: list[str] = []
+    tool_calls_by_idx: dict[int, dict[str, Any]] = {}
+    usage_obj: dict[str, Any] | None = None
+    timings_obj: dict[str, Any] | None = None
+    token_chunks = 0
+
+    for raw_line in client.post_sse_lines(
+        endpoint,
+        payload,
+        api_key=api_key,
+        timeout_s=timeout_s,
+    ):
+        line = raw_line.strip()
+        if not line or line.startswith(":"):
+            continue
+        if not line.startswith("data:"):
+            continue
+        data_str = line[5:].strip()
+        if data_str == "[DONE]":
+            break
+        chunk = json.loads(data_str)
+        if not isinstance(chunk, Mapping):
+            continue
+
+        if isinstance(chunk.get("usage"), Mapping):
+            usage_obj = dict(chunk["usage"])
+        if isinstance(chunk.get("timings"), Mapping):
+            timings_obj = dict(chunk["timings"])
+
+        choices = chunk.get("choices")
+        if not isinstance(choices, list) or not choices:
+            continue
+        first_choice = choices[0]
+        if not isinstance(first_choice, Mapping):
+            continue
+        delta = first_choice.get("delta")
+        if not isinstance(delta, Mapping):
+            delta = first_choice.get("message") if isinstance(first_choice.get("message"), Mapping) else None
+        if not isinstance(delta, Mapping):
+            continue
+
+        saw_token_delta = False
+        delta_content = delta.get("content")
+        if isinstance(delta_content, str) and delta_content:
+            content_parts.append(delta_content)
+            saw_token_delta = True
+        delta_reasoning = delta.get("reasoning_content")
+        if isinstance(delta_reasoning, str) and delta_reasoning:
+            saw_token_delta = True
+
+        delta_tcs = delta.get("tool_calls")
+        if isinstance(delta_tcs, list) and delta_tcs:
+            saw_token_delta = True
+            for pos, tc in enumerate(delta_tcs):
+                if not isinstance(tc, Mapping):
+                    continue
+                tc_idx = tc.get("index")
+                idx = tc_idx if isinstance(tc_idx, int) and not isinstance(tc_idx, bool) else pos
+                entry = tool_calls_by_idx.setdefault(
+                    idx,
+                    {
+                        "id": f"call_{idx}",
+                        "type": "function",
+                        "function": {"name": "", "arguments": ""},
+                    },
+                )
+                if isinstance(tc.get("id"), str) and tc["id"]:
+                    entry["id"] = tc["id"]
+                if isinstance(tc.get("type"), str) and tc["type"]:
+                    entry["type"] = tc["type"]
+                fn = tc.get("function")
+                if isinstance(fn, Mapping):
+                    if isinstance(fn.get("name"), str) and fn["name"]:
+                        entry["function"]["name"] = fn["name"]
+                    if isinstance(fn.get("arguments"), str):
+                        entry["function"]["arguments"] += fn["arguments"]
+
+        if saw_token_delta:
+            token_chunks += 1
+            if first_token_at is None:
+                first_token_at = time.perf_counter()
+
+    ended = time.perf_counter()
+    if first_token_at is None:
+        first_token_at = ended
+
+    message: dict[str, Any] = {"role": "assistant"}
+    if content_parts:
+        message["content"] = "".join(content_parts)
+    elif not tool_calls_by_idx:
+        message["content"] = ""
+    if tool_calls_by_idx:
+        message["tool_calls"] = [tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx)]
+
+    resp_obj: dict[str, Any] = {"choices": [{"index": 0, "message": message}]}
+    if usage_obj is not None:
+        resp_obj["usage"] = usage_obj
+    if timings_obj is not None:
+        resp_obj["timings"] = timings_obj
+
+    ttft_ms = max(0.0, (first_token_at - started) * 1000.0)
+    decode_ms = max(0.0, (ended - first_token_at) * 1000.0)
+    elapsed_ms = max(0.0, (ended - started) * 1000.0)
+
+    has_explicit_usage = (
+        isinstance(usage_obj, Mapping)
+        and isinstance(usage_obj.get("completion_tokens"), int)
+        and not isinstance(usage_obj.get("completion_tokens"), bool)
+    ) or (
+        isinstance(timings_obj, Mapping)
+        and isinstance(timings_obj.get("predicted_n"), int)
+        and not isinstance(timings_obj.get("predicted_n"), bool)
+    )
+    comp_tokens = (
+        _extract_completion_tokens(resp_obj)
+        if has_explicit_usage
+        else (token_chunks if token_chunks > 0 else _extract_completion_tokens(resp_obj))
+    )
+
+    tpot_ms: float | None = None
+    if comp_tokens > 1 and decode_ms > 0.0:
+        tpot_ms = decode_ms / (comp_tokens - 1)
+
+    gen_ms = decode_ms if (comp_tokens > 1 and decode_ms > 0.0) else elapsed_ms
+    if isinstance(timings_obj, Mapping):
+        raw_pred_ms = timings_obj.get("predicted_ms")
+        if (
+            not isinstance(raw_pred_ms, bool)
+            and isinstance(raw_pred_ms, (int, float))
+            and math.isfinite(float(raw_pred_ms))
+            and float(raw_pred_ms) > 0.0
+        ):
+            gen_ms = float(raw_pred_ms)
+    return resp_obj, ttft_ms, tpot_ms, gen_ms, comp_tokens
 
 
 def eval_variant_http(
@@ -414,6 +616,9 @@ def eval_variant_http(
     extra_body: Mapping[str, Any] | None = None,
     vram_mb: float | None = None,
     disk_gb: float | None = None,
+    stream: bool = False,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    concurrency: int = 1,
 ) -> dict[str, Any]:
     """Evaluate a variant via live/local OpenAI-compatible HTTP `/chat/completions`."""
     if not rows:
@@ -426,34 +631,54 @@ def eval_variant_http(
     checked_timeout = _require_finite_float(timeout_s, "timeout_s", min_val=0.0)
     if checked_timeout <= 0.0:
         raise ValueError(f"timeout_s must be > 0, got {timeout_s!r}")
+    checked_max_tokens = _require_pos_int(max_tokens, "max_tokens")
+    checked_concurrency = _require_pos_int(concurrency, "concurrency")
     validated_extra = _validate_extra_body(extra_body, source="extra_body")
 
-    predictions: list[Any] = []
-    latencies_ms: list[float] = []
-    total_tokens = 0
-    total_gen_ms = 0.0
-    http_errors = 0
+    def _run_one(
+        client: PooledHttpClient,
+        row: Mapping[str, Any],
+    ) -> tuple[dict[str, Any] | None, float, float | None, float, int, bool]:
+        payload = _build_eval_payload(
+            row,
+            model,
+            extra_body=validated_extra,
+            stream=stream,
+            max_tokens=checked_max_tokens,
+        )
+        if stream:
+            started = time.perf_counter()
+            try:
+                resp_obj, ttft_ms, tpot_ms, gen_ms, comp_tokens = _collect_sse_completion(
+                    client,
+                    endpoint,
+                    payload,
+                    api_key=api_key,
+                    timeout_s=checked_timeout,
+                )
+                return resp_obj, ttft_ms, tpot_ms, gen_ms, comp_tokens, False
+            except (RuntimeError, OSError, ValueError, json.JSONDecodeError):
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                return None, elapsed_ms, None, 0.0, 0, True
 
-    for row in rows:
-        payload = _build_eval_payload(row, model, extra_body=validated_extra)
         started = time.perf_counter()
         resp_obj: dict[str, Any] | None = None
+        had_err = False
         try:
-            resp_obj = safe_http_post_json(
+            resp_obj = client.post_json(
                 endpoint,
                 payload,
                 api_key=api_key,
                 timeout_s=checked_timeout,
             )
         except (RuntimeError, OSError, ValueError, json.JSONDecodeError):
-            http_errors += 1
+            had_err = True
 
         elapsed_ms = (time.perf_counter() - started) * 1000.0
-        latencies_ms.append(elapsed_ms)
-        predictions.append(resp_obj)
-
+        comp_tokens = 0
+        gen_ms = 0.0
         if resp_obj is not None:
-            total_tokens += _extract_completion_tokens(resp_obj)
+            comp_tokens = _extract_completion_tokens(resp_obj)
             timings = resp_obj.get("timings")
             raw_pred_ms = timings.get("predicted_ms") if isinstance(timings, Mapping) else None
             if (
@@ -462,15 +687,56 @@ def eval_variant_http(
                 and math.isfinite(float(raw_pred_ms))
                 and float(raw_pred_ms) > 0.0
             ):
-                total_gen_ms += float(raw_pred_ms)
+                gen_ms = float(raw_pred_ms)
             else:
-                total_gen_ms += elapsed_ms
+                gen_ms = elapsed_ms
+        return resp_obj, elapsed_ms, None, gen_ms, comp_tokens, had_err
 
-    tok_per_sec = (total_tokens / (total_gen_ms / 1000.0)) if total_gen_ms > 0 and total_tokens > 0 else 0.0
+    predictions: list[Any] = [None] * len(rows)
+    latencies_ms: list[float] = [0.0] * len(rows)
+    tpot_values_ms: list[float] = []
+    total_tokens = 0
+    total_decode_tokens = 0
+    total_gen_ms = 0.0
+    http_errors = 0
+
+    with PooledHttpClient(
+        timeout_s=checked_timeout,
+        max_connections=max(16, checked_concurrency * 2),
+        max_keepalive_connections=max(8, checked_concurrency),
+    ) as client:
+        if checked_concurrency == 1:
+            results = [_run_one(client, row) for row in rows]
+        else:
+            results = [None] * len(rows)  # type: ignore[list-item]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=checked_concurrency) as pool:
+                future_map = {
+                    pool.submit(_run_one, client, row): idx for idx, row in enumerate(rows)
+                }
+                for fut in concurrent.futures.as_completed(future_map):
+                    idx = future_map[fut]
+                    results[idx] = fut.result()
+
+    for idx, (resp_obj, ttft_ms, tpot_ms, gen_ms, comp_tokens, had_err) in enumerate(results):
+        predictions[idx] = resp_obj
+        latencies_ms[idx] = ttft_ms
+        if had_err:
+            http_errors += 1
+        if tpot_ms is not None:
+            tpot_values_ms.append(tpot_ms)
+        if resp_obj is not None:
+            total_tokens += comp_tokens
+            if stream and comp_tokens > 1 and tpot_ms is not None:
+                total_decode_tokens += comp_tokens - 1
+            total_gen_ms += gen_ms
+
+    tok_numerator = total_decode_tokens if (stream and total_decode_tokens > 0) else total_tokens
+    tok_per_sec = (tok_numerator / (total_gen_ms / 1000.0)) if total_gen_ms > 0 and tok_numerator > 0 else 0.0
     metrics = eval_variant_predictions(
         rows,
         predictions,
         latencies_ms=latencies_ms,
+        tpot_ms_values=tpot_values_ms,
         tokens_per_sec=tok_per_sec,
         vram_mb=vram_mb,
         disk_gb=disk_gb,
@@ -763,6 +1029,42 @@ def _build_default_targets(variants: Sequence[str] | None = None) -> list[Benchm
 
 
 def _variant_commands(spec: VariantSpec, target: BenchmarkVariantTarget) -> dict[str, list[str]]:
+    if spec.quantization == "nvfp4":
+        model_id = target.artifact_path or target.model or spec.default_base_model
+        return {
+            "nvfp4_quantize": [
+                "python3",
+                "-m",
+                "modelopt.torch.quantization",
+                "--model",
+                spec.default_base_model,
+                "--qformat",
+                "nvfp4",
+                "--output-dir",
+                f"training/artifacts/{spec.variant}",
+            ],
+            "nvfp4_sm120_serve": [
+                "env",
+                "TORCH_CUDA_ARCH_LIST=12.0",
+                "vllm",
+                "serve",
+                model_id,
+                "--quantization",
+                "modelopt_fp4",
+                "--kv-cache-dtype",
+                "fp8",
+                "--gpu-memory-utilization",
+                "0.85",
+                "--max-model-len",
+                "4096",
+                "--structured-outputs-config.backend",
+                "xgrammar",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8080",
+            ],
+        }
     if spec.quantization not in {"gguf_dynamic_2_0", "gguf_q4_k_m"}:
         return {}
     gguf_file = target.artifact_path or f"training/artifacts/{spec.variant}.gguf"
@@ -786,8 +1088,13 @@ def run_quantization_benchmark(
     limit: int | None = None,
     timeout_s: float = 60.0,
     dry_run: bool = False,
+    stream: bool = False,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    concurrency: int = 1,
 ) -> dict[str, Any]:
     """Run the Quantization Lab benchmark matrix and enforce the regression gate."""
+    checked_max_tokens = _require_pos_int(max_tokens, "max_tokens")
+    checked_concurrency = _require_pos_int(concurrency, "concurrency")
     held_out = Path(held_out_path)
     rows = load_jsonl(held_out)
     if limit is not None:
@@ -823,6 +1130,9 @@ def run_quantization_benchmark(
                 extra_body=target.extra_body,
                 vram_mb=target.vram_mb,
                 disk_gb=target.disk_gb,
+                stream=stream,
+                max_tokens=checked_max_tokens,
+                concurrency=checked_concurrency,
             )
         raw_results.append((spec, target, metrics))
 
@@ -923,6 +1233,8 @@ def run_quantization_benchmark(
             "tool_accuracy": float(metrics["tool_accuracy"]),
             "p50_ttft_ms": float(metrics["p50_ttft_ms"]),
             "p95_ttft_ms": float(metrics["p95_ttft_ms"]),
+            "p50_tpot_ms": float(metrics.get("p50_tpot_ms", 0.0)),
+            "p95_tpot_ms": float(metrics.get("p95_tpot_ms", 0.0)),
             "tokens_per_sec": float(metrics["tokens_per_sec"]),
             "errors": int(metrics["errors"]),
             "http_errors": int(metrics.get("http_errors", 0)),
@@ -1045,6 +1357,25 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--timeout-s", type=float, default=60.0)
+    parser.add_argument(
+        "--stream",
+        action="store_true",
+        help="Use SSE streaming to measure true TTFT and decode TPOT",
+    )
+    parser.add_argument(
+        "--max_tokens",
+        "--max-tokens",
+        dest="max_tokens",
+        type=int,
+        default=DEFAULT_MAX_TOKENS,
+        help=f"Maximum completion tokens per eval request (default: {DEFAULT_MAX_TOKENS})",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=1,
+        help="Bounded concurrent HTTP worker count (default: 1)",
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--out-json", default=None)
     parser.add_argument("--out-markdown", default=None)
@@ -1106,6 +1437,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         limit=args.limit,
         timeout_s=args.timeout_s,
         dry_run=args.dry_run,
+        stream=args.stream,
+        max_tokens=args.max_tokens,
+        concurrency=args.concurrency,
     )
 
     json_text = json.dumps(report, ensure_ascii=False, indent=2)

@@ -2,8 +2,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use bytes::Bytes;
 use clap::ValueEnum;
 use gw_core::scrub_pii;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -126,6 +128,7 @@ struct SingleLoadSample {
     latency_ms: f64,
 }
 
+#[cfg(test)]
 enum PlannedRequest {
     GetHealth,
     GetModels,
@@ -165,6 +168,7 @@ fn validate_config(cfg: &LoadTestConfig) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn plan_request(mode: LoadTestMode, route: &str, idx: usize) -> PlannedRequest {
     match mode {
         LoadTestMode::HealthModels => {
@@ -360,28 +364,150 @@ fn is_error_1102(status: StatusCode, body: &str) -> bool {
         || body_lower.contains("\"code\": 1102")
 }
 
-async fn execute_single_request(
+struct LoadShared {
     client: Client,
-    base_url: String,
+    health_url: String,
+    models_url: String,
+    chat_url: String,
     api_key: String,
+    auth_header: Option<HeaderValue>,
     mode: LoadTestMode,
     route: String,
-    idx: usize,
-) -> SingleLoadSample {
-    let planned = plan_request(mode, &route, idx);
-    let req = match planned {
-        PlannedRequest::GetHealth => client.get(join_url(&base_url, "/health")),
-        PlannedRequest::GetModels => client
-            .get(join_url(&base_url, "/v1/models"))
-            .bearer_auth(&api_key),
-        PlannedRequest::PostChat(payload) => client
-            .post(join_url(&base_url, "/v1/chat/completions"))
-            .bearer_auth(&api_key)
-            .json(&payload),
+    cache_only_body: Bytes,
+    mixed_cacheable_body: Bytes,
+}
+
+#[derive(Serialize)]
+struct StaticChatMessage<'a> {
+    role: &'a str,
+    content: &'a str,
+}
+
+#[derive(Serialize)]
+struct StaticChatPayload<'a> {
+    model: &'a str,
+    temperature: f64,
+    max_tokens: u32,
+    stream: bool,
+    messages: [StaticChatMessage<'a>; 1],
+}
+
+fn serialize_static_chat_body(
+    route: &str,
+    temperature: f64,
+    max_tokens: u32,
+    content: &str,
+) -> Result<Bytes> {
+    let payload = StaticChatPayload {
+        model: route,
+        temperature,
+        max_tokens,
+        stream: false,
+        messages: [StaticChatMessage {
+            role: "user",
+            content,
+        }],
+    };
+    Ok(Bytes::from(serde_json::to_vec(&payload)?))
+}
+
+fn build_mixed_varied_body(route: &str, idx: usize) -> Bytes {
+    let msg = format!("Summarize load-test probe #{idx} concisely.");
+    let payload = StaticChatPayload {
+        model: route,
+        temperature: 0.2,
+        max_tokens: 128,
+        stream: false,
+        messages: [StaticChatMessage {
+            role: "user",
+            content: &msg,
+        }],
+    };
+    Bytes::from(serde_json::to_vec(&payload).unwrap_or_default())
+}
+
+fn build_mixed_schema_body(route: &str, idx: usize) -> Bytes {
+    let payload = json!({
+        "model": route,
+        "temperature": 0,
+        "max_tokens": 256,
+        "stream": false,
+        "messages": [
+            {
+                "role": "user",
+                "content": format!("Return ok=true and item_id={idx} as JSON.")
+            }
+        ],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "load_test_extract",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "ok": { "type": "boolean" },
+                        "item_id": { "type": "integer" }
+                    },
+                    "required": ["ok", "item_id"],
+                    "additionalProperties": false
+                }
+            }
+        }
+    });
+    Bytes::from(serde_json::to_vec(&payload).unwrap_or_default())
+}
+
+async fn execute_single_request(shared: Arc<LoadShared>, idx: usize) -> SingleLoadSample {
+    let req = match shared.mode {
+        LoadTestMode::HealthModels => {
+            if idx.is_multiple_of(2) {
+                shared.client.get(&shared.health_url)
+            } else {
+                let b = shared.client.get(&shared.models_url);
+                if let Some(ref auth) = shared.auth_header {
+                    b.header(AUTHORIZATION, auth.clone())
+                } else {
+                    b.bearer_auth(&shared.api_key)
+                }
+            }
+        }
+        LoadTestMode::CacheOnly => {
+            let b = shared
+                .client
+                .post(&shared.chat_url)
+                .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                .body(shared.cache_only_body.clone());
+            if let Some(ref auth) = shared.auth_header {
+                b.header(AUTHORIZATION, auth.clone())
+            } else {
+                b.bearer_auth(&shared.api_key)
+            }
+        }
+        LoadTestMode::Mixed => {
+            let bucket = idx % 10;
+            let body = if bucket < 4 {
+                shared.mixed_cacheable_body.clone()
+            } else if bucket < 9 {
+                build_mixed_varied_body(&shared.route, idx)
+            } else {
+                build_mixed_schema_body(&shared.route, idx)
+            };
+            let b = shared
+                .client
+                .post(&shared.chat_url)
+                .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                .body(body);
+            if let Some(ref auth) = shared.auth_header {
+                b.header(AUTHORIZATION, auth.clone())
+            } else {
+                b.bearer_auth(&shared.api_key)
+            }
+        }
     };
 
     let started = Instant::now();
-    let resp = match req.send().await {
+    let mut resp = match req.send().await {
         Ok(r) => r,
         Err(_) => {
             return SingleLoadSample {
@@ -400,6 +526,25 @@ async fn execute_single_request(
             .and_then(|v| v.to_str().ok()),
     );
 
+    if status.is_success() {
+        while let Some(chunk_res) = resp.chunk().await.transpose() {
+            if chunk_res.is_err() {
+                return SingleLoadSample {
+                    kind: RequestStatusKind::TransportError,
+                    is_1102: false,
+                    cache,
+                    latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                };
+            }
+        }
+        return SingleLoadSample {
+            kind: RequestStatusKind::Ok2xx,
+            is_1102: false,
+            cache,
+            latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+        };
+    }
+
     let Ok(body) = resp.text().await else {
         return SingleLoadSample {
             kind: RequestStatusKind::TransportError,
@@ -411,9 +556,7 @@ async fn execute_single_request(
 
     let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
     let is_1102 = is_error_1102(status, &body);
-    let kind = if status.is_success() {
-        RequestStatusKind::Ok2xx
-    } else if status == StatusCode::TOO_MANY_REQUESTS {
+    let kind = if status == StatusCode::TOO_MANY_REQUESTS {
         RequestStatusKind::RateLimited429
     } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         RequestStatusKind::AuthFailure401Or403
@@ -447,19 +590,38 @@ pub async fn execute_load_test(cfg: &LoadTestConfig) -> Result<LoadTestSummary> 
     let client = Client::builder()
         .redirect(Policy::none())
         .timeout(timeout)
+        .pool_max_idle_per_host(32.max(cfg.vus))
+        .tcp_nodelay(true)
+        .http2_adaptive_window(true)
+        .http2_keep_alive_interval(Some(Duration::from_secs(15)))
         .build()
         .context("failed to build rustls HTTP client")?;
 
+    let shared = Arc::new(LoadShared {
+        client,
+        health_url: join_url(&cfg.url, "/health"),
+        models_url: join_url(&cfg.url, "/v1/models"),
+        chat_url: join_url(&cfg.url, "/v1/chat/completions"),
+        api_key: cfg.api_key.clone(),
+        auth_header: HeaderValue::from_str(&format!("Bearer {}", cfg.api_key)).ok(),
+        mode: cfg.mode,
+        route: cfg.route.clone(),
+        cache_only_body: serialize_static_chat_body(
+            &cfg.route,
+            0.0,
+            16,
+            "Deterministic cache-only load-test probe.",
+        )?,
+        mixed_cacheable_body: serialize_static_chat_body(
+            &cfg.route,
+            0.0,
+            64,
+            "Deterministic mixed load-test cacheable prompt.",
+        )?,
+    });
+
     if cfg.mode == LoadTestMode::CacheOnly {
-        let warmup = execute_single_request(
-            client.clone(),
-            cfg.url.clone(),
-            cfg.api_key.clone(),
-            LoadTestMode::CacheOnly,
-            cfg.route.clone(),
-            0,
-        )
-        .await;
+        let warmup = execute_single_request(Arc::clone(&shared), 0).await;
         if warmup.kind == RequestStatusKind::AuthFailure401Or403 {
             return Ok(LoadTestSummary {
                 url: sanitize_url_for_error(&cfg.url),
@@ -529,15 +691,11 @@ pub async fn execute_load_test(cfg: &LoadTestConfig) -> Result<LoadTestSummary> 
             .acquire_owned()
             .await
             .context("load-test semaphore closed unexpectedly")?;
-        let client = client.clone();
-        let base_url = cfg.url.clone();
-        let api_key = cfg.api_key.clone();
-        let mode = cfg.mode;
-        let route = cfg.route.clone();
+        let shared = Arc::clone(&shared);
 
         set.spawn(async move {
             let _permit = permit;
-            execute_single_request(client, base_url, api_key, mode, route, idx).await
+            execute_single_request(shared, idx).await
         });
     }
 

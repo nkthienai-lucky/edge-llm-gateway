@@ -8,6 +8,6 @@ hex = "0.4"
 regex = "1.13"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sha2 = "0.10"
+sha2 = { version = "0.10", features = ["asm"] }
 thiserror = "2.0"
 unicode-normalization = "0.1"

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import math
 import sys
@@ -23,6 +24,7 @@ from gw_train.common import (
     apply_chat_template_no_thinking,
     build_sft_config,
     extract_sft_messages,
+    filter_supported_kwargs,
     filter_training_leakage,
     load_jsonl,
     sha256_file,
@@ -35,6 +37,7 @@ MIN_GRAD_ACCUM_STEPS = 16
 DEFAULT_LORA_R = 16
 DEFAULT_LORA_ALPHA = 32
 REQUIRED_OPTIM = "paged_adamw_8bit"
+ALLOWED_OPTIMS = frozenset({"paged_adamw_8bit", "adamw_8bit", "adamw_torch_fused"})
 
 
 @dataclass(frozen=True)
@@ -106,9 +109,9 @@ def validate_rtx5060_config(cfg: QLoRALocalConfig) -> None:
     lora_dropout = _require_finite_float(cfg.lora_dropout, "lora_dropout")
     if not (0.0 <= lora_dropout < 1.0):
         raise ValueError(f"lora_dropout ({lora_dropout}) must be in [0, 1)")
-    if cfg.optim != REQUIRED_OPTIM:
+    if cfg.optim not in ALLOWED_OPTIMS:
         raise ValueError(
-            f"optim ({cfg.optim!r}) must be {REQUIRED_OPTIM!r} to keep optimizer states off 8 GB VRAM"
+            f"optim ({cfg.optim!r}) must be one of {sorted(ALLOWED_OPTIMS)} to keep optimizer states within 8 GB VRAM"
         )
     lr = _require_finite_float(cfg.learning_rate, "learning_rate")
     if lr <= 0.0:
@@ -154,6 +157,15 @@ def _run_gpu_qlora_training(
     from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
     from trl import SFTConfig, SFTTrainer
 
+    if hasattr(torch, "cuda") and torch.cuda.is_available():
+        cuda_backends = getattr(getattr(torch, "backends", None), "cuda", None)
+        matmul_backend = getattr(cuda_backends, "matmul", None)
+        if matmul_backend is not None and hasattr(matmul_backend, "allow_tf32"):
+            matmul_backend.allow_tf32 = True
+        cudnn_backend = getattr(getattr(torch, "backends", None), "cudnn", None)
+        if cudnn_backend is not None and hasattr(cudnn_backend, "allow_tf32"):
+            cudnn_backend.allow_tf32 = True
+
     bnb_config = BitsAndBytesConfig(
         load_in_4bit=True,
         bnb_4bit_quant_type="nf4",
@@ -165,15 +177,28 @@ def _run_gpu_qlora_training(
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
+    model_extra_kwargs = filter_supported_kwargs(
+        AutoModelForCausalLM.from_pretrained,
+        {"attn_implementation": "sdpa"},
+    )
     model = AutoModelForCausalLM.from_pretrained(
         cfg.model_name,
         quantization_config=bnb_config,
         device_map="auto",
         torch_dtype=torch.bfloat16,
         trust_remote_code=False,
+        **model_extra_kwargs,
     )
     model.config.use_cache = False
-    model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
+    kbit_extra_kwargs = filter_supported_kwargs(
+        prepare_model_for_kbit_training,
+        {"gradient_checkpointing_kwargs": {"use_reentrant": False}},
+    )
+    model = prepare_model_for_kbit_training(
+        model,
+        use_gradient_checkpointing=True,
+        **kbit_extra_kwargs,
+    )
 
     lora_config = LoraConfig(
         r=cfg.lora_r,
@@ -210,9 +235,21 @@ def _run_gpu_qlora_training(
         )
     dataset = Dataset.from_list(formatted_rows)
 
+    optional_sft_kwargs: dict[str, Any] = {
+        "tf32": True,
+        "packing": True,
+        "gradient_checkpointing_kwargs": {"use_reentrant": False},
+        "dataloader_num_workers": 2,
+        "dataloader_pin_memory": True,
+        "dataloader_persistent_workers": True,
+    }
+    if importlib.util.find_spec("liger_kernel") is not None:
+        optional_sft_kwargs["use_liger_kernel"] = True
+
     training_args = build_sft_config(
         SFTConfig,
         max_seq_length=cfg.max_seq_length,
+        optional_kwargs=optional_sft_kwargs,
         output_dir=cfg.output_dir,
         per_device_train_batch_size=cfg.per_device_train_batch_size,
         gradient_accumulation_steps=cfg.gradient_accumulation_steps,

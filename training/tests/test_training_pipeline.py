@@ -262,6 +262,10 @@ class QLoRALocalTests(unittest.TestCase):
             validate_rtx5060_config(QLoRALocalConfig(lora_r=32))
         with self.assertRaises(ValueError):
             validate_rtx5060_config(QLoRALocalConfig(optim="adamw_torch"))
+        # Allowed RTX 5060 optimizers (keeping paged_adamw_8bit default)
+        self.assertEqual(QLoRALocalConfig().optim, "paged_adamw_8bit")
+        for ok_optim in ("paged_adamw_8bit", "adamw_8bit", "adamw_torch_fused"):
+            validate_rtx5060_config(QLoRALocalConfig(optim=ok_optim))
 
     def test_dry_run_strips_held_out_and_passes_on_dev_fixture(self) -> None:
         dev_rows = load_jsonl(DEV_JSONL)
@@ -1341,6 +1345,10 @@ class Wave1PipelineTests(unittest.TestCase):
                 modal_capture["pip_pkgs"].extend(pkgs)
                 return self
 
+            def env(self, env_vars: dict[str, str]) -> "FakeImage":
+                modal_capture["env"] = dict(env_vars)
+                return self
+
         class FakeRemoteFn:
             def __init__(self, fn: Any) -> None:
                 self.fn = fn
@@ -1415,6 +1423,17 @@ class Wave1PipelineTests(unittest.TestCase):
             self.assertIn("huggingface_hub>=0.28.0", modal_capture["pip_pkgs"])
             self.assertIn("peft>=0.15.0", modal_capture["pip_pkgs"])
             self.assertIn("trl>=0.15.0", modal_capture["pip_pkgs"])
+            self.assertIn("bitsandbytes>=0.45.3", modal_capture["pip_pkgs"])
+            self.assertIn("liger-kernel>=0.5.0", modal_capture["pip_pkgs"])
+            self.assertIn("flash-linear-attention>=0.1.0", modal_capture["pip_pkgs"])
+            self.assertIn("causal-conv1d>=1.4.0", modal_capture["pip_pkgs"])
+            self.assertEqual(
+                modal_capture["env"],
+                {
+                    "TORCHINDUCTOR_CACHE_DIR": "/root/.cache/huggingface/torchinductor_cache",
+                    "TORCHINDUCTOR_FX_GRAPH_CACHE": "1",
+                },
+            )
             self.assertEqual(modal_capture["secrets"], [{"secret_name": "gw-hf-token"}])
 
             orig_train = reloaded._train_bf16_sft_and_dpo_remote
@@ -2951,6 +2970,365 @@ class Wave1PipelineTests(unittest.TestCase):
                             sys.modules[k] = old
         finally:
             sys.modules.pop("train_mistral_byo_lora_hardening", None)
+
+    def test_wave3_training_signature_guards_liger_sdpa_dpo_and_pooled_concurrency(self) -> None:
+        from unittest.mock import patch
+
+        from gw_train.common import PooledHttpClient
+
+        captured: dict[str, Any] = {
+            "qlora_model_kw": [],
+            "qlora_kbit_kw": [],
+            "qlora_sft_kw": [],
+            "modal_model_kw": [],
+            "modal_sft_kw": [],
+            "modal_dpo_kw": [],
+        }
+
+        class FakeCuda:
+            @staticmethod
+            def is_available() -> bool:
+                return True
+
+            @staticmethod
+            def empty_cache() -> None:
+                return None
+
+        fake_matmul = types.SimpleNamespace(allow_tf32=False)
+        fake_cudnn = types.SimpleNamespace(allow_tf32=False)
+        fake_torch = types.ModuleType("torch")
+        fake_torch.bfloat16 = "bf16"  # type: ignore[attr-defined]
+        fake_torch.float16 = "fp16"  # type: ignore[attr-defined]
+        fake_torch.cuda = FakeCuda  # type: ignore[attr-defined]
+        fake_torch.backends = types.SimpleNamespace(  # type: ignore[attr-defined]
+            cuda=types.SimpleNamespace(matmul=fake_matmul),
+            cudnn=fake_cudnn,
+        )
+
+        fake_datasets = types.ModuleType("datasets")
+        fake_datasets.Dataset = types.SimpleNamespace(from_list=lambda x: x)  # type: ignore[attr-defined]
+
+        class FakeModel:
+            def __init__(self) -> None:
+                self.config = types.SimpleNamespace(use_cache=True)
+                self.peft_config = {"default": object(), "sft_ref": object()}
+
+            def save_pretrained(self, out_dir: str) -> None:
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+                (Path(out_dir) / "adapter_config.json").write_text("{}", encoding="utf-8")
+                (Path(out_dir) / "adapter_model.safetensors").write_bytes(b"ok")
+
+            def load_adapter(self, *a: Any, **kw: Any) -> None:
+                return None
+
+            def set_adapter(self, *a: Any, **kw: Any) -> None:
+                return None
+
+            def delete_adapter(self, *a: Any, **kw: Any) -> None:
+                return None
+
+        def fake_prepare_kbit(model: Any, *, use_gradient_checkpointing: bool = True, **kw: Any) -> Any:
+            captured["qlora_kbit_kw"].append(kw)
+            return model
+
+        fake_peft = types.ModuleType("peft")
+        fake_peft.LoraConfig = lambda **kw: kw  # type: ignore[attr-defined]
+        fake_peft.PeftModel = types.SimpleNamespace(from_pretrained=lambda *a, **kw: FakeModel())  # type: ignore[attr-defined]
+        fake_peft.prepare_model_for_kbit_training = fake_prepare_kbit  # type: ignore[attr-defined]
+
+        class FakeTok:
+            pad_token = None
+            eos_token = "</s>"
+
+            @staticmethod
+            def from_pretrained(*a: Any, **kw: Any) -> "FakeTok":
+                return FakeTok()
+
+            def apply_chat_template(self, msgs: Any, **kw: Any) -> str:
+                return json.dumps(msgs)
+
+            def save_pretrained(self, out_dir: str) -> None:
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+
+        class FakeAutoModel:
+            @staticmethod
+            def from_pretrained(*a: Any, **kw: Any) -> FakeModel:
+                captured["modal_model_kw"].append(kw)
+                captured["qlora_model_kw"].append(kw)
+                return FakeModel()
+
+        fake_transformers = types.ModuleType("transformers")
+        fake_transformers.AutoTokenizer = FakeTok  # type: ignore[attr-defined]
+        fake_transformers.AutoModelForCausalLM = FakeAutoModel  # type: ignore[attr-defined]
+        fake_transformers.BitsAndBytesConfig = lambda **kw: kw  # type: ignore[attr-defined]
+
+        class FakeSFTConfig:
+            def __init__(self, *, max_length: int, **kw: Any) -> None:
+                captured["qlora_sft_kw"].append({"max_length": max_length, **kw})
+                captured["modal_sft_kw"].append({"max_length": max_length, **kw})
+
+        class FakeDPOConfig:
+            def __init__(self, **kw: Any) -> None:
+                captured["modal_dpo_kw"].append(kw)
+
+        class FakeTrainer:
+            def __init__(self, *, model: Any, **kw: Any) -> None:
+                self.model = model
+
+            def train(self) -> None:
+                return None
+
+        fake_trl = types.ModuleType("trl")
+        fake_trl.SFTConfig = FakeSFTConfig  # type: ignore[attr-defined]
+        fake_trl.SFTTrainer = FakeTrainer  # type: ignore[attr-defined]
+        fake_trl.DPOConfig = FakeDPOConfig  # type: ignore[attr-defined]
+        fake_trl.DPOTrainer = FakeTrainer  # type: ignore[attr-defined]
+
+        mock_mods = {
+            "torch": fake_torch,
+            "datasets": fake_datasets,
+            "peft": fake_peft,
+            "transformers": fake_transformers,
+            "trl": fake_trl,
+        }
+        prev = {k: sys.modules.get(k) for k in mock_mods}
+        sys.modules.update(mock_mods)
+        orig_path_cls = modal_mod.Path
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                sft_row = {"messages": [{"role": "user", "content": "u"}, {"role": "assistant", "content": "{}"}]}
+                dpo_row = {
+                    "prompt": [{"role": "user", "content": "u"}],
+                    "chosen": [{"role": "assistant", "content": "{}"}],
+                    "rejected": [{"role": "assistant", "content": "bad"}],
+                }
+                modal_mod.Path = lambda p: (tmp_path / p.lstrip("/")) if str(p).startswith("/artifacts") else orig_path_cls(p)  # type: ignore[assignment]
+
+                # 1. With liger_kernel present: use_liger_kernel=True and 4B Modal SFT skips gradient_checkpointing
+                with patch("importlib.util.find_spec", side_effect=lambda name: object() if name == "liger_kernel" else None):
+                    _run_gpu_qlora_training(
+                        QLoRALocalConfig(output_dir=str(tmp_path / "qlora_liger"), optim="adamw_8bit"),
+                        [sft_row],
+                    )
+                    self.assertTrue(fake_matmul.allow_tf32)
+                    self.assertTrue(fake_cudnn.allow_tf32)
+                    self.assertEqual(captured["qlora_model_kw"][-1]["attn_implementation"], "sdpa")
+                    self.assertEqual(
+                        captured["qlora_kbit_kw"][-1]["gradient_checkpointing_kwargs"],
+                        {"use_reentrant": False},
+                    )
+                    q_sft = captured["qlora_sft_kw"][-1]
+                    self.assertTrue(q_sft["tf32"])
+                    self.assertTrue(q_sft["packing"])
+                    self.assertTrue(q_sft["use_liger_kernel"])
+                    self.assertEqual(q_sft["optim"], "adamw_8bit")
+                    self.assertEqual(q_sft["dataloader_num_workers"], 2)
+                    self.assertTrue(q_sft["dataloader_pin_memory"])
+                    self.assertTrue(q_sft["dataloader_persistent_workers"])
+                    self.assertEqual(q_sft["gradient_checkpointing_kwargs"], {"use_reentrant": False})
+
+                    _train_bf16_sft_and_dpo_remote(
+                        {
+                            "track": "track_b",
+                            "base_model": "Qwen/Qwen3.5-4B",
+                            "output_name": "run-4b-liger",
+                            "lora_r": 16,
+                            "lora_alpha": 32,
+                            "dpo_beta": 0.1,
+                            "learning_rate": 5e-5,
+                            "max_seq_length": 2048,
+                            "num_sft_epochs": 1,
+                            "num_dpo_epochs": 1,
+                        },
+                        [sft_row],
+                        [dpo_row],
+                    )
+                    m_sft_4b = captured["modal_sft_kw"][-1]
+                    self.assertFalse(m_sft_4b["gradient_checkpointing"])
+                    self.assertTrue(m_sft_4b["use_liger_kernel"])
+                    self.assertTrue(m_sft_4b["packing"])
+                    self.assertEqual(m_sft_4b["optim"], "adamw_torch_fused")
+                    m_dpo_4b = captured["modal_dpo_kw"][-1]
+                    self.assertTrue(m_dpo_4b["precompute_ref_log_probs"])
+                    self.assertTrue(m_dpo_4b["use_liger_kernel"])
+                    self.assertEqual(m_dpo_4b["optim"], "adamw_torch_fused")
+                    self.assertEqual(m_dpo_4b["dataloader_num_workers"], 2)
+                    self.assertTrue(m_dpo_4b["dataloader_pin_memory"])
+
+                    # 9B keeps gradient_checkpointing=True even when Liger is active
+                    _train_bf16_sft_and_dpo_remote(
+                        {
+                            "track": "track_b",
+                            "base_model": "Qwen/Qwen3.5-9B",
+                            "output_name": "run-9b-liger",
+                            "lora_r": 16,
+                            "lora_alpha": 32,
+                            "dpo_beta": 0.1,
+                            "learning_rate": 5e-5,
+                            "max_seq_length": 1536,
+                            "num_sft_epochs": 1,
+                            "num_dpo_epochs": 1,
+                            "no_dpo": True,
+                        },
+                        [sft_row],
+                        [],
+                    )
+                    m_sft_9b = captured["modal_sft_kw"][-1]
+                    self.assertTrue(m_sft_9b["gradient_checkpointing"])
+                    self.assertEqual(m_sft_9b["gradient_checkpointing_kwargs"], {"use_reentrant": False})
+
+                # 2. Strict stubs without **kwargs never receive unsupported parameters
+                class StrictSFTConfig:
+                    def __init__(
+                        self,
+                        *,
+                        max_length: int,
+                        output_dir: str,
+                        per_device_train_batch_size: int,
+                        gradient_accumulation_steps: int,
+                        learning_rate: float,
+                        num_train_epochs: int,
+                        optim: str,
+                        bf16: bool,
+                        gradient_checkpointing: bool,
+                        logging_steps: int,
+                        save_strategy: str,
+                        report_to: str,
+                    ) -> None:
+                        self.output_dir = output_dir
+
+                class StrictAutoModel:
+                    @staticmethod
+                    def from_pretrained(
+                        model_name: str,
+                        *,
+                        quantization_config: Any,
+                        device_map: str,
+                        torch_dtype: Any,
+                        trust_remote_code: bool,
+                    ) -> FakeModel:
+                        return FakeModel()
+
+                fake_trl.SFTConfig = StrictSFTConfig  # type: ignore[attr-defined]
+                fake_transformers.AutoModelForCausalLM = StrictAutoModel  # type: ignore[attr-defined]
+                fake_peft.prepare_model_for_kbit_training = lambda model, *, use_gradient_checkpointing=True: model  # type: ignore[attr-defined]
+                _run_gpu_qlora_training(
+                    QLoRALocalConfig(output_dir=str(tmp_path / "qlora_strict")),
+                    [sft_row],
+                )
+
+                # 3. Kaggle script passes packing, sdpa, gradient_checkpointing_kwargs, dataloader flags
+                kaggle_path = REPO_ROOT / "training" / "kaggle" / "train_mistral_byo_lora.py"
+                kspec = importlib.util.spec_from_file_location("train_mistral_wave3", kaggle_path)
+                assert kspec is not None and kspec.loader is not None
+                kmod = importlib.util.module_from_spec(kspec)
+                sys.modules["train_mistral_wave3"] = kmod
+                try:
+                    kspec.loader.exec_module(kmod)
+                    k_captured: dict[str, Any] = {}
+
+                    class KModel(FakeModel):
+                        def save_pretrained(self, out_dir: str) -> None:
+                            root = Path(out_dir)
+                            root.mkdir(parents=True, exist_ok=True)
+                            (root / "adapter_config.json").write_text('{"r":16,"lora_alpha":32}', encoding="utf-8")
+                            shape = [4, 2]
+                            byte_len = 4 * 2 * 2
+                            hdr = json.dumps({"w": {"dtype": "F16", "shape": shape, "data_offsets": [0, byte_len]}}, separators=(",", ":")).encode("utf-8")
+                            (root / "adapter_model.safetensors").write_bytes(struct.pack("<Q", len(hdr)) + hdr + b"\x00" * byte_len)
+
+                    fake_transformers.AutoModelForCausalLM = types.SimpleNamespace(  # type: ignore[attr-defined]
+                        from_pretrained=lambda *a, **kw: k_captured.setdefault("model_kw", kw) and KModel()
+                    )
+                    fake_peft.prepare_model_for_kbit_training = lambda m, **kw: k_captured.setdefault("kbit_kw", kw) and m  # type: ignore[attr-defined]
+                    fake_trl.SFTConfig = lambda **kw: k_captured.setdefault("sft_kw", kw) or kw  # type: ignore[attr-defined]
+                    fake_trl.SFTTrainer = lambda *, model, **kw: types.SimpleNamespace(model=model, train=lambda: None)  # type: ignore[attr-defined]
+                    kmod._run_kaggle_qlora_training(
+                        kmod.KaggleByoLoraConfig(output_dir=str(tmp_path / "k_wave3")),
+                        [{"messages": [{"role": "user", "content": "u"}, {"role": "assistant", "content": "{}"}]}],
+                    )
+                    self.assertEqual(k_captured["model_kw"]["attn_implementation"], "sdpa")
+                    self.assertEqual(k_captured["kbit_kw"]["gradient_checkpointing_kwargs"], {"use_reentrant": False})
+                    self.assertTrue(k_captured["sft_kw"]["packing"])
+                    self.assertEqual(k_captured["sft_kw"]["gradient_checkpointing_kwargs"], {"use_reentrant": False})
+                    self.assertEqual(k_captured["sft_kw"]["dataloader_num_workers"], 2)
+                    self.assertTrue(k_captured["sft_kw"]["dataloader_pin_memory"])
+                finally:
+                    sys.modules.pop("train_mistral_wave3", None)
+        finally:
+            modal_mod.Path = orig_path_cls
+            for k, old in prev.items():
+                if old is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = old
+
+        # 4. Concurrent synth_teacher + HTTP/1.1 connection pooling preserves deterministic order
+        seen_ports: set[int] = set()
+        port_lock = threading.Lock()
+
+        class PoolTeacherHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                with port_lock:
+                    seen_ports.add(self.client_address[1])
+                user_text = next((m["content"] for m in req.get("messages", []) if m.get("role") == "user"), "")
+                reply_obj = {"ok": True, "echo": user_text[:20]}
+                payload = json.dumps(
+                    {"choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps(reply_obj, ensure_ascii=False)}}]},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        pool_srv = ThreadingHTTPServer(("127.0.0.1", 0), PoolTeacherHandler)
+        threading.Thread(target=pool_srv.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{pool_srv.server_port}/v1/chat/completions"
+            with PooledHttpClient(timeout_s=10.0) as client:
+                for _ in range(4):
+                    r = client.post_json(url, {"messages": [{"role": "user", "content": "ping"}]})
+                    self.assertIn("choices", r)
+            self.assertEqual(len(seen_ports), 1)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                seeds = [
+                    {
+                        "id": f"conc-{i}",
+                        "task_type": "json_extract",
+                        "messages": [{"role": "user", "content": f"Prompt unique item #{i} for concurrency"}],
+                        "json_schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]},
+                        "should_abstain": False,
+                    }
+                    for i in range(6)
+                ]
+                seeds_file = tmp_path / "conc_seeds.jsonl"
+                write_jsonl(seeds_file, seeds)
+                res_conc = synthesize_datasets(
+                    held_out_path=HELD_OUT_JSONL,
+                    out_dir=tmp_path / "conc_out",
+                    seeds_path=seeds_file,
+                    teacher_url=f"http://127.0.0.1:{pool_srv.server_port}/v1",
+                    concurrency=3,
+                    dry_run=False,
+                )
+                self.assertEqual(res_conc["sft_count"], 6)
+                sft_loaded = load_jsonl(res_conc["sft_path"])
+                self.assertEqual([r["id"] for r in sft_loaded], [f"conc-{i}" for i in range(6)])
+        finally:
+            pool_srv.shutdown()
+            pool_srv.server_close()
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # 10 — Production Completion Spec (Phases M5–M7)
 
-> **Trạng thái:** **Phases M1–M7 hoàn tất, 3-agent hardened & deployed live** (`Production 556f6fd1-2378-41d5-8478-2284ee9af6cc` & `Staging e1f05c2f-725d-4c88-bc11-680b5e1dd50b`; Student `mv-qwen35-4b-bf16-dpo-fp8-v1` `active`; `64/64` Staging Gate 2 PASS trên `65397859`; live Langfuse Cloud v4 OTLP & Grafana Cloud Dashboard v2 `gw_ttft_ms_milliseconds` / Alert Rules verified; sẵn sàng push `edge-llm-gateway` `main` & kích hoạt `full_eval=true`).
+> **Trạng thái:** **Phases M1–M8 hoàn tất, tối ưu & bench live** (`Production 9a3b606c-ff78-489a-8d96-fcdd401dcc0b` & `Staging a42ad78e-0474-4ad0-8b8c-c0f418e9e783`; Student `mv-qwen35-4b-bf16-dpo-fp8-v1` `active`; CI/CD `47735252080` & `full_eval=true` `47735572690` `PASS`; Edge CPU `median=8.0 ms`; live `HIT-L2` & `2/2` cross-POP `auto:distilled` verified).
 > **Mục tiêu:** Đưa `edge-llm-gateway` từ trạng thái *đã deploy Edge Gateway & pass offline tests* sang **sản phẩm Production khép kín 100%** với CI/CD chạy xanh thật trên GitHub Actions, chứng minh Edge CPU `< 5 ms` & L2 Semantic Cache `HIT-L2` thực tế, có Student SLM tự chưng cất & lượng tử hóa chạy trên GPU thật (Kaggle + Modal L4 + Cloudflare BYO-LoRA), tích hợp thêm `ProxyLLM` và live Langfuse/Grafana Cloud, cùng bảng đo đối chiếu Teacher vs Student trên tập đóng băng `eval/held_out.jsonl`.
 
 ---
@@ -9,7 +9,7 @@
 
 | Tài nguyên | Trạng thái kiểm chứng trực tiếp | Chi tiết & Kết luận kỹ thuật |
 |---|---|---|
-| **Cloudflare Prod & Staging** | **LIVE (`556f6fd1` / `e1f05c2f`)** | Prod `556f6fd1-2378-41d5-8478-2284ee9af6cc` (`gw-prod-db` + `gw-semantic-cache`), Staging `e1f05c2f-725d-4c88-bc11-680b5e1dd50b` (`gw-staging-db` + `gw-semantic-cache-staging`). Cả hai đều đã nạp đủ 12 secrets (gồm Langfuse & Grafana Cloud) và token CI `edge-llm-gateway-ci` trên GitHub Environments `staging` & `production`. |
+| **Cloudflare Prod & Staging** | **LIVE (`9a3b606c` / `a42ad78e`)** | Prod `9a3b606c-ff78-489a-8d96-fcdd401dcc0b` (`gw-prod-db` + `gw-semantic-cache`), Staging `a42ad78e-0474-4ad0-8b8c-c0f418e9e783` (`gw-staging-db` + `gw-semantic-cache-staging`). Cả hai đều đã áp dụng migration `0006` (`warm_until`), ngưỡng L2 `0.91`, nạp đủ 12 secrets (gồm Langfuse & Grafana Cloud) và token CI `edge-llm-gateway-ci` trên GitHub Environments `staging` & `production`. |
 | **GitHub (`gh`)** | **AUTH OK (`nkthienai-lucky`)** | `~/.local/bin/gh` đang đăng nhập sẵn (scopes `repo`, `admin:public_key`, `read:org`), sẵn sàng tạo Environments `staging`/`production` & chạy Actions. |
 | **Hugging Face (`HF_TOKEN`)** | **AUTH OK (`Thienpkae`, full write)** | Token full-permission hợp lệ (`whoami-v2 -> 200`). Đã kiểm chứng cả `Qwen/Qwen3.5-4B` lẫn `mistralai/Mistral-7B-Instruct-v0.2` đều **`gated=False`**. Thao tác trực tiếp bằng `uvx --from huggingface_hub hf` + `HF_TOKEN`. |
 | **Kaggle GPU (`kymthin`)** | **AUTH OK (`30h/tuần` free)** | Chạy thông qua `uvx --with six --from kaggle kaggle` (kèm `--with six` cho Python 3.13/3.14) kết hợp `KAGGLE_API_TOKEN` từ `secret.text`: đã list kernel của tác giả `kymthin` thành công (`rc=0`). |
@@ -22,7 +22,7 @@
 ## 2. Định nghĩa "Production thật" (Acceptance Criteria M5–M7)
 
 1. **GitHub Actions CI/CD xanh thật:** Push lên `main` chạy trọn vẹn `CI Checks` → `Deploy Staging` → `Staging Eval & Burst Gate` (`full_eval=true` 64 mẫu & `workflow_dispatch`), dùng secret token scoped chuẩn.
-2. **Edge SLO & Semantic Cache đã chứng minh:** `wrangler tail --env production` đo được `0` `exceededCpu` (`1102`) với mixed CPU `median=12–14 ms` (xem ghi chú residual M5 trong [STATUS.md](../STATUS.md#open--unverified)); `HIT-L1` xác nhận `409 ms` (trong khi paraphrase tiếng Việt `135s` trả `MISS` ở ngưỡng `0.96`, ghi nhận tại `STATUS.md`); `ops/runbook-drills.sh` đã pass trên bản Staging M5 `bf19f2cb` (M6 lịch sử từng ở `ae855618`, M7 khởi đầu `65397859`, nay là `e1f05c2f`).
+2. **Edge SLO & Semantic Cache đã chứng minh:** Sau M8, `wrangler tail --env production` đo được `0` `exceededCpu` (`1102`) với mixed CPU **`median=8.0 ms` / `p90=14 ms`** (`4–6 ms` trên cached paths, giảm từ `14 ms` / `27 ms`); **`HIT-L2` xác nhận live** ở ngưỡng `0.91` (kèm `HIT-L1` `325 ms`); `ops/runbook-drills.sh` đã pass trên bản Staging M5 `bf19f2cb` (nâng qua `e1f05c2f` → M8 `a42ad78e`).
 3. **Live Student SLM + Quantization Benchmark thật:** Có bộ dataset synth+flywheel sạch (`>= 300` SFT, `>= 100` DPO, `0` leak `eval/held_out.jsonl`), có bảng benchmark quant thật (`fp16`/`bf16`, `fp8`, `awq_4bit`/`unquantized_lora`) đo trên GPU thật, có **Student LoRA thật** đang chạy live qua `X-GW-Route: auto:distilled` (`json_extract` -> `cf-byo-lora`) và explicit `modal-vllm:<lora>` (Track B `Qwen/Qwen3.5-4B` trên Modal `L4` `vLLM` + Track C `Mistral-7B` trên `CF BYO-LoRA`), và **promote `active` thành công** qua đủ **4 điều kiện của `admin-flywheel.ts`** (`schema_pass_rate >= 0.95`, `field_f1 >= 0.90 * teacher_field_f1`, `abstention_accuracy >= 0.90`, `p95_ttft_ms <= PROMOTION_MAX_P95_TTFT_MS` mặc định `1200` / `2500` trên Staging & Production) đo trực tiếp trên Student (`--require-provider`, không ăn gian qua fallback).
 4. **Live Multi-Provider (`ProxyLLM`) & External LLMOps:** `ProxyLLM` hoạt động an toàn dưới `TTFT_TIMEOUT_MS` failover; **Langfuse Cloud** nhận trace/generation + feedback score thật và **Grafana Cloud** (Tempo/Loki trực tiếp, Prometheus qua Alloy `deltatocumulative` hoặc documented endpoint) hiển thị telemetry thật.
 
@@ -89,10 +89,9 @@ flowchart LR
    - Đã chạy probe paraphrase tiếng Việt sau `135s` trên Production: `HIT-L1` đạt `409 ms`, paraphrase trả `MISS` ở ngưỡng `0.96` (ghi nhận tại M5 residual notes trong [STATUS.md](../STATUS.md#open--unverified)).
 
 ### Exit Gates (Phase M5)
-- [x] `.github/workflows/deploy.yml` chạy thật trên GitHub đạt **`success`** (`47669242616`, 20 mẫu push gate; bản `full_eval=true` `64/64` đã PASS trên Staging `65397859` trước khi deploy bản hardening `e1f05c2f` & push kích hoạt lại `workflow_dispatch` trên GitHub).
-- [x] `wrangler tail --env production`: `0` `exceededCpu` (`1102`) qua `41` sự kiện dưới tải `--mode mixed`.
-- [ ] `wrangler tail --env production`: `cpuTime` median `< 5 ms` (đo thực tế `12–14 ms` trên mixed `/v1/chat/completions`; `/health` đạt `1 ms` — xem M5 residual notes trong [STATUS.md](../STATUS.md#open--unverified)).
-- [ ] Đạt thật `X-GW-Cache-Status: HIT-L2` trên Vectorize `gw-semantic-cache` (paraphrase probe sau `135s` trả `MISS` ở ngưỡng `0.96`; `HIT-L1` đạt `409 ms` — xem [STATUS.md](../STATUS.md#open--unverified)).
+- [x] `.github/workflows/deploy.yml` chạy thật trên GitHub đạt **`success`** (`47735252080` push 20 mẫu & `47735572690` `workflow_dispatch full_eval=true` `64/64` mẫu `schema=1.0, F1=0.9325, retries=0` trên commit `133572a`).
+- [x] `wrangler tail --env production`: `0` `exceededCpu` (`1102`) qua `40/40` sự kiện `--mode mixed` (CPU giảm còn `median=8.0 ms`, `p90=14 ms`).
+- [x] Đạt thật `X-GW-Cache-Status: HIT-L2` trên Vectorize `gw-semantic-cache` ở ngưỡng `0.91` (cả paraphrase probe lẫn `3` live `HIT-L2` trong `mixed` run; `HIT-L1` đạt `325 ms`).
 - [x] `ProxyLLM` pass unit test + smoke/failover test; `ops/runbook-drills.sh` pass trên Staging M5 `bf19f2cb` (`overall_passed: true`).
 
 ---

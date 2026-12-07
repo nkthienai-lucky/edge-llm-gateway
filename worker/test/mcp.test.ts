@@ -369,6 +369,7 @@ describe("Task 5: Stateless MCP Streamable HTTP Endpoint (POST /mcp)", () => {
       "gateway_extract_json",
       "gateway_provider_status",
       "gateway_eval_prompt",
+      "gateway_decide",
     ]);
 
     // prompts/list
@@ -789,7 +790,7 @@ describe("Task 5: Stateless MCP Streamable HTTP Endpoint (POST /mcp)", () => {
       ewma_ttft_ms: 180,
       daily_requests: 12,
     });
-    expect(statusBody.result.structuredContent.providers).toHaveLength(12);
+    expect(statusBody.result.structuredContent.providers).toHaveLength(13);
     expect(
       statusBody.result.structuredContent.providers.some(
         (p) => p.provider === "proxyllm",

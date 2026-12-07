@@ -38,6 +38,7 @@ const VALID_PROMPT_ROUTES = new Set<RouteMode>([
   "auto:smart",
   "auto:quota",
   "auto:distilled",
+  "auto:decision",
   "explicit",
 ]);
 

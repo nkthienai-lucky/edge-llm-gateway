@@ -16,13 +16,15 @@ import {
 } from "./auth";
 import { invalidateL0Cache } from "./cache";
 import {
+  handleChatCompletions,
   handleAdminLogs,
   handleAdminOverview,
-  handleChatCompletions,
   handleListModels,
 } from "./chat";
+import { handleDecisions } from "./decisions";
 import { handleEmbeddings } from "./embeddings";
 import { GatewayError, errorResponse, parseJsonBodyWithLength } from "./errors";
+import { handleLiveToken } from "./live";
 import { handleMcpRequest } from "./mcp";
 import { getUtcDayIso } from "./utils";
 import type { Env } from "./types";
@@ -187,6 +189,7 @@ export default {
           pathname === "/admin/flywheel/samples" ||
           pathname.startsWith("/admin/flywheel/samples/") ||
           pathname === "/admin/flywheel/export" ||
+          pathname === "/admin/flywheel/auto-judge" ||
           pathname === "/admin/feedback" ||
           pathname === "/admin/models" ||
           pathname.startsWith("/admin/models/")
@@ -210,6 +213,8 @@ export default {
         // Enforce 401 before 404/400/413 on all /v1/* and /mcp routes.
         const isPrefetchRoute =
           pathname === "/v1/chat/completions" ||
+          pathname === "/v1/decisions" ||
+          pathname === "/v1/live/token" ||
           pathname === "/v1/embeddings" ||
           pathname === "/v1/models";
         const preReadBodyPromise =
@@ -243,6 +248,44 @@ export default {
             requestId,
             rateLimitSnapshot,
             preReadBodyPromise,
+          );
+          return withRequestId(res, requestId);
+        }
+
+        if (pathname === "/v1/decisions") {
+          if (req.method !== "POST") {
+            throw new GatewayError(
+              405,
+              "method_not_allowed",
+              `Method ${req.method} is not allowed on /v1/decisions.`,
+            );
+          }
+          const res = await handleDecisions(
+            req,
+            env,
+            ctx,
+            auth,
+            requestId,
+            rateLimitSnapshot,
+          );
+          return withRequestId(res, requestId);
+        }
+
+        if (pathname === "/v1/live/token") {
+          if (req.method !== "POST") {
+            throw new GatewayError(
+              405,
+              "method_not_allowed",
+              `Method ${req.method} is not allowed on /v1/live/token.`,
+            );
+          }
+          const res = await handleLiveToken(
+            req,
+            env,
+            ctx,
+            auth,
+            requestId,
+            rateLimitSnapshot,
           );
           return withRequestId(res, requestId);
         }

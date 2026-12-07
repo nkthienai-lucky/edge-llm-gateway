@@ -1,3 +1,4 @@
+import { judgeFlywheelSampleWithDecision } from "./decisions";
 import { GatewayError, parseJsonBody } from "./errors";
 import { exportLangfuseScoreWaitUntil, isLangfuseConfigured } from "./llmops";
 import { redactPiiJsonValue, redactPiiText } from "./redact";
@@ -1368,6 +1369,196 @@ async function patchModelVersion(
   );
 }
 
+async function autoJudgeFlywheelSamples(
+  req: Request,
+  env: Env,
+  ctx: ExecutionContext,
+): Promise<Response> {
+  const maxBytes = parseMaxRequestBytes(env);
+  const rawText = await req.text();
+  if (rawText.length > maxBytes) {
+    throw new GatewayError(
+      413,
+      "payload_too_large",
+      "Request body exceeds limit.",
+    );
+  }
+  let rawBody: Record<string, unknown> = {};
+  if (rawText.trim().length > 0) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      throw new GatewayError(
+        400,
+        "invalid_request",
+        "Request body must be valid JSON.",
+      );
+    }
+    if (!isPlainObject(parsed)) {
+      throw new GatewayError(
+        400,
+        "invalid_request",
+        "Request body must be a JSON object.",
+      );
+    }
+    rawBody = parsed;
+  }
+
+  let limit = 20;
+  if (rawBody.limit !== undefined) {
+    if (
+      typeof rawBody.limit !== "number" ||
+      !Number.isSafeInteger(rawBody.limit) ||
+      rawBody.limit < 1 ||
+      rawBody.limit > 50
+    ) {
+      throw new GatewayError(
+        400,
+        "invalid_request",
+        "Field 'limit' must be an integer between 1 and 50.",
+      );
+    }
+    limit = rawBody.limit;
+  }
+
+  let taskType = "";
+  if (rawBody.task_type !== undefined && rawBody.task_type !== null) {
+    if (
+      typeof rawBody.task_type !== "string" ||
+      rawBody.task_type.trim().length === 0
+    ) {
+      throw new GatewayError(
+        400,
+        "invalid_request",
+        "Field 'task_type' must be a non-empty string when provided.",
+      );
+    }
+    taskType = rawBody.task_type.trim();
+  }
+
+  const dryRun = rawBody.dry_run === true;
+  if (rawBody.dry_run !== undefined && typeof rawBody.dry_run !== "boolean") {
+    throw new GatewayError(
+      400,
+      "invalid_request",
+      "Field 'dry_run' must be a boolean.",
+    );
+  }
+  const onlyUnscored = rawBody.only_unscored !== false;
+  if (
+    rawBody.only_unscored !== undefined &&
+    typeof rawBody.only_unscored !== "boolean"
+  ) {
+    throw new GatewayError(
+      400,
+      "invalid_request",
+      "Field 'only_unscored' must be a boolean.",
+    );
+  }
+
+  const conditions: string[] = [];
+  const binds: Array<string | number> = [];
+  if (onlyUnscored) {
+    conditions.push("judge_score IS NULL");
+  }
+  if (taskType.length > 0) {
+    binds.push(taskType);
+    conditions.push(`task_type = ?${binds.length}`);
+  }
+  const whereClause =
+    conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+  binds.push(limit);
+
+  const queryRes = await env.DB.prepare(
+    `SELECT id, request_id, tenant_id, task_type, prompt_slug, teacher_provider,
+            teacher_model, input_redacted_json, output_json, schema_valid,
+            judge_score, split, created_at
+     FROM flywheel_samples
+     ${whereClause}
+     ORDER BY created_at DESC, id ASC
+     LIMIT ?${binds.length}`,
+  )
+    .bind(...binds)
+    .all<FlywheelSampleRow>();
+
+  const rows = queryRes.results ?? [];
+  const splitCounts = { train: 0, dpo_pref: 0, excluded: 0 };
+  const results: Array<{
+    id: string;
+    request_id: string;
+    judge_score: number;
+    split: "train" | "dpo_pref" | "excluded";
+    accuracy_score: number;
+    format_score: number;
+    hallucination_prob: number;
+    training_worthiness: string;
+  }> = [];
+  let failedCount = 0;
+  const dbStatements: D1PreparedStatement[] = [];
+
+  const CONCURRENCY = 4;
+  for (let i = 0; i < rows.length; i += CONCURRENCY) {
+    const chunk = rows.slice(i, i + CONCURRENCY);
+    const settled = await Promise.allSettled(
+      chunk.map(async (row) => {
+        const judged = await judgeFlywheelSampleWithDecision(row, env);
+        return { row, judged };
+      }),
+    );
+
+    for (const item of settled) {
+      if (item.status === "rejected") {
+        failedCount += 1;
+        continue;
+      }
+      const { row, judged } = item.value;
+      splitCounts[judged.split] += 1;
+      results.push({
+        id: row.id,
+        request_id: row.request_id,
+        judge_score: judged.judgeScore,
+        split: judged.split,
+        accuracy_score: judged.accuracyScore,
+        format_score: judged.formatScore,
+        hallucination_prob: judged.hallucinationProb,
+        training_worthiness: judged.trainingWorthiness,
+      });
+
+      if (!dryRun) {
+        dbStatements.push(
+          env.DB.prepare(
+            `UPDATE flywheel_samples
+             SET judge_score = ?1, split = ?2
+             WHERE id = ?3`,
+          ).bind(judged.judgeScore, judged.split, row.id),
+        );
+        enqueueFeedbackScoreWaitUntil(ctx, env, {
+          requestId: row.request_id,
+          score: judged.judgeScore,
+          comment: `decision-1:${judged.trainingWorthiness} (acc=${judged.accuracyScore}, fmt=${judged.formatScore}, hal=${judged.hallucinationProb})`,
+        });
+      }
+    }
+  }
+
+  if (!dryRun && dbStatements.length > 0) {
+    await env.DB.batch(dbStatements);
+  }
+
+  return jsonResponse(
+    {
+      ok: true,
+      dry_run: dryRun,
+      judged_count: results.length,
+      failed_count: failedCount,
+      split_counts: splitCounts,
+      results,
+    },
+    200,
+  );
+}
+
 /**
  * Dispatches `/admin/flywheel/*`, `/admin/feedback`, and `/admin/models*`.
  */
@@ -1413,6 +1604,17 @@ export async function handleAdminFlywheel(
       );
     }
     return exportFlywheelSamples(env, url);
+  }
+
+  if (pathname === "/admin/flywheel/auto-judge") {
+    if (req.method !== "POST") {
+      throw new GatewayError(
+        405,
+        "method_not_allowed",
+        `Method ${req.method} is not allowed on /admin/flywheel/auto-judge.`,
+      );
+    }
+    return autoJudgeFlywheelSamples(req, env, ctx);
   }
 
   if (pathname === "/admin/feedback") {

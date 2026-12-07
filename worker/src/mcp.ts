@@ -1,9 +1,14 @@
 import { executeChatPipeline } from "./chat";
 import { loadProviderHealth } from "./circuit-breaker";
+import {
+  callGeminiDecision,
+  isGeminiDecisionPrivacyAllowed,
+  validateDecisionRequest,
+} from "./decisions";
 import { GatewayError, parseJsonBody } from "./errors";
 import { emitRateLimit429TelemetryWaitUntil } from "./llmops";
 import { listActivePrompts, loadPromptBySpec } from "./prompts";
-import { checkAndIncrementRateLimit } from "./ratelimit";
+import { checkAndIncrementRateLimit, estimateInputTokens } from "./ratelimit";
 import { redactSecrets } from "./redact";
 import { validateJsonAgainstSchema } from "./schema-check";
 import type {
@@ -36,7 +41,7 @@ const MCP_TOOLS = [
         route: {
           type: "string",
           description:
-            "Optional route mode (auto:fastest, auto:smart, auto:quota, auto:distilled) or <provider>:<model>.",
+            "Optional route mode (auto:fastest, auto:smart, auto:quota, auto:distilled, auto:decision) or <provider>:<model>.",
         },
         system: {
           type: "string",
@@ -109,6 +114,29 @@ const MCP_TOOLS = [
         },
       },
       required: ["prompt_slug", "sample_input"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "gateway_decide",
+    description:
+      "Evaluate calibrated zero-output-token binary (noul), choice, or rubric score questions over text or multimodal input via gemini-decision-1.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        input: {
+          description: "Input text or multimodal content to evaluate.",
+        },
+        questions: {
+          type: "object",
+          description: "Map of question IDs to noul, choice, or score specifications.",
+        },
+        model: {
+          type: "string",
+          description: "Optional decision model override (default gemini-decision-1).",
+        },
+      },
+      required: ["input", "questions"],
       additionalProperties: false,
     },
   },
@@ -686,6 +714,65 @@ async function handleToolEvalPrompt(
   });
 }
 
+async function handleToolDecide(
+  rpcId: JsonRpcId,
+  args: Record<string, unknown>,
+  req: Request,
+  env: Env,
+  ctx: ExecutionContext,
+  auth: AuthContext,
+  requestId: string,
+): Promise<Response> {
+  if (!isGeminiDecisionPrivacyAllowed(req, auth, env)) {
+    throw new GatewayError(
+      403,
+      "privacy_blocked",
+      "Gemini Decisions API is blocked under strict data privacy unless GEMINI_DECISION_COMMERCIAL_SAFE is enabled.",
+    );
+  }
+  const validated = validateDecisionRequest(
+    {
+      model: args.model,
+      input: args.input,
+      questions: args.questions,
+    },
+    env,
+  );
+  const startedMs = Date.now();
+  const nowSec = Math.floor(startedMs / 1000);
+  const estTokens = Math.max(16, estimateInputTokens(validated));
+
+  try {
+    await checkAndIncrementRateLimit(env.DB, auth, estTokens, nowSec);
+  } catch (err) {
+    if (err instanceof GatewayError && err.status === 429) {
+      emitRateLimit429TelemetryWaitUntil(ctx, env, auth, {
+        requestId,
+        routeMode: "decisions",
+        errorCode: err.code,
+        totalMs: Math.max(0, Date.now() - startedMs),
+        createdAtSec: nowSec,
+        privacyStrict: auth.privacyMode === "strict",
+        inputPreview: null,
+      });
+    }
+    throw err;
+  }
+
+  const res = await callGeminiDecision(validated, env);
+  const payload = {
+    model: validated.model,
+    answers: res.data.answers ?? {},
+    usage: res.data.usage ?? null,
+    latency_ms: res.latencyMs,
+  };
+  return jsonRpcResult(rpcId, {
+    isError: false,
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    structuredContent: payload,
+  });
+}
+
 async function handleToolsCall(
   rpcId: JsonRpcId,
   params: unknown,
@@ -742,6 +829,16 @@ async function handleToolsCall(
         return await handleToolProviderStatus(rpcId, req, env, ctx, auth, requestId);
       case "gateway_eval_prompt":
         return await handleToolEvalPrompt(
+          rpcId,
+          args,
+          req,
+          env,
+          ctx,
+          auth,
+          requestId,
+        );
+      case "gateway_decide":
+        return await handleToolDecide(
           rpcId,
           args,
           req,

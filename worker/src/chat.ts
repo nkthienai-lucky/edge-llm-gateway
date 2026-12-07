@@ -15,6 +15,10 @@ import {
   loadProviderHealth,
   loadProviderHealthRaw,
 } from "./circuit-breaker";
+import {
+  classifyChatForDecisionRouting,
+  type ChatDecisionClassification,
+} from "./decisions";
 import { GatewayError, parseJsonBodyWithLength } from "./errors";
 import {
   resolvePromptAndExperiment,
@@ -86,6 +90,7 @@ const VIRTUAL_ROUTE_MODELS = [
   "auto:smart",
   "auto:quota",
   "auto:distilled",
+  "auto:decision",
 ] as const;
 const VALID_ROLES = new Set(["system", "user", "assistant", "tool"]);
 const SESSION_ID_RE = /^[\x21-\x7E]{1,128}$/;
@@ -234,8 +239,9 @@ function attachExperimentAndPromptHeaders(
   res: Response,
   promptRef: string | null,
   experimentRef: string | null,
+  decisionInfo?: ChatDecisionClassification | null,
 ): Response {
-  if (!promptRef && !experimentRef) {
+  if (!promptRef && !experimentRef && !decisionInfo) {
     return res;
   }
   const needsPrompt =
@@ -243,7 +249,7 @@ function attachExperimentAndPromptHeaders(
   const needsExperiment =
     Boolean(experimentRef) &&
     res.headers.get("X-GW-Experiment") !== experimentRef;
-  if (!needsPrompt && !needsExperiment) {
+  if (!needsPrompt && !needsExperiment && !decisionInfo) {
     return res;
   }
   const headers = new Headers(res.headers);
@@ -252,6 +258,22 @@ function attachExperimentAndPromptHeaders(
   }
   if (experimentRef) {
     headers.set("X-GW-Experiment", experimentRef);
+  }
+  if (decisionInfo) {
+    headers.set("X-GW-Decision-Route", decisionInfo.targetRoute);
+    headers.set("X-GW-Decision-Complexity", decisionInfo.complexity);
+    headers.set(
+      "X-GW-Decision-Fresh",
+      decisionInfo.requiresFreshInfo ? "true" : "false",
+    );
+    headers.set(
+      "X-GW-Decision-Escalation",
+      decisionInfo.escalationNeeded ? "true" : "false",
+    );
+    headers.set("X-GW-Decision-Cache", decisionInfo.cacheStatus);
+    if (decisionInfo.injectionFlagged) {
+      headers.set("X-GW-Decision-Risk", "prompt_injection");
+    }
   }
   return new Response(res.body, {
     status: res.status,
@@ -265,6 +287,7 @@ const CANONICAL_429_ROUTE_MODES = new Set<string>([
   "auto:smart",
   "auto:quota",
   "auto:distilled",
+  "auto:decision",
   "explicit",
 ]);
 
@@ -782,14 +805,39 @@ export async function executeChatPipeline(
   ctx.waitUntil(telemetryDone);
 
   try {
+    let effectiveRoutingCtx = routingCtx;
+    let decisionInfo: ChatDecisionClassification | null = null;
+    if (routingCtx.routeMode === "auto:decision") {
+      decisionInfo = await classifyChatForDecisionRouting(
+        req,
+        effectiveBody,
+        auth,
+        env,
+        ctx,
+        nowSec,
+        Boolean(routingCtx.requiresStructuredOrTools),
+      );
+      if (decisionInfo.injectionBlocked) {
+        throw new GatewayError(
+          400,
+          "guardrail_blocked",
+          "Request blocked by Decision guardrail (prompt injection detected).",
+        );
+      }
+      effectiveRoutingCtx = {
+        ...routingCtx,
+        routeMode: decisionInfo.targetRoute,
+      };
+    }
+
     const effectiveHealthMap = healthMap;
     const modalHealth = effectiveHealthMap.get("modal-vllm");
     const modalCircuitOpen =
       modalHealth?.circuit_state === "OPEN" &&
       nowSec < modalHealth.cooldown_until;
     if (
-      (routingCtx.routeMode === "auto:distilled" ||
-        routingCtx.routeMode === "auto:quota") &&
+      (effectiveRoutingCtx.routeMode === "auto:distilled" ||
+        effectiveRoutingCtx.routeMode === "auto:quota") &&
       !modalCircuitOpen &&
       isModalPrewarmEnabled(env) &&
       !isModalWarm(env, requestStartMs, effectiveHealthMap, nowSec)
@@ -797,7 +845,7 @@ export async function executeChatPipeline(
       ctx.waitUntil(prewarmModalHealthWaitUntil(env).catch(() => false));
     }
     let candidates = selectCandidates(
-      routingCtx,
+      effectiveRoutingCtx,
       effectiveHealthMap,
       env,
       nowSec,
@@ -859,7 +907,10 @@ export async function executeChatPipeline(
       DEFAULT_IDLE_CHUNK_TIMEOUT_MS,
     );
 
-    const onCacheableCompletion = cacheDecision.allowWrite
+    const allowCacheWriteAfterDecision =
+      cacheDecision.allowWrite && !(decisionInfo?.requiresFreshInfo ?? false);
+
+    const onCacheableCompletion = allowCacheWriteAfterDecision
       ? (info: CacheableCompletionInfo) => {
           const shouldWriteSemantic =
             semanticEligible && semanticQueryText !== null;
@@ -969,7 +1020,12 @@ export async function executeChatPipeline(
         routingCtx.commercialSafe,
       );
     }
-    return attachExperimentAndPromptHeaders(res, promptRef, experimentRef);
+    return attachExperimentAndPromptHeaders(
+      res,
+      promptRef,
+      experimentRef,
+      decisionInfo,
+    );
   } catch (err) {
     const isFailoverErr = err instanceof GatewayFailoverError;
     const isGatewayErr = err instanceof GatewayError;
@@ -1124,6 +1180,13 @@ export async function handleListModels(
     if (auth.tenantPlan === "pro" && provider === "nvidia-nim") {
       continue;
     }
+    if (
+      provider === "paid-overflow" &&
+      auth.tenantPlan !== "pro" &&
+      auth.tenantPlan !== "internal"
+    ) {
+      continue;
+    }
 
     const health = healthMap.get(provider);
     if (
@@ -1158,6 +1221,23 @@ export async function handleListModels(
           owned_by: "groq",
         });
       }
+    }
+  }
+
+  if (isProviderConfigured("gemini", env) && auth.privacyMode !== "strict") {
+    const extraGeminiModels = [
+      env.GEMINI_DECISION_MODEL?.trim() || "gemini-decision-1",
+      env.GEMINI_LIVE_MODEL?.trim() || "gemini-3.8-live",
+      env.GEMINI_LIVE_TRANSLATE_MODEL?.trim() ||
+        "gemini-3.5-live-translate-preview",
+    ];
+    for (const gemId of extraGeminiModels) {
+      data.push({
+        id: gemId,
+        object: "model",
+        created: 0,
+        owned_by: "gemini",
+      });
     }
   }
 

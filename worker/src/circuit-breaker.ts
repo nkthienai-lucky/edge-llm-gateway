@@ -22,6 +22,7 @@ export const ALL_PROVIDER_IDS: readonly ProviderId[] = [
   "cerebras-opt",
   "custom-openai",
   "proxyllm",
+  "paid-overflow",
 ];
 
 let healthCache: Map<ProviderId, ProviderHealthRow> | null = null;

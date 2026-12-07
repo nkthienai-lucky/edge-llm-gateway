@@ -512,6 +512,8 @@ function resolveApiKey(provider: ProviderId, env: Env): string | null {
       return env.CUSTOM_OPENAI_API_KEY?.trim() || null;
     case "proxyllm":
       return env.PROXYLLM_API_KEY?.trim() || null;
+    case "paid-overflow":
+      return env.PAID_OVERFLOW_API_KEY?.trim() || null;
     case "workers-ai":
     case "cf-byo-lora":
       return null;
@@ -561,7 +563,12 @@ export function buildUpstreamRequest(
             )
           : candidate.provider === "proxyllm"
             ? resolveOpenAiCompatibleEndpoint(env.PROXYLLM_BASE_URL, "ProxyLLM")
-            : undefined;
+            : candidate.provider === "paid-overflow"
+              ? resolveOpenAiCompatibleEndpoint(
+                  env.PAID_OVERFLOW_BASE_URL,
+                  "Paid Overflow",
+                )
+              : undefined;
 
     if (!rawUrl) {
       throw new GatewayError(

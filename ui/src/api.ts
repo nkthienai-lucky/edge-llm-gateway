@@ -598,3 +598,24 @@ export function evaluatePromotionGate(
     checks,
   };
 }
+
+export interface AutoJudgeResponse {
+  ok: boolean;
+  dry_run: boolean;
+  judged_count: number;
+  failed_count: number;
+  split_counts: {
+    train: number;
+    dpo_pref: number;
+    excluded: number;
+  };
+}
+
+export async function triggerFlywheelAutoJudge(
+  opts: { limit?: number; dry_run?: boolean; only_unscored?: boolean } = {},
+): Promise<AutoJudgeResponse> {
+  return await adminFetch<AutoJudgeResponse>("/admin/flywheel/auto-judge", {
+    method: "POST",
+    body: JSON.stringify(opts),
+  });
+}

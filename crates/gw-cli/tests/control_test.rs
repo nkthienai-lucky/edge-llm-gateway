@@ -2008,3 +2008,162 @@ async fn eval_parses_max_retries_and_rejects_negative_and_out_of_range_bounds() 
         "bounds validation must fail before sending HTTP requests"
     );
 }
+
+#[tokio::test]
+async fn decide_live_token_and_auto_judge_commands_work_and_redact_ephemeral_token() {
+    let app = Router::new()
+        .route(
+            "/v1/decisions",
+            post(
+                |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+                    assert_eq!(
+                        headers.get("authorization").and_then(|v| v.to_str().ok()),
+                        Some("Bearer gw_live_test_key")
+                    );
+                    assert_eq!(body["input"], "Is 2+2=4?");
+                    (
+                        StatusCode::OK,
+                        [("X-GW-Cache-Status", "MISS")],
+                        axum::Json(json!({
+                            "answers": {
+                                "correct": { "type": "noul", "noul": 0.99 }
+                            }
+                        })),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/v1/live/token",
+            post(
+                |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+                    assert_eq!(
+                        headers.get("authorization").and_then(|v| v.to_str().ok()),
+                        Some("Bearer gw_live_test_key")
+                    );
+                    assert_eq!(body["mode"], "live_translate");
+                    assert_eq!(body["target_language_code"], "vi");
+                    axum::Json(json!({
+                        "token": "auth_tokens/ephemeral_secret_token_987654321",
+                        "ws_url": "wss://generativelanguage.googleapis.com/ws/...",
+                        "model": "gemini-3.5-live-translate-preview",
+                        "mode": "live_translate",
+                        "uses": 1
+                    }))
+                },
+            ),
+        )
+        .route(
+            "/admin/flywheel/auto-judge",
+            post(
+                |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+                    assert_eq!(
+                        headers.get("authorization").and_then(|v| v.to_str().ok()),
+                        Some("Bearer adm_test_secret")
+                    );
+                    assert_eq!(body["limit"], 10);
+                    assert_eq!(body["dry_run"], true);
+                    axum::Json(json!({
+                        "ok": true,
+                        "dry_run": true,
+                        "judged_count": 2,
+                        "failed_count": 0,
+                        "split_counts": { "train": 1, "dpo_pref": 1, "excluded": 0 },
+                        "results": []
+                    }))
+                },
+            ),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base_url = format!("http://{addr}");
+
+    let decide_cli = Cli::try_parse_from([
+        "gw-cli",
+        "decide",
+        "--url",
+        &base_url,
+        "--api-key",
+        "gw_live_test_key",
+        "--input",
+        "Is 2+2=4?",
+        "--questions-json",
+        r#"{"correct":{"type":"noul","instructions":"Is the statement true?"}}"#,
+    ])
+    .expect("parse decide");
+    let decide_out = execute_command(decide_cli.command)
+        .await
+        .expect("run decide");
+    assert!(decide_out.success, "{}", decide_out.stderr);
+    assert!(decide_out.stdout.contains("cache_status=MISS"));
+    assert!(decide_out.stdout.contains("0.99"));
+
+    let live_hidden_cli = Cli::try_parse_from([
+        "gw-cli",
+        "live-token",
+        "--url",
+        &base_url,
+        "--api-key",
+        "gw_live_test_key",
+        "--mode",
+        "live_translate",
+        "--target-lang",
+        "vi",
+    ])
+    .expect("parse live-token");
+    let live_hidden = execute_command(live_hidden_cli.command)
+        .await
+        .expect("run live-token");
+    assert!(live_hidden.success, "{}", live_hidden.stderr);
+    assert!(
+        !live_hidden
+            .stdout
+            .contains("ephemeral_secret_token_987654321")
+    );
+    assert!(live_hidden.stdout.contains("[REDACTED len="));
+
+    let live_shown_cli = Cli::try_parse_from([
+        "gw-cli",
+        "live-token",
+        "--url",
+        &base_url,
+        "--api-key",
+        "gw_live_test_key",
+        "--mode",
+        "live_translate",
+        "--target-lang",
+        "vi",
+        "--show-token",
+    ])
+    .expect("parse live-token --show-token");
+    let live_shown = execute_command(live_shown_cli.command)
+        .await
+        .expect("run live-token --show-token");
+    assert!(live_shown.success, "{}", live_shown.stderr);
+    assert!(
+        live_shown
+            .stdout
+            .contains("ephemeral_secret_token_987654321")
+    );
+
+    let aj_cli = Cli::try_parse_from([
+        "gw-cli",
+        "flywheel",
+        "auto-judge",
+        "--url",
+        &base_url,
+        "--admin-token",
+        "adm_test_secret",
+        "--limit",
+        "10",
+        "--dry-run",
+    ])
+    .expect("parse flywheel auto-judge");
+    let aj_out = execute_command(aj_cli.command)
+        .await
+        .expect("run flywheel auto-judge");
+    assert!(aj_out.success, "{}", aj_out.stderr);
+    assert!(aj_out.stdout.contains("\"judged_count\": 2"));
+}

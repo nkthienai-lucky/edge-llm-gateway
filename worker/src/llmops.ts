@@ -195,6 +195,9 @@ const CANONICAL_ROUTE_MODES = new Set<string>([
   "auto:smart",
   "auto:quota",
   "auto:distilled",
+  "auto:decision",
+  "decisions",
+  "live_token",
   "explicit",
 ]);
 

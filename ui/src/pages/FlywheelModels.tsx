@@ -4,6 +4,7 @@ import {
   adminFetchText,
   evaluatePromotionGate,
   listModels,
+  triggerFlywheelAutoJudge,
   type FlywheelSampleRecord,
   type FlywheelSplit,
   type ModelVersionRecord,
@@ -29,6 +30,7 @@ export default function FlywheelModels({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
+  const [autoJudging, setAutoJudging] = useState(false);
 
   // Sample filters
   const [splitFilter, setSplitFilter] = useState("");
@@ -171,6 +173,25 @@ export default function FlywheelModels({
       setExportStatus(`Exported ${count} NDJSON sample(s).`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to export NDJSON");
+    }
+  };
+
+  const handleAutoJudge = async () => {
+    setError(null);
+    setExportStatus(null);
+    setAutoJudging(true);
+    try {
+      const res = await triggerFlywheelAutoJudge({ limit: 20 });
+      setExportStatus(
+        `Decision-1 judged ${res.judged_count} sample(s): train=${res.split_counts.train}, dpo_pref=${res.split_counts.dpo_pref}, excluded=${res.split_counts.excluded}.`,
+      );
+      await loadData();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to auto-judge samples",
+      );
+    } finally {
+      setAutoJudging(false);
     }
   };
 
@@ -536,14 +557,24 @@ export default function FlywheelModels({
       <section className="card" aria-label="Flywheel Samples">
         <div className="card-header">
           <h2>Data Flywheel Samples</h2>
-          <button
-            type="button"
-            className="btn primary sm"
-            onClick={() => void handleExportNdjson()}
-            disabled={!hasAdminToken}
-          >
-            Export NDJSON
-          </button>
+          <div className="row-actions">
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => void handleAutoJudge()}
+              disabled={!hasAdminToken || autoJudging}
+            >
+              {autoJudging ? "Judging..." : "Auto-Judge (Decision-1)"}
+            </button>
+            <button
+              type="button"
+              className="btn primary sm"
+              onClick={() => void handleExportNdjson()}
+              disabled={!hasAdminToken}
+            >
+              Export NDJSON
+            </button>
+          </div>
         </div>
 
         {exportStatus && (

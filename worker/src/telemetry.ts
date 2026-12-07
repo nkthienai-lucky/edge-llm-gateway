@@ -84,8 +84,13 @@ export async function writeTelemetryNow(
   const dbStatements: D1PreparedStatement[] = [];
   const tasks: Promise<unknown>[] = [];
 
+  const totalTokens = Math.max(0, record.promptTokens + record.completionTokens);
+  const errorCount =
+    !record.ok || record.statusCode >= 400 || record.errorCode !== null ? 1 : 0;
+  const forceSampleForAnomaly = errorCount > 0 || record.totalMs >= 5000;
+
   const detailRate = parseSampleRate(env.DETAIL_LOG_SAMPLE_RATE, 1.0);
-  if (detailRate >= 1 || Math.random() < detailRate) {
+  if (forceSampleForAnomaly || detailRate >= 1 || Math.random() < detailRate) {
     dbStatements.push(
       env.DB.prepare(
         `INSERT OR IGNORE INTO request_logs (
@@ -116,11 +121,8 @@ export async function writeTelemetryNow(
     );
   }
 
-  const totalTokens = Math.max(0, record.promptTokens + record.completionTokens);
-  const errorCount =
-    !record.ok || record.statusCode >= 400 || record.errorCode !== null ? 1 : 0;
   const telemetryRate = parseSampleRate(env.TELEMETRY_SAMPLE_RATE, 1.0);
-  if (telemetryRate >= 1 || Math.random() < telemetryRate) {
+  if (forceSampleForAnomaly || telemetryRate >= 1 || Math.random() < telemetryRate) {
     if (env.ANALYTICS) {
       try {
         env.ANALYTICS.writeDataPoint({

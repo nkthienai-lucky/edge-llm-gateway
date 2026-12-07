@@ -197,11 +197,13 @@ async function createApiKey(req: Request, env: Env): Promise<Response> {
     "chat",
     "embed",
     "mcp",
+    "decisions",
+    "live",
   ]);
   const allowedRoutes = normalizeStringList(
     body.allowed_routes,
     "allowed_routes",
-    ["auto:fastest", "auto:smart", "auto:quota", "auto:distilled"],
+    ["auto:fastest", "auto:smart", "auto:quota", "auto:distilled", "auto:decision"],
   );
   const rpmLimit = normalizePositiveInt(body.rpm_limit, "rpm_limit", 20);
   const rpdLimit = normalizePositiveInt(body.rpd_limit, "rpd_limit", 500);

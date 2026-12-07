@@ -28,6 +28,7 @@ const VALID_PROMPT_ROUTES = new Set<RouteMode>([
   "auto:smart",
   "auto:quota",
   "auto:distilled",
+  "auto:decision",
 ]);
 
 const VALID_EXPERIMENT_KINDS = new Set<ExperimentKind>([
@@ -263,7 +264,7 @@ export async function handleAdminPrompts(
       throw new GatewayError(
         400,
         "invalid_request",
-        "Field 'default_route' must be one of auto:fastest, auto:smart, auto:quota, auto:distilled.",
+        "Field 'default_route' must be one of auto:fastest, auto:smart, auto:quota, auto:distilled, auto:decision.",
       );
     }
     defaultRoute = rawBody.default_route.trim() as RouteMode;

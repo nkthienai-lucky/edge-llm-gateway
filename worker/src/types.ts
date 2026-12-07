@@ -10,13 +10,15 @@ export type ProviderId =
   | "modal-vllm"
   | "cerebras-opt"
   | "custom-openai"
-  | "proxyllm";
+  | "proxyllm"
+  | "paid-overflow";
 
 export type RouteMode =
   | "auto:fastest"
   | "auto:smart"
   | "auto:quota"
   | "auto:distilled"
+  | "auto:decision"
   | "explicit";
 
 export type CircuitState = "CLOSED" | "OPEN" | "HALF_OPEN";
@@ -58,6 +60,17 @@ export interface Env {
   GROQ_GUARD_MODEL?: string;
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;
+  GEMINI_SMART_MODEL?: string;
+  GEMINI_DECISION_MODEL?: string;
+  DECISION_TIMEOUT_MS?: string;
+  DECISION_GUARDRAIL_MODE?: string;
+  DECISION_INJECTION_THRESHOLD?: string;
+  DECISION_FRESH_THRESHOLD?: string;
+  GEMINI_DECISION_COMMERCIAL_SAFE?: string;
+  GEMINI_LIVE_MODEL?: string;
+  GEMINI_LIVE_THINKING_MODEL?: string;
+  GEMINI_LIVE_TRANSLATE_MODEL?: string;
+  GEMINI_LIVE_TRANSCRIBE_MODEL?: string;
   MISTRAL_API_KEY?: string;
   MISTRAL_MODEL?: string;
   SAMBANOVA_API_KEY?: string;
@@ -76,6 +89,10 @@ export interface Env {
   PROXYLLM_BASE_URL?: string;
   PROXYLLM_API_KEY?: string;
   PROXYLLM_MODEL?: string;
+  PAID_OVERFLOW_BASE_URL?: string;
+  PAID_OVERFLOW_API_KEY?: string;
+  PAID_OVERFLOW_MODEL?: string;
+  PAID_OVERFLOW_DAILY_CAP?: string;
 
   // Optional Upstash Redis L1 accelerator
   UPSTASH_REDIS_REST_URL?: string;
@@ -134,6 +151,7 @@ export interface RoutingContext {
   privacyMode: PrivacyMode;
   commercialSafe: boolean;
   estInputTokens: number;
+  tenantPlan?: TenantPlan;
   requiresStructuredOrTools?: boolean;
   requiresTools?: boolean;
 }

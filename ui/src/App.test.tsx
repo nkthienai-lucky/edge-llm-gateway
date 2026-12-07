@@ -209,6 +209,16 @@ describe("Edge LLM Gateway Admin Console", () => {
       if (url.startsWith("/admin/flywheel/samples")) {
         return jsonRes({ samples: [] });
       }
+      if (url === "/admin/flywheel/auto-judge" && init?.method === "POST") {
+        return jsonRes({
+          ok: true,
+          dry_run: false,
+          judged_count: 3,
+          failed_count: 0,
+          split_counts: { train: 2, dpo_pref: 1, excluded: 0 },
+          results: [],
+        });
+      }
       if (url === "/admin/models") {
         return jsonRes({ models: [] });
       }
@@ -247,6 +257,13 @@ describe("Edge LLM Gateway Admin Console", () => {
     fireEvent.click(screen.getByRole("tab", { name: /Flywheel & Model Registry/i }));
     expect(
       await screen.findByRole("heading", { name: /Model Registry & Promotion Gate/i }),
+    ).toBeInTheDocument();
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Auto-Judge \(Decision-1\)/i }),
+    );
+    expect(
+      await screen.findByText(/Decision-1 judged 3 sample\(s\): train=2, dpo_pref=1, excluded=0\./i),
     ).toBeInTheDocument();
   });
 
@@ -306,6 +323,16 @@ describe("Edge LLM Gateway Admin Console", () => {
       }
       if (url.startsWith("/admin/flywheel/samples")) {
         return jsonRes({ samples: [] });
+      }
+      if (url === "/admin/flywheel/auto-judge" && init?.method === "POST") {
+        return jsonRes({
+          ok: true,
+          dry_run: false,
+          judged_count: 3,
+          failed_count: 0,
+          split_counts: { train: 2, dpo_pref: 1, excluded: 0 },
+          results: [],
+        });
       }
       if (url === "/admin/models") {
         return jsonRes({ models });

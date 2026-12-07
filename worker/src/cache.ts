@@ -735,7 +735,8 @@ export async function storeExactCache(
   if (
     !isPlainObject(parsedResponse) ||
     parsedResponse.error !== undefined ||
-    !Array.isArray(parsedResponse.choices)
+    (!Array.isArray(parsedResponse.choices) &&
+      !isPlainObject(parsedResponse.answers))
   ) {
     return false;
   }

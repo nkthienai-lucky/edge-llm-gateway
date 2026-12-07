@@ -25,6 +25,7 @@ const VALID_ROUTE_MODES: readonly RouteMode[] = [
   "auto:smart",
   "auto:quota",
   "auto:distilled",
+  "auto:decision",
   "explicit",
 ];
 
@@ -33,6 +34,7 @@ const AUTO_ROUTE_MODES: readonly RouteMode[] = [
   "auto:smart",
   "auto:quota",
   "auto:distilled",
+  "auto:decision",
 ];
 
 const OPENAI_ROUTE_ALIASES: Record<string, RouteMode> = {
@@ -67,6 +69,7 @@ export const SOFT_DAILY_CAPS: Record<ProviderId, number> = {
   sambanova: 18,
   "custom-openai": 800,
   proxyllm: 400,
+  "paid-overflow": 5000,
 };
 
 // Keep fallback / low-RPD / shared-Neuron-pool providers in Tier 1 so fast EWMA
@@ -77,6 +80,11 @@ const FALLBACK_TIER_PROVIDERS: ReadonlySet<ProviderId> = new Set<ProviderId>([
   "openrouter",
   "workers-ai",
   "proxyllm",
+]);
+
+// Tier 2 paid overflow valve is strictly isolated to `pro` and `internal` tenants.
+const OVERFLOW_TIER_PROVIDERS: ReadonlySet<ProviderId> = new Set<ProviderId>([
+  "paid-overflow",
 ]);
 
 const FASTEST_CHAIN: readonly ProviderId[] = [
@@ -90,6 +98,7 @@ const FASTEST_CHAIN: readonly ProviderId[] = [
   "nvidia-nim",
   "workers-ai",
   "openrouter",
+  "paid-overflow",
 ];
 
 const SMART_SHORT_CHAIN: readonly ProviderId[] = [
@@ -102,6 +111,7 @@ const SMART_SHORT_CHAIN: readonly ProviderId[] = [
   "sambanova",
   "nvidia-nim",
   "workers-ai",
+  "paid-overflow",
 ];
 
 const SMART_LONG_CHAIN: readonly ProviderId[] = [
@@ -114,6 +124,7 @@ const SMART_LONG_CHAIN: readonly ProviderId[] = [
   "groq",
   "openrouter",
   "workers-ai",
+  "paid-overflow",
 ];
 
 const QUOTA_TIE_ORDER: readonly ProviderId[] = [
@@ -128,6 +139,7 @@ const QUOTA_TIE_ORDER: readonly ProviderId[] = [
   "modal-vllm",
   "openrouter",
   "sambanova",
+  "paid-overflow",
 ];
 
 const DISTILLED_STUDENT_CHAIN: readonly ProviderId[] = [
@@ -143,6 +155,7 @@ const DISTILLED_FALLBACK_CHAIN: readonly ProviderId[] = [
   "proxyllm",
   "workers-ai",
   "openrouter",
+  "paid-overflow",
 ];
 
 function nonEmpty(value: string | undefined | null): string | null {
@@ -531,6 +544,7 @@ export function resolveRoutingContext(
       Number.isFinite(precomputedEstTokens)
         ? precomputedEstTokens
         : estimateInputTokens(body),
+    tenantPlan: auth.tenantPlan,
     requiresStructuredOrTools: Boolean(requiresStructured || requiresTools),
     requiresTools,
   };
@@ -577,6 +591,12 @@ export function isProviderConfigured(
         nonEmpty(env.PROXYLLM_API_KEY) !== null &&
         (hasExplicitModel || nonEmpty(env.PROXYLLM_MODEL) !== null)
       );
+    case "paid-overflow":
+      return (
+        nonEmpty(env.PAID_OVERFLOW_BASE_URL) !== null &&
+        nonEmpty(env.PAID_OVERFLOW_API_KEY) !== null &&
+        (hasExplicitModel || nonEmpty(env.PAID_OVERFLOW_MODEL) !== null)
+      );
   }
 }
 
@@ -591,7 +611,11 @@ export function defaultModelForProvider(
         ? (nonEmpty(env.GROQ_FAST_MODEL) ?? "openai/gpt-oss-20b")
         : (nonEmpty(env.GROQ_MODEL) ?? "qwen/qwen3.8-27b");
     case "gemini":
-      return nonEmpty(env.GEMINI_MODEL) ?? "gemini-3.5-flash-lite";
+      return routeMode === "auto:smart"
+        ? (nonEmpty(env.GEMINI_SMART_MODEL) ??
+            nonEmpty(env.GEMINI_MODEL) ??
+            "gemini-3.5-flash-lite")
+        : (nonEmpty(env.GEMINI_MODEL) ?? "gemini-3.5-flash-lite");
     case "mistral":
       return nonEmpty(env.MISTRAL_MODEL) ?? "mistral-small-latest";
     case "sambanova":
@@ -615,6 +639,8 @@ export function defaultModelForProvider(
       return nonEmpty(env.CUSTOM_OPENAI_MODEL) ?? "default";
     case "proxyllm":
       return nonEmpty(env.PROXYLLM_MODEL) ?? "claude-sonnet-5-5";
+    case "paid-overflow":
+      return nonEmpty(env.PAID_OVERFLOW_MODEL) ?? "default";
   }
 }
 
@@ -628,6 +654,13 @@ export function isProviderEligible(
   forCanary = false,
 ): boolean {
   if (!isProviderConfigured(provider, env, hasExplicitModel)) {
+    return false;
+  }
+  if (
+    provider === "paid-overflow" &&
+    ctx.tenantPlan !== "pro" &&
+    ctx.tenantPlan !== "internal"
+  ) {
     return false;
   }
   if (ctx.privacyMode === "strict" && provider === "gemini") {
@@ -683,19 +716,30 @@ function scoreProvider(
   healthMap: Map<ProviderId, ProviderHealthRow>,
   today: string,
   ctx?: RoutingContext,
+  env?: Env,
 ): ScoredCandidate {
   const row = healthMap.get(provider);
   const ewma = row?.ewma_ttft_ms ?? DEFAULT_EWMA_TTFT_MS;
   const dailyRequests =
     row && row.quota_day === today ? row.daily_requests : 0;
-  const quotaRatio = dailyRequests / SOFT_DAILY_CAPS[provider];
+  let dailyCap = SOFT_DAILY_CAPS[provider];
+  if (provider === "paid-overflow" && env?.PAID_OVERFLOW_DAILY_CAP) {
+    const parsedCap = Number(env.PAID_OVERFLOW_DAILY_CAP);
+    if (Number.isFinite(parsedCap) && parsedCap > 0) {
+      dailyCap = Math.floor(parsedCap);
+    }
+  }
+  const quotaRatio = dailyRequests / dailyCap;
   const score = 0.65 * (ewma / 1000) + 0.35 * quotaRatio;
   const isLongSmartSamba =
     provider === "sambanova" &&
     ctx?.routeMode === "auto:smart" &&
     ctx.estInputTokens > SMART_LONG_CONTEXT_THRESHOLD;
-  const tier =
-    FALLBACK_TIER_PROVIDERS.has(provider) && !isLongSmartSamba ? 1 : 0;
+  const tier = OVERFLOW_TIER_PROVIDERS.has(provider)
+    ? 2
+    : FALLBACK_TIER_PROVIDERS.has(provider) && !isLongSmartSamba
+      ? 1
+      : 0;
 
   return {
     candidate: { provider, model, score },
@@ -724,7 +768,7 @@ function rankChainByScore(
       continue;
     }
     const model = defaultModelForProvider(provider, ctx.routeMode, env);
-    scored.push(scoreProvider(provider, model, i, healthMap, today, ctx));
+    scored.push(scoreProvider(provider, model, i, healthMap, today, ctx, env));
   }
 
   scored.sort(
@@ -793,7 +837,8 @@ export function selectCandidates(
       return rankChainByScore(chain, ctx, healthMap, env, ts, today);
     }
 
-    case "auto:quota": {
+    case "auto:quota":
+    case "auto:decision": {
       const scored: ScoredCandidate[] = [];
       for (let i = 0; i < QUOTA_TIE_ORDER.length; i++) {
         const provider = QUOTA_TIE_ORDER[i];
@@ -801,10 +846,11 @@ export function selectCandidates(
           continue;
         }
         const model = defaultModelForProvider(provider, ctx.routeMode, env);
-        scored.push(scoreProvider(provider, model, i, healthMap, today));
+        scored.push(scoreProvider(provider, model, i, healthMap, today, ctx, env));
       }
       scored.sort(
         (a, b) =>
+          (a.tier === 2 ? 1 : 0) - (b.tier === 2 ? 1 : 0) ||
           a.quotaRatio - b.quotaRatio ||
           a.candidate.score - b.candidate.score ||
           a.tieIndex - b.tieIndex,

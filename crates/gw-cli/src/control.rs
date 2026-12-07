@@ -165,6 +165,36 @@ pub enum Commands {
         )]
         fail_on_1102: bool,
     },
+    /// Evaluate calibrated binary/choice/rubric questions via POST /v1/decisions
+    Decide {
+        #[arg(long, env = "GATEWAY_URL")]
+        url: String,
+        #[arg(long, env = "GATEWAY_API_KEY")]
+        api_key: String,
+        #[arg(long)]
+        input: String,
+        #[arg(long)]
+        questions_json: String,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Mint an ephemeral Gemini Live / Live Translate token via POST /v1/live/token
+    LiveToken {
+        #[arg(long, env = "GATEWAY_URL")]
+        url: String,
+        #[arg(long, env = "GATEWAY_API_KEY")]
+        api_key: String,
+        #[arg(long, default_value = "live")]
+        mode: String,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        target_lang: Option<String>,
+        #[arg(long)]
+        ttl_sec: Option<u64>,
+        #[arg(long, default_value_t = false)]
+        show_token: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -218,6 +248,21 @@ pub enum FlywheelCommands {
         url: Option<String>,
         #[arg(long, env = "GATEWAY_ADMIN_TOKEN")]
         admin_token: Option<String>,
+    },
+    /// Score unassigned flywheel samples via Gemini Decision 1 (POST /admin/flywheel/auto-judge)
+    AutoJudge {
+        #[arg(long, env = "GATEWAY_URL")]
+        url: String,
+        #[arg(long, env = "GATEWAY_ADMIN_TOKEN")]
+        admin_token: String,
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+        #[arg(long)]
+        task_type: Option<String>,
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        #[arg(long, default_value_t = false)]
+        include_scored: bool,
     },
 }
 
@@ -423,6 +468,36 @@ pub struct ExperimentRollbackConfig {
     pub url: String,
     pub admin_token: String,
     pub id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecideConfig {
+    pub url: String,
+    pub api_key: String,
+    pub input: String,
+    pub questions_json: String,
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveTokenConfig {
+    pub url: String,
+    pub api_key: String,
+    pub mode: String,
+    pub model: Option<String>,
+    pub target_lang: Option<String>,
+    pub ttl_sec: Option<u64>,
+    pub show_token: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct FlywheelAutoJudgeConfig {
+    pub url: String,
+    pub admin_token: String,
+    pub limit: u32,
+    pub task_type: Option<String>,
+    pub dry_run: bool,
+    pub only_unscored: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1539,15 +1614,167 @@ pub async fn run_mcp_smoke(url: &str, api_key: &str) -> Result<CommandOutcome> {
     };
 
     let safe_target = sanitize_url_for_error(&target);
+    let has_decide_tool = tool_names.contains(&"gateway_decide");
     Ok(CommandOutcome {
         success: true,
         stdout: format!(
-            "[PASS] POST {safe_target} (key={redacted_key})\n  initialize=ok (protocol={protocol_version}, server={server_name}) initialized=202 tools/list={}/{} tools/call(gateway_provider_status)=ok (providers={provider_count})",
+            "[PASS] POST {safe_target} (key={redacted_key})\n  initialize=ok (protocol={protocol_version}, server={server_name}) initialized=202 tools/list={}/{} (decide={has_decide_tool}) tools/call(gateway_provider_status)=ok (providers={provider_count})",
             REQUIRED_MCP_TOOLS.len(),
             REQUIRED_MCP_TOOLS.len()
         ),
         stderr: String::new(),
     })
+}
+
+/// Evaluates calibrated questions via `POST /v1/decisions`.
+pub async fn run_decide(cfg: &DecideConfig) -> Result<CommandOutcome> {
+    let questions: Value = serde_json::from_str(&cfg.questions_json)
+        .context("failed to parse --questions-json as JSON object")?;
+    if !questions.is_object() {
+        bail!("--questions-json must decode to a JSON object");
+    }
+    let client = build_http_client()?;
+    let target = join_url(&cfg.url, "/v1/decisions");
+    let safe_target = sanitize_url_for_error(&target);
+
+    let mut payload = json!({
+        "input": cfg.input,
+        "questions": questions,
+    });
+    if let Some(m) = &cfg.model {
+        payload["model"] = json!(m);
+    }
+
+    let resp = client
+        .post(&target)
+        .bearer_auth(&cfg.api_key)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("POST {safe_target} failed"))?;
+
+    let status = resp.status();
+    let cache_hdr = resp
+        .headers()
+        .get("X-GW-Cache-Status")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("NONE")
+        .to_string();
+    let body = resp
+        .text()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("failed to read POST {safe_target} response body"))?;
+
+    let mut outcome =
+        format_response_outcome_with_secrets("decide", status, &body, true, &[&cfg.api_key]);
+    if outcome.success {
+        outcome.stdout = format!("cache_status={cache_hdr}\n{}", outcome.stdout);
+    }
+    Ok(outcome)
+}
+
+/// Mints a short-lived ephemeral Gemini Live / Live Translate token via `POST /v1/live/token`.
+pub async fn run_live_token(cfg: &LiveTokenConfig) -> Result<CommandOutcome> {
+    let client = build_http_client()?;
+    let target = join_url(&cfg.url, "/v1/live/token");
+    let safe_target = sanitize_url_for_error(&target);
+
+    let mut payload = json!({
+        "mode": cfg.mode,
+    });
+    if let Some(m) = &cfg.model {
+        payload["model"] = json!(m);
+    }
+    if let Some(lang) = &cfg.target_lang {
+        payload["target_language_code"] = json!(lang);
+    }
+    if let Some(ttl) = cfg.ttl_sec {
+        payload["ttl_sec"] = json!(ttl);
+    }
+
+    let resp = client
+        .post(&target)
+        .bearer_auth(&cfg.api_key)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("POST {safe_target} failed"))?;
+
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("failed to read POST {safe_target} response body"))?;
+
+    if !status.is_success() {
+        return Ok(format_response_outcome_with_secrets(
+            "live-token",
+            status,
+            &body,
+            true,
+            &[&cfg.api_key],
+        ));
+    }
+
+    let mut val: Value =
+        serde_json::from_str(&body).context("POST /v1/live/token response was not valid JSON")?;
+    if !cfg.show_token
+        && let Some(raw_tok) = val.get("token").and_then(Value::as_str).map(str::to_string)
+    {
+        let prefix: String = raw_tok.chars().take(12).collect();
+        val["token"] = json!(format!("{prefix}...[REDACTED len={}]", raw_tok.len()));
+    }
+    scrub_json_strings_with_secrets(&mut val, &[&cfg.api_key]);
+
+    Ok(CommandOutcome {
+        success: true,
+        stdout: serde_json::to_string_pretty(&val)?,
+        stderr: String::new(),
+    })
+}
+
+/// Triggers Decision-1 flywheel rubric auto-judging via `POST /admin/flywheel/auto-judge`.
+pub async fn run_flywheel_auto_judge(cfg: &FlywheelAutoJudgeConfig) -> Result<CommandOutcome> {
+    let client = build_http_client()?;
+    let target = join_url(&cfg.url, "/admin/flywheel/auto-judge");
+    let safe_target = sanitize_url_for_error(&target);
+
+    let mut payload = json!({
+        "limit": cfg.limit,
+        "dry_run": cfg.dry_run,
+        "only_unscored": cfg.only_unscored,
+    });
+    if let Some(t) = &cfg.task_type {
+        payload["task_type"] = json!(t);
+    }
+
+    let resp = client
+        .post(&target)
+        .bearer_auth(&cfg.admin_token)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("POST {safe_target} failed"))?;
+
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("failed to read POST {safe_target} response body"))?;
+
+    Ok(format_response_outcome_with_secrets(
+        "flywheel auto-judge",
+        status,
+        &body,
+        true,
+        &[&cfg.admin_token],
+    ))
 }
 
 /// Dispatches any parsed `Commands` variant and returns a uniform `CommandOutcome`.
@@ -1724,6 +1951,24 @@ pub async fn execute_command(command: Commands) -> Result<CommandOutcome> {
                 })
                 .await
             }
+            FlywheelCommands::AutoJudge {
+                url,
+                admin_token,
+                limit,
+                task_type,
+                dry_run,
+                include_scored,
+            } => {
+                run_flywheel_auto_judge(&FlywheelAutoJudgeConfig {
+                    url,
+                    admin_token,
+                    limit,
+                    task_type,
+                    dry_run,
+                    only_unscored: !include_scored,
+                })
+                .await
+            }
         },
         Commands::Eval {
             dataset,
@@ -1858,6 +2103,42 @@ pub async fn execute_command(command: Commands) -> Result<CommandOutcome> {
                 max_429_rate,
                 max_p95_ms,
                 fail_on_1102,
+            })
+            .await
+        }
+        Commands::Decide {
+            url,
+            api_key,
+            input,
+            questions_json,
+            model,
+        } => {
+            run_decide(&DecideConfig {
+                url,
+                api_key,
+                input,
+                questions_json,
+                model,
+            })
+            .await
+        }
+        Commands::LiveToken {
+            url,
+            api_key,
+            mode,
+            model,
+            target_lang,
+            ttl_sec,
+            show_token,
+        } => {
+            run_live_token(&LiveTokenConfig {
+                url,
+                api_key,
+                mode,
+                model,
+                target_lang,
+                ttl_sec,
+                show_token,
             })
             .await
         }

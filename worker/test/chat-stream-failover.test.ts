@@ -322,6 +322,36 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
         response_format: { json_schema: { strict: boolean } };
       };
       expect(groqStrictSent.response_format.json_schema.strict).toBe(true);
+
+      // Non-gpt-oss Groq models (e.g. qwen/qwen3.8-27b) downgrade strict: true -> false even on strict-compatible schemas
+      const groqQwenReq = buildUpstreamRequest(
+        { provider: "groq", model: "qwen/qwen3.8-27b", score: 0.3 },
+        {
+          ...fullyStrictBody,
+          tools: [
+            {
+              type: "function",
+              function: {
+                name: "extract_fn",
+                strict: true,
+                parameters: {
+                  type: "object",
+                  properties: { abstain: { type: "boolean" } },
+                  required: ["abstain"],
+                  additionalProperties: false,
+                },
+              },
+            },
+          ],
+        },
+        { ...env, ...TEST_ENV_OVERRIDES },
+      );
+      const groqQwenSent = JSON.parse(String(groqQwenReq.init.body)) as {
+        response_format: { json_schema: { strict: boolean } };
+        tools: Array<{ function: { strict: boolean } }>;
+      };
+      expect(groqQwenSent.response_format.json_schema.strict).toBe(false);
+      expect(groqQwenSent.tools[0].function.strict).toBe(false);
     });
 
     it("[I-1] hardens isStrictJsonSchemaCompatible against boolean subschemas, bad object/required shapes, and unsupported keywords, and downgrades Groq tools[].function.strict without mutating body.tools", () => {
@@ -2448,12 +2478,7 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
         }),
       );
 
-      // Seed custom-openai lower EWMA so auto:fastest picks custom-openai first
-      await env.DB.prepare(
-        `INSERT INTO provider_health (provider, circuit_state, ewma_ttft_ms, consecutive_failures, cooldown_until, daily_requests, daily_tokens, quota_day, updated_at)
-         VALUES ('custom-openai', 'CLOSED', 50, 0, 0, 0, 0, date('now'), unixepoch())`,
-      ).run();
-
+      // Route explicitly to custom-openai (now Tier-1 fallback on auto:*) with fallback enabled
       const nonStreamRes = await callWorker(
         new Request("http://gateway.local/v1/chat/completions", {
           method: "POST",
@@ -2463,7 +2488,7 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
             "X-GW-Cache": "bypass",
           },
           body: JSON.stringify({
-            model: "auto:fastest",
+            model: "custom-openai:jpt/gpt-5.6-luna",
             messages: [{ role: "user", content: "non-stream 402" }],
             stream: false,
           }),
@@ -2537,7 +2562,7 @@ describe("Task 5: Upstream Adapters, SSE Pass-Through, Failover, /v1/chat/comple
               "X-GW-Cache": "bypass",
             },
             body: JSON.stringify({
-              model: "auto:fastest",
+              model: "custom-openai:jpt/gpt-5.6-luna",
               messages: [{ role: "user", content: `stream 402 #${i}` }],
               stream: true,
             }),

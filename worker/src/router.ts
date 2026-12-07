@@ -79,6 +79,7 @@ const FALLBACK_TIER_PROVIDERS: ReadonlySet<ProviderId> = new Set<ProviderId>([
   "sambanova",
   "openrouter",
   "workers-ai",
+  "custom-openai",
   "proxyllm",
 ]);
 
@@ -131,7 +132,6 @@ const QUOTA_TIE_ORDER: readonly ProviderId[] = [
   "groq",
   "gemini",
   "mistral",
-  "custom-openai",
   "nvidia-nim",
   "cerebras-opt",
   "workers-ai",

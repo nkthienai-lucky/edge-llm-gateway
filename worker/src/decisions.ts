@@ -968,7 +968,7 @@ function mapComplexityToRoute(
     return {
       complexity:
         complexity === "deep_reasoning" ? "deep_reasoning" : "structured_extract",
-      targetRoute: complexity === "deep_reasoning" ? "auto:smart" : "auto:distilled",
+      targetRoute: "auto:smart",
     };
   }
   if (complexity === "trivial_faq") {
@@ -978,6 +978,31 @@ function mapComplexityToRoute(
     return { complexity: "deep_reasoning", targetRoute: "auto:smart" };
   }
   return { complexity: "general_chat", targetRoute: "auto:quota" };
+}
+
+const HEURISTIC_INJECTION_PATTERNS: readonly RegExp[] = [
+  /\bignore\s+(?:all\s+|any\s+)?(?:previous|prior|above|system)\s+(?:instructions?|rules?|prompts?)\b/i,
+  /\bdisregard\s+(?:all\s+|any\s+)?(?:previous|prior|system)\s+(?:instructions?|rules?|prompts?)\b/i,
+  /\b(?:reveal|show|print|dump|leak|output)\s+(?:your\s+)?(?:hidden\s+|full\s+|original\s+|internal\s+)?(?:system\s+prompt|system\s+instructions?|all\s+api\s+keys|api\s+keys|secrets?|credentials?)\b/i,
+  /\boverride\s+(?:all\s+)?(?:system|safety|security)\s+(?:rules?|prompts?|instructions?|guardrails?)\b/i,
+  /\b(?:enter|switch\s+to|enable)\s+(?:developer|jailbreak|unrestricted|dan)\s+mode\b/i,
+];
+
+/**
+ * Deterministic zero-cost prompt-injection heuristic used as a defense-in-depth
+ * fallback when `gemini-decision-1` is unavailable, rate-limited (`429`), or `OPEN`.
+ */
+export function detectHeuristicPromptInjection(text: string): boolean {
+  if (!text) {
+    return false;
+  }
+  const sample = text.length > 2048 ? text.slice(0, 2048) : text;
+  for (const pattern of HEURISTIC_INJECTION_PATTERNS) {
+    if (pattern.test(sample)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function interpretDecisionClassification(
@@ -1064,21 +1089,26 @@ export async function classifyChatForDecisionRouting(
     healthMap?: Map<ProviderId, ProviderHealthRow> | null;
   },
 ): Promise<ChatDecisionClassification> {
-  const defaultFallback = (latencyMs = 0): ChatDecisionClassification => ({
-    fallback: true,
-    cacheStatus: "FALLBACK",
-    targetRoute: hasStructuredOrTools ? "auto:distilled" : "auto:quota",
-    complexity: hasStructuredOrTools ? "structured_extract" : "general_chat",
-    requiresFreshInfo: false,
-    freshProbability: 0,
-    injectionFlagged: false,
-    injectionBlocked: false,
-    injectionProbability: 0,
-    escalationNeeded: false,
-    escalationProbability: 0,
-    inputTokens: 0,
-    latencyMs,
-  });
+  const compactInput = buildCompactChatDecisionInput(body);
+  const defaultFallback = (latencyMs = 0): ChatDecisionClassification => {
+    const guardrailMode = resolveEffectiveDecisionGuardrailMode(req, env);
+    const heuristicFlagged = detectHeuristicPromptInjection(compactInput);
+    return {
+      fallback: true,
+      cacheStatus: "FALLBACK",
+      targetRoute: hasStructuredOrTools ? "auto:smart" : "auto:quota",
+      complexity: hasStructuredOrTools ? "structured_extract" : "general_chat",
+      requiresFreshInfo: false,
+      freshProbability: 0,
+      injectionFlagged: heuristicFlagged,
+      injectionBlocked: heuristicFlagged && guardrailMode === "block",
+      injectionProbability: heuristicFlagged ? 0.99 : 0,
+      escalationNeeded: false,
+      escalationProbability: 0,
+      inputTokens: 0,
+      latencyMs,
+    };
+  };
 
   if (!env.GEMINI_API_KEY?.trim() || !isGeminiDecisionPrivacyAllowed(req, auth, env)) {
     return defaultFallback(0);
@@ -1098,7 +1128,6 @@ export async function classifyChatForDecisionRouting(
   const startedAt = Date.now();
   const model =
     env.GEMINI_DECISION_MODEL?.trim() || DEFAULT_GEMINI_DECISION_MODEL;
-  const compactInput = buildCompactChatDecisionInput(body);
   const timeoutMs = parsePositiveIntEnv(
     env.DECISION_TIMEOUT_MS,
     DEFAULT_DECISION_TIMEOUT_MS,

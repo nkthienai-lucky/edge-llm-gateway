@@ -11,6 +11,7 @@ import re
 import shutil
 import socketserver
 import subprocess
+import sys
 import tempfile
 import threading
 import unicodedata
@@ -459,6 +460,43 @@ class TestShellScripts(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+
+class TestStressSuite(unittest.TestCase):
+    def test_stress_suite_dry_run_and_secret_hygiene(self) -> None:
+        stress_path = OPS_DIR / "stress_suite.py"
+        self.assertTrue(stress_path.is_file(), "ops/stress_suite.py must exist")
+        text = stress_path.read_text(encoding="utf-8")
+        for pat in (
+            r"gw_live_[A-Za-z0-9]{12,}",
+            r"sk-[A-Za-z0-9]{16,}",
+            r"gsk_[A-Za-z0-9]{16,}",
+            r"AIza[0-9A-Za-z_-]{20,}",
+        ):
+            self.assertNotRegex(text, pat)
+
+        proc = subprocess.run(
+            [sys.executable, str(stress_path), "--dry-run"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"stress_suite dry-run failed: {proc.stderr}")
+        plan = json.loads(proc.stdout)
+        self.assertTrue(plan["dry_run"])
+        self.assertIs(plan["include_modal"], False)
+        self.assertEqual([s["id"] for s in plan["scenarios"]], ["S1", "S2", "S3", "S4", "S5", "S6", "S7"])
+        self.assertGreaterEqual(plan["total_planned_requests"], 2000)
+
+        proc_modal = subprocess.run(
+            [sys.executable, str(stress_path), "--dry-run", "--include-modal"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(proc_modal.returncode, 0)
+        plan_modal = json.loads(proc_modal.stdout)
+        self.assertIs(plan_modal["include_modal"], True)
 
 
 if __name__ == "__main__":

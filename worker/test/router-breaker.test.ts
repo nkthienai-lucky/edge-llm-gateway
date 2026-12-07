@@ -1091,6 +1091,53 @@ describe("Task 4: Smart Router, Precedence Matrix, Filters & Circuit Breaker", (
         provider: "custom-openai",
         model: "jpt/gpt-5.6-luna",
       });
+
+      // When Tier-0 providers (groq/gemini) are configured, custom-openai stays Tier-1 even with lower EWMA,
+      // and is omitted from auto:quota rotation.
+      const tierCustomEnv = makeEnv({
+        CUSTOM_OPENAI_BASE_URL: "https://api.vilao.ai/v1",
+        CUSTOM_OPENAI_API_KEY: "sk-test-custom",
+        CUSTOM_OPENAI_MODEL: "jpt/gpt-5.6-luna",
+      });
+      const customTierHealth = makeHealthMap(
+        {
+          groq: { ewma_ttft_ms: 500 },
+          gemini: { ewma_ttft_ms: 500 },
+          "custom-openai": { ewma_ttft_ms: 80 },
+        },
+        nowSec,
+      );
+      for (const mode of ["auto:fastest", "auto:smart"] as const) {
+        const rankedCustom = selectCandidates(
+          resolveRoutingContext(
+            new Request("https://gw.test/v1/chat/completions", { method: "POST" }),
+            makeBody({ model: mode }),
+            makeAuth(),
+            tierCustomEnv,
+          ),
+          customTierHealth,
+          tierCustomEnv,
+          nowSec,
+        );
+        const groqIdx = rankedCustom.findIndex((c) => c.provider === "groq");
+        const geminiIdx = rankedCustom.findIndex((c) => c.provider === "gemini");
+        const customIdx = rankedCustom.findIndex((c) => c.provider === "custom-openai");
+        expect(customIdx).toBeGreaterThan(groqIdx);
+        expect(customIdx).toBeGreaterThan(geminiIdx);
+      }
+
+      const customQuotaProviders = selectCandidates(
+        resolveRoutingContext(
+          new Request("https://gw.test/v1/chat/completions", { method: "POST" }),
+          makeBody({ model: "auto:quota" }),
+          makeAuth(),
+          tierCustomEnv,
+        ),
+        makeHealthMap({}, nowSec),
+        tierCustomEnv,
+        nowSec,
+      ).map((c) => c.provider);
+      expect(customQuotaProviders).not.toContain("custom-openai");
     });
 
     it("skips proxyllm when unset, keeps it Tier-1 below groq/gemini, and routes explicit proxyllm:claude-sonnet-5-5", () => {

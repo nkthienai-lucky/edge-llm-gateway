@@ -407,8 +407,8 @@ describe("Task 6: Edge MODAL_HEALTH_PREWARM non-blocking prewarm & cold-skip", (
       }),
     );
 
-    // 1. auto:fastest and auto:smart do NOT wake Modal
-    for (const mode of ["auto:fastest", "auto:smart"] as const) {
+    // 1. auto:fastest, auto:smart, and auto:quota do NOT wake Modal
+    for (const mode of ["auto:fastest", "auto:smart", "auto:quota"] as const) {
       const ctx = createExecutionContext();
       const res = await worker.fetch(
         new Request("http://gateway.local/v1/chat/completions", {

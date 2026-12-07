@@ -404,6 +404,19 @@ export function isStrictJsonSchemaCompatible(
   return true;
 }
 
+/**
+ * Only specific Groq models (currently `openai/gpt-oss-*` and `moonshotai/kimi-k2*`)
+ * support OpenAI `json_schema` / tool `strict: true`; other Groq models such as
+ * `qwen/qwen3.8-27b` return HTTP 400 when `strict: true` is sent.
+ */
+export function groqModelSupportsStrictJsonSchema(model: string): boolean {
+  const normalized = model.trim().toLowerCase();
+  return (
+    normalized.startsWith("openai/gpt-oss-") ||
+    normalized.startsWith("moonshotai/kimi-k2")
+  );
+}
+
 function sanitizeUpstreamBody(
   body: ChatCompletionRequest,
   model: string,
@@ -416,16 +429,19 @@ function sanitizeUpstreamBody(
       payload[field] = val;
     }
   }
+  const groqSupportsStrict =
+    provider === "groq" ? groqModelSupportsStrictJsonSchema(model) : true;
   if (provider === "groq" && isPlainObject(payload.response_format)) {
     const rf = payload.response_format;
     if (rf.type === "json_schema" && isPlainObject(rf.json_schema)) {
       const js = rf.json_schema;
       if (
         js.strict === true &&
-        js.schema !== undefined &&
-        !(isPlainObject(js.schema) && strictSchemaCompatMemo.get(js.schema) === true) &&
-        ((isPlainObject(js.schema) && strictSchemaCompatMemo.get(js.schema) === false) ||
-          !isStrictJsonSchemaCompatible(js.schema))
+        (!groqSupportsStrict ||
+          (js.schema !== undefined &&
+            !(isPlainObject(js.schema) && strictSchemaCompatMemo.get(js.schema) === true) &&
+            ((isPlainObject(js.schema) && strictSchemaCompatMemo.get(js.schema) === false) ||
+              !isStrictJsonSchemaCompatible(js.schema))))
       ) {
         payload.response_format = {
           ...rf,
@@ -444,8 +460,9 @@ function sanitizeUpstreamBody(
         const fn = tool.function;
         if (
           fn.strict === true &&
-          fn.parameters !== undefined &&
-          !isStrictJsonSchemaCompatible(fn.parameters)
+          (!groqSupportsStrict ||
+            (fn.parameters !== undefined &&
+              !isStrictJsonSchemaCompatible(fn.parameters)))
         ) {
           changed = true;
           return {

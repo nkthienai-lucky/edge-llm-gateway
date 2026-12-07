@@ -991,8 +991,7 @@ export async function executeChatPipeline(
       modalHealth?.circuit_state === "OPEN" &&
       nowSec < modalHealth.cooldown_until;
     if (
-      (effectiveRoutingCtx.routeMode === "auto:distilled" ||
-        effectiveRoutingCtx.routeMode === "auto:quota") &&
+      effectiveRoutingCtx.routeMode === "auto:distilled" &&
       !modalCircuitOpen &&
       isModalPrewarmEnabled(env) &&
       !isModalWarm(env, requestStartMs, effectiveHealthMap, nowSec)
